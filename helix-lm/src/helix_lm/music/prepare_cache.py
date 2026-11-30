@@ -16,6 +16,10 @@ import os
 from pathlib import Path
 
 RECORD = ".record.json"
+#: the rules a record was made under; a record of an older rule is measured again. Rule 2 (helix-lm 2.6.1): the
+#: dryness check measures how fast the level falls when the voice stops. Rule 1 measured the fall after each
+#: onset, which a held note never shows, and turned away nearly every real recording as "not dry".
+RULE = 2
 FIELDS = ("path", "seconds", "tags", "analysis", "f0_path", "accepted", "reason")
 
 
@@ -39,7 +43,7 @@ def load_record(out_dir: Path, source: Path) -> dict | None:
         data = json.loads(path.read_text())
     except (OSError, ValueError):
         return None
-    if data.get("path") != str(source) or not all(k in data for k in FIELDS):
+    if data.get("path") != str(source) or not all(k in data for k in FIELDS) or data.get("rule") != RULE:
         return None
     if data.get("accepted") and not outputs_present(out_dir, source.stem):
         return None
@@ -51,7 +55,7 @@ def save_record(out_dir: Path, record: dict) -> Path:
     path = record_path(out_dir, Path(record["path"]).stem)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps({k: record[k] for k in FIELDS}, default=str))
+    tmp.write_text(json.dumps({**{k: record[k] for k in FIELDS}, "rule": RULE}, default=str))
     os.replace(tmp, path)
     return path
 
@@ -75,5 +79,5 @@ def progress(out_dir: Path, files: list) -> tuple[int, int]:
     return done, len(files)
 
 
-__all__ = ["FIELDS", "RECORD", "duplicate_stems", "load_record", "outputs_present", "progress", "record_path",
+__all__ = ["FIELDS", "RECORD", "RULE", "duplicate_stems", "load_record", "outputs_present", "progress", "record_path",
            "save_record"]

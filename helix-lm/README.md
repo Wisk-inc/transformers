@@ -151,6 +151,9 @@ HelixConfig(
 
 ## 2.6: Pinxit draws anime, and paints with an image model
 
+A first, experimental version: it redraws a video model's clip as flat anime drawings. On a photo-like clip
+the result is not yet the clean studio look; treat it as a tool to try, not a finished one.
+
 * **anime drawn by hand** ([docs/PINXIT_ANIMATE.md](docs/PINXIT_ANIMATE.md)): ask in words, and an open video
   model (Wan 2.2 14B on a large GPU, Wan-Animate to make your character perform a motion, AnimateLCM on a CPU,
   or LTX, Hunyuan, CogVideoX, any of them with a LoRA of your own) imagines the motion. Pinxit then draws it
@@ -261,6 +264,15 @@ and fallbacks (`docs/TRISTREAM.md` section 12):
   singing-only evaluation; round three (section 14): a sustain-aware alignment prior for melismas, a codebook
   register audit with high-register oversampling, rooms and EQ on every training input against dry targets,
   a per-frame formant curve with a pop detector, and a two-block look-ahead switched on before drops;
+* **2.6.1**: TriStream checked on real recordings before a B300 run ([docs/TRISTREAM.md](docs/TRISTREAM.md)
+  section 15). The dryness check turned away 45 of 48 real VocalSet takes and all 240 real Emilia clips, so
+  the model would have trained on almost nothing: it now measures how fast the level falls when the voice
+  stops. Training taught only fill-in editing, never what conversion asks (every frame masked, content
+  codes, a voice from another clip): both lessons are taught now. Two choir sets the program called CC BY
+  are CC BY-NC and are left out unless asked for. A preflight stops a run with no GPU, too little disk or a
+  token that cannot read the speech data, and rehearses every training stage on the card first. Checkpoints
+  have a backup, pushes are checked and run in the background, a loss that is not a number is skipped, and
+  rooms, EQ, noise and pitch tracks are made on the GPU so 24 CPU cores can feed a large card;
 * **2.4.1**: fixes from a bug scan before the first GPU run. On a GPU the prepare stage stopped at its first
   clip (the breath check built its window on the CPU), and the eval stage would have stopped in its first round
   (a CPU random generator for GPU noise, and CPU kernels in the glitch, buzz, robotic and sync checks); a test now

@@ -1,6 +1,7 @@
 # Copyright 2026 Nathan. Licensed under the Apache License, Version 2.0.
 """
-TriStream-2 on one RTX PRO 6000 Blackwell (96 GB): the whole program as one script for a notebook.
+TriStream-2 on one large GPU (written for an RTX PRO 6000 Blackwell, checked for a B300 in 2.6.1): the whole
+program as one script for a notebook.
 
 In a notebook cell:
 
@@ -8,25 +9,29 @@ In a notebook cell:
     !python -m helix_lm.scripts.tristream_molab --root /workspace/tristream --stage all \
         --hf-repo CorxLabs/TriStream-2-765M
 
-or stage by stage (``setup``, ``data``, ``prepare``, ``codec``, ``train``, ``eval``, ``push``, ``swap``). Every
-stage is resumable and writes a ``done`` marker; the token is read from ``$HF_TOKEN`` or ``/root/hf_token``
-(never pasted into a notebook that gets shared). Stop with Ctrl-C or the stop file ``<root>/stop``; start again
-to continue.
+or stage by stage (``setup``, ``check``, ``data``, ``prepare``, ``codec``, ``refiner``, ``train``, ``eval``,
+``push``, ``swap``). Every stage is resumable and writes a ``done`` marker; the token is read from ``$HF_TOKEN``
+or ``/root/hf_token`` (never pasted into a notebook that gets shared). Stop with Ctrl-C, a SIGTERM or the stop
+file ``<root>/stop``: the step ends, the state is saved and pushed; start again to continue.
 
 What the stages do and how long they take on this GPU (estimates; the log prints measured rates):
 
 | stage   | what                                                                                   | time        |
 | ---     | ---                                                                                    | ---         |
-| setup   | packages, GPU check, folders                                                           | minutes     |
-| data    | the commercially clean sources (VocalSet, Dagstuhl ChoirSet, ESMUC, Emilia-YODAS       | hours       |
-|         | subset, Slakh instrumentals, FMA CC-BY filter), plus your uploads; research-only sets  | (network)   |
-|         | only with ``--include-research`` and only for evaluation                              |             |
+| setup   | packages, folders                                                                      | minutes     |
+| check   | before anything long: the GPU does the work, the disk has room, the token reads the    | 3 minutes   |
+|         | speech data and writes to the repo, the download sites answer, and every training      |             |
+|         | stage runs for a few seconds on made-up voices (docs/TRISTREAM.md section 15)          |             |
+| data    | the commercially clean sources (VocalSet, an Emilia-YODAS subset, Slakh instrumentals  | minutes     |
+|         | on request), plus your uploads; Dagstuhl ChoirSet and ESMUC (non-commercial licences)  | (network)   |
+|         | only with ``--train-on-noncommercial``; research-only sets only with                   |             |
+|         | ``--include-research`` and only for evaluation                                        |             |
 | prepare | separation (HT-Demucs, MIT) for mixtures, F0, beats/key/sections, breath, dryness,     | ~1 day      |
 |         | tags, singer-disjoint split, codec frames                                              | per 5k h    |
 | codec   | the 25 Hz split-RVQ codec on the audio pool (or ``--codec-hours 0`` to skip and use a  | ~12 days    |
 |         | pretrained open codec where its licence allows)                                       |             |
 | train   | TriStream-2 765M with Muon, bf16, speech first then singing, singer-disjoint validation| ~7-10 days  |
-|         | per 15B frames; checkpoints every 30 min, pushed to the Hub every 6 h                  |             |
+|         | per 15B frames; checkpoints every 20 min with a backup, pushed and checked on the Hub  |             |
 | eval    | F0 RMSE/FFE, speaker similarity, breath/technique agreement, glitch rate, bleed, the   | hours       |
 |         | critic's score of plans; SingMOS-Pro when installed                                   |             |
 | swap    | the demo: a song + a reference voice -> the song in that voice, with the report        | minutes     |
@@ -40,8 +45,10 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import contextlib
 import hashlib
 import json
+import math
 import os
 import queue
 import re
@@ -57,6 +64,8 @@ from pathlib import Path
 
 DEFAULT_REPO = "CorxLabs/Tristream-V2-SVS"
 LAST_PUSH = 0.0
+#: the thread of a push running in the background, if any
+PUSHING: threading.Thread | None = None
 #: the notebook session this run is in (:mod:`helix_lm.molab`); main() finds it. No end until then
 SESSION = None
 #: the same failure this many times in a row stops the run instead of trying again (2.3 tried 1,000 times)
@@ -64,8 +73,36 @@ SAME_FAILURE_LIMIT = 3
 
 AUDIO_SUFFIXES = (".wav", ".flac", ".mp3", ".ogg", ".m4a")
 
-STAGES = ("setup", "data", "prepare", "codec", "refiner", "air", "train", "eval", "push", "swap")
+STAGES = ("setup", "check", "data", "prepare", "codec", "refiner", "air", "train", "eval", "push", "swap")
 PREPARE_FOLDERS = ("uploads", "raw/vocalset", "raw/dagstuhl-choirset", "raw/esmuc", "raw/emilia-yodas")
+#: prepared folders whose source is licensed for non-commercial use only (see NONCOMMERCIAL_SOURCES): never
+#: prepared or trained on unless --train-on-noncommercial is given
+NONCOMMERCIAL_FOLDERS = ("raw/dagstuhl-choirset", "raw/esmuc")
+
+# When things happen in training, counted in clips so that a bigger batch changes nothing (tests lower them).
+CODEC_DISC_AFTER = 5000 * 96            # codec: the discriminator joins after this many clips
+CODEC_TIME_WEIGHT_AFTER = 20000 * 96    # codec: the waveform term is lowered after this many clips
+CODEC_AUDIT_EVERY = 2000                # codec: steps between codebook audits
+CODEC_SAVE_EVERY = 2000                 # codec: steps between checkpoints (or SAVE_SECONDS, whichever is first)
+REFINER_DISC_AFTER = 2000 * 48          # refiner: the discriminator joins after this many clips
+SAVE_SECONDS = 1200.0                   # every stage: seconds between checkpoints
+BACKUP_HOURS = 2.0                      # a stage's backup.pt is this many training hours behind latest.pt, or more
+BAD_STEPS_LIMIT = 20                    # this many steps in a row with a loss that is not a number stop the stage
+
+#: set by SIGTERM or the first Ctrl-C: every loop stops at its next step, saves, and the run pushes and ends
+STOP = threading.Event()
+
+
+def on_stop_signal(signum, frame) -> None:
+    """The first signal asks for a clean stop (finish the step, save, push); a second one stops at once."""
+    if STOP.is_set():
+        raise KeyboardInterrupt
+    STOP.set()
+    log(f"stop asked for (signal {signum}): finishing this step, then saving and pushing; again to stop at once")
+
+
+def stop_asked(root: Path | None = None) -> bool:
+    return STOP.is_set() or (root is not None and (root / "stop").exists())
 
 
 def log(*parts) -> None:
@@ -89,15 +126,24 @@ def session():
 
 
 def keep_going(budget, root: Path) -> bool:
-    """A training loop goes on while its hours last, no stop file is there and the session is not about to end."""
-    return not budget.over() and not (root / "stop").exists() and not session().wrap_up()
+    """A training loop goes on while its hours last, no stop was asked for (a signal or the stop file) and the
+    session is not about to end."""
+    return not budget.over() and not stop_asked(root) and not session().wrap_up()
+
+
+def should_stop() -> bool:
+    """For the long loops of the data and prepare stages: the session is about to end, or a stop was asked for."""
+    return STOP.is_set() or session().wrap_up()
 
 
 def stop_if_session_ends(args, what: str) -> None:
     """After a stage saved its checkpoint: when the session is about to end, push everything and stop the run.
-    The next session pulls it back and goes on."""
+    The next session pulls it back and goes on. When a stop was asked for (SIGTERM, Ctrl-C), the same, as an
+    interruption: the checkpoint just saved holds every step done."""
     from helix_lm.molab import SessionEnding
 
+    if STOP.is_set():
+        raise KeyboardInterrupt(f"{what}: saved; stopping as asked")
     if session().wrap_up():
         hub_push(args, force=True, reason="session end")
         raise SessionEnding(f"{what}: saved and pushed before the session ends", pushed=True)
@@ -141,8 +187,15 @@ def source_on_disk(folder: Path) -> bool:
     )
 
 
+def noncommercial(args) -> bool:
+    """True when the run was told to train on the sets licensed for non-commercial use too."""
+    return bool(getattr(args, "train_on_noncommercial", False))
+
+
 def wanted_sources(root: Path, args) -> list[str]:
     wanted = [n for n in CLEAN_SOURCES if n not in args.skip and n != "slakh2100"]  # Slakh is opt-in (104 GB)
+    if noncommercial(args):
+        wanted += [n for n in NONCOMMERCIAL_SOURCES if n not in args.skip]
     if getattr(args, "emilia_hours", 0) > 0 and token():
         wanted.append("emilia-yodas")
     return wanted
@@ -201,6 +254,8 @@ def complete(root: Path, stage: str, args) -> bool:
             return False
         # a source that arrived after the last prepare (a download retried on a later run) is prepared now
         for folder in PREPARE_FOLDERS:
+            if folder in NONCOMMERCIAL_FOLDERS and not noncommercial(args):
+                continue
             manifest = root / "prepared" / folder.replace("/", "_") / "manifest.json"
             if has_audio(root / folder) and not manifest.exists():
                 return False
@@ -250,14 +305,101 @@ class Budget:
         return self.remaining <= 0
 
 
+def backup_of(path: Path) -> Path:
+    """``latest.pt`` -> ``latest.backup.pt``: the earlier checkpoint kept beside the newest one."""
+    return path.with_name(f"{path.stem}.backup{path.suffix}")
+
+
+def load_checkpoint(path: Path, device, what: str) -> dict | None:
+    """The checkpoint at ``path``; when that file does not load (cut short, a bad disk block), its backup, which
+    then takes its place. None when there is nothing to go on from."""
+    import torch
+
+    for candidate in (path, backup_of(path)):
+        if not candidate.exists():
+            continue
+        try:
+            state = torch.load(candidate, map_location=device)
+        except Exception as error:
+            log(f"!! {what}: {candidate.name} does not load ({type(error).__name__}: {str(error)[:80]}); set aside")
+            os.replace(candidate, candidate.with_name(candidate.name + ".unreadable"))
+            continue
+        if candidate != path:
+            log(f"!! {what}: going on from the backup (step {state.get('step', '?')})")
+            shutil.copy2(candidate, path)
+            if candidate.with_suffix(".json").exists():
+                shutil.copy2(candidate.with_suffix(".json"), path.with_suffix(".json"))
+        return state
+    return None
+
+
+def all_finite(*modules) -> bool:
+    """True when no weight of ``modules`` is infinite or not a number: checked before every save, so a checkpoint
+    on disk or on the Hub is always one a run can go on from."""
+    import torch
+
+    return all(
+        bool(torch.isfinite(t).all())
+        for module in modules
+        for t in (*module.parameters(), *module.buffers())  # a codebook's running averages are buffers
+    )
+
+
+class Watch:
+    """The guard of a training loop. A step whose loss or gradient is not a number is skipped: the weights and
+    the optimizer stay as they were. After half of BAD_STEPS_LIMIT such steps in a row the stage goes on in full
+    precision instead of bf16 (slower, and the usual cure); after BAD_STEPS_LIMIT in a row it stops with an
+    error, and the run starts it again from the last checkpoint."""
+
+    def __init__(self, what: str, device) -> None:
+        self.what, self.device, self.bad, self.skipped = what, device, 0, 0
+        self.bf16 = device.type == "cuda" or os.environ.get("HELIX_FORCE_BF16") == "1"
+
+    def cast(self):
+        import torch
+
+        return torch.autocast(self.device.type, dtype=torch.bfloat16, enabled=self.bf16)
+
+    def ok(self, value) -> bool:
+        """True when the step may be taken. ``value`` is its gradient norm (or its loss)."""
+        import torch
+
+        if bool(torch.isfinite(value).all()):
+            self.bad = 0
+            return True
+        self.bad += 1
+        self.skipped += 1
+        if self.bad == 1 or self.bad % 5 == 0:
+            log(f"!! {self.what}: a loss or gradient that is not a number; step skipped ({self.bad} in a row)")
+        if self.bad >= BAD_STEPS_LIMIT:
+            raise RuntimeError(f"{self.what}: {self.bad} steps in a row gave a loss that is not a number")
+        if self.bf16 and self.bad >= BAD_STEPS_LIMIT // 2:
+            self.bf16 = False
+            log(f"!! {self.what}: {self.bad} such steps in a row in bf16; going on in full precision")
+        return False
+
+
 def save_checkpoint(obj: dict, path: Path) -> None:
     """Atomic save (a crash mid-write never leaves a torn file) plus a small sidecar with the step and the hours,
-    so a pull can compare checkpoints without loading them."""
+    so a pull can compare checkpoints without loading them. The checkpoint being replaced becomes the backup
+    (``<name>.backup.pt``) when there is none yet or the backup is BACKUP_HOURS of training behind it, so one
+    earlier state always survives a file that will not load or hours that went wrong."""
     import torch
 
     path.parent.mkdir(parents=True, exist_ok=True)
+    need_gb = (path.stat().st_size if path.exists() else 0) * 1.2 / 1e9 + 0.5
+    free_gb = shutil.disk_usage(path.parent).free / 1e9
+    if free_gb < need_gb:
+        raise OSError(f"{free_gb:.1f} GB free on the disk and {path.name} needs {need_gb:.1f} GB: not saved")
     tmp = path.with_suffix(".tmp")
     torch.save(obj, tmp)
+    backup = backup_of(path)
+    if path.exists():
+        behind = checkpoint_meta(path).get("hours", 0.0) - checkpoint_meta(backup).get("hours", 0.0)
+        if not backup.exists() or behind >= BACKUP_HOURS:
+            os.replace(path, backup)  # the newest becomes the backup just before it is replaced
+            if path.with_suffix(".json").exists():
+                os.replace(path.with_suffix(".json"), backup.with_suffix(".json"))
     os.replace(tmp, path)
     side = {
         "step": int(obj.get("step", 0)),
@@ -665,13 +807,20 @@ def hub_api():
     return HfApi(token=tok)
 
 
-def checkpoint_files(root: Path, size: str) -> list[tuple[Path, str]]:
-    return [
+def checkpoint_files(root: Path, size: str, backups: bool = True) -> list[tuple[Path, str]]:
+    """``(file on disk, path on the Hub)`` of every checkpoint, each followed by its backup."""
+    files = [
         (root / "codec" / "codec.pt", "checkpoints/codec/codec.pt"),
         (root / "refiner" / "refiner.pt", "checkpoints/refiner/refiner.pt"),
         (root / "air" / "air.pt", "checkpoints/air/air.pt"),
         (root / "runs" / size / "latest.pt", f"checkpoints/runs/{size}/latest.pt"),
     ]
+    if not backups:
+        return files
+    both = []
+    for local, remote in files:
+        both += [(local, remote), (backup_of(local), remote[:-3] + ".backup.pt")]
+    return both
 
 
 def hub_pull(args) -> None:
@@ -726,7 +875,7 @@ def model_card(root: Path, args) -> str:
         marker = root / "markers" / stage
         rows.append(f"| {stage} | {'done ' + marker.read_text().strip() if marker.exists() else 'pending'} |")
     checkpoints = []
-    for local, remote in checkpoint_files(root, args.size):
+    for local, remote in checkpoint_files(root, args.size, backups=False):
         if local.exists():
             meta = checkpoint_meta(local)
             size_gb = local.stat().st_size / 1e9
@@ -739,10 +888,11 @@ def model_card(root: Path, args) -> str:
     results = json.loads(evals.read_text()) if evals.exists() else {}
     import helix_lm
 
+    restricted = [f for f in NONCOMMERCIAL_FOLDERS if f in data.get("sources", [])]
     return "\n".join(
         [
             "---",
-            "license: apache-2.0",
+            "license: cc-by-nc-sa-4.0" if restricted else "license: apache-2.0",
             "library_name: helix-lm",
             "pipeline_tag: audio-to-audio",
             "tags:",
@@ -780,9 +930,14 @@ def model_card(root: Path, args) -> str:
             f"Prepared: {data.get('hours', 0):.1f} h accepted over {data.get('accepted', 0)} clips",
             f"from {data.get('sources', [])}. Singing and speech are sampled by domain share (speech share annealed",
             f"{args.speech_share_start:.0%} -> {args.speech_share_end:.0%}), never by corpus size.",
-            "Sources are the CC BY 4.0 sets in `helix music sources --commercial` (VocalSet, Dagstuhl ChoirSet,",
-            "Emilia-YODAS speech, Slakh2100) plus the uploads folder; non-commercial research sets are kept out",
-            "unless `--include-research` was given, and then only for evaluation.",
+            "Sources: VocalSet and Emilia-YODAS speech (both CC BY 4.0) plus the uploads folder.",
+            (
+                "This run also trained on Dagstuhl ChoirSet (CC BY-NC-SA 4.0) and ESMUC (CC BY-NC 4.0): "
+                "**the model is not for commercial use.**"
+                if restricted
+                else "Sets licensed for non-commercial use were left out of training; research sets are fetched "
+                "only with `--include-research`, and then only for evaluation."
+            ),
             "",
             "## Evaluation",
             "",
@@ -803,20 +958,65 @@ def model_card(root: Path, args) -> str:
     )
 
 
-def hub_push(args, force: bool = False, reason: str = "checkpoint") -> bool:
-    """Push the checkpoints, markers, manifests, eval and the model card; throttled to --push-every-hours unless
-    forced; never raises (a failed push must not stop a run); squashes the repo history so the Hub holds one
-    copy of each file instead of every checkpoint ever pushed."""
+def push_snapshot(root: Path, size: str) -> list[tuple[Path, str]] | None:
+    """Hard links of every checkpoint (and its sidecar) under ``root/push``: an upload in the background reads
+    these while training replaces the real files. None on a disk without hard links."""
+    folder = root / "push"
+    shutil.rmtree(folder, ignore_errors=True)
+    files = []
+    try:
+        for local, remote in checkpoint_files(root, size):
+            for path, name in ((local, remote), (local.with_suffix(".json"), remote[:-3] + ".json")):
+                if path.exists():
+                    link = folder / name
+                    link.parent.mkdir(parents=True, exist_ok=True)
+                    os.link(path, link)
+                    files.append((link, name))
+    except OSError:
+        shutil.rmtree(folder, ignore_errors=True)
+        return None
+    return files
+
+
+def push_files(root: Path, size: str) -> list[tuple[Path, str]]:
+    files = []
+    for local, remote in checkpoint_files(root, size):
+        for path, name in ((local, remote), (local.with_suffix(".json"), remote[:-3] + ".json")):
+            if path.exists():
+                files.append((path, name))
+    return files
+
+
+def remote_size(info) -> int:
+    """The size of a file on the Hub from its listing entry (a large file's real size is in its ``lfs`` part)."""
+    lfs = getattr(info, "lfs", None)
+    size = (lfs.get("size") if isinstance(lfs, dict) else getattr(lfs, "size", None)) if lfs else None
+    return int(size or getattr(info, "size", 0) or 0)
+
+
+def push_problem(api, repo: str, files: list[tuple[Path, str]]) -> str | None:
+    """None when every checkpoint just pushed is on the Hub with the size it has on disk, else what is wrong."""
+    want = {name: path.stat().st_size for path, name in files if name.endswith(".pt") and path.exists()}
+    if not want:
+        return None
+    try:
+        have = {info.path: remote_size(info) for info in api.get_paths_info(repo, list(want))}
+    except Exception as error:
+        return f"the pushed files could not be checked ({type(error).__name__}: {str(error)[:60]})"
+    for name, size in want.items():
+        if have.get(name) != size:
+            return f"{name} has {have.get(name, 0):,} bytes on the Hub and {size:,} on disk"
+    return None
+
+
+def push_now(args, root: Path, reason: str, files: list[tuple[Path, str]], snapshot: bool = False) -> bool:
+    """One push: the model card, the markers, the manifests, the eval and ``files``. The history is squashed
+    only after the checkpoints were found on the Hub with their sizes. Never raises."""
     global LAST_PUSH
-    if not args.hf_repo or not token():
-        return False
-    if not force and time.time() - LAST_PUSH < args.push_every_hours * 3600:
-        return False
     try:
         from huggingface_hub import CommitOperationAdd
 
         api = hub_api()
-        root = Path(args.root)
         try:
             api.create_repo(args.hf_repo, exist_ok=True, private=not args.public)
         except Exception as error:  # a token that may write but not create: the repo exists, carry on
@@ -826,13 +1026,9 @@ def hub_push(args, force: bool = False, reason: str = "checkpoint") -> bool:
         small += list((root / "prepared").rglob("manifest.json")) + list((root / "prepared").glob("summary.json"))
         small += [p for p in (root / "data_found.json", root / "codec" / "audit.json") if p.exists()]
         for path in small:
-            ops.append(CommitOperationAdd(path_in_repo=str(path.relative_to(root)), path_or_fileobj=str(path)))
-        for local, remote in checkpoint_files(root, args.size):
-            if local.exists():
-                ops.append(CommitOperationAdd(path_in_repo=remote, path_or_fileobj=str(local)))
-                side = local.with_suffix(".json")
-                if side.exists():
-                    ops.append(CommitOperationAdd(path_in_repo=remote[:-3] + ".json", path_or_fileobj=str(side)))
+            if path.is_file():
+                ops.append(CommitOperationAdd(path_in_repo=str(path.relative_to(root)), path_or_fileobj=str(path)))
+        ops += [CommitOperationAdd(path_in_repo=name, path_or_fileobj=str(path)) for path, name in files]
         for attempt in range(3):
             try:
                 api.create_commit(
@@ -843,6 +1039,12 @@ def hub_push(args, force: bool = False, reason: str = "checkpoint") -> bool:
                 log(f"hub: push attempt {attempt + 1} failed ({type(error).__name__}: {str(error)[:80]})")
                 time.sleep(30 * (attempt + 1))
         else:
+            LAST_PUSH = 0.0  # tried again with the next checkpoint
+            return False
+        problem = push_problem(api, args.hf_repo, files)
+        if problem:
+            log(f"!! hub: {problem}; the history is kept as it is and the push is tried again")
+            LAST_PUSH = 0.0
             return False
         if not args.no_squash:
             try:
@@ -850,16 +1052,373 @@ def hub_push(args, force: bool = False, reason: str = "checkpoint") -> bool:
             except Exception as error:
                 log(f"hub: history not squashed ({type(error).__name__})")
         LAST_PUSH = time.time()
-        log(f"hub: pushed ({reason}) to https://huggingface.co/{args.hf_repo}")
+        log(f"hub: pushed ({reason}) to https://huggingface.co/{args.hf_repo}, checked")
         return True
     except Exception as error:
+        LAST_PUSH = 0.0
         log(f"hub: push failed ({type(error).__name__}: {str(error)[:100]}); the run continues")
         return False
+    finally:
+        if snapshot:
+            shutil.rmtree(root / "push", ignore_errors=True)
+
+
+def finish_push() -> None:
+    """Wait for a push still going in the background (before a forced push, and before the program ends)."""
+    global PUSHING
+    if PUSHING is not None and PUSHING.is_alive():
+        log("hub: waiting for the push in the background to finish")
+        PUSHING.join()
+    PUSHING = None
+
+
+def hub_push(args, force: bool = False, reason: str = "checkpoint") -> bool:
+    """Push the checkpoints and their backups, markers, manifests, eval and the model card; throttled to
+    --push-every-hours unless forced; never raises (a failed push must not stop a run). A push on the schedule
+    runs in the background on hard links of the checkpoints, so the GPU does not wait for an upload; a forced
+    one (a stage's end, a stop, a failure) waits for it and runs here. What arrived is checked against the
+    files on disk before the repo history is squashed to one copy of each file."""
+    global LAST_PUSH, PUSHING
+    if not args.hf_repo or not token():
+        return False
+    if not force and time.time() - LAST_PUSH < args.push_every_hours * 3600:
+        return False
+    root = Path(args.root)
+    if force or getattr(args, "push_in_foreground", False):
+        finish_push()
+        return push_now(args, root, reason, push_files(root, args.size))
+    if PUSHING is not None and PUSHING.is_alive():
+        return False  # the last push is still on its way; this checkpoint goes with the next one
+    files = push_snapshot(root, args.size)
+    if files is None:
+        return push_now(args, root, reason, push_files(root, args.size))
+    LAST_PUSH = time.time()  # the schedule counts from the start of a push
+    PUSHING = threading.Thread(target=push_now, args=(args, root, reason, files, True), daemon=True, name="hub-push")
+    PUSHING.start()
+    return True
 
 
 def mark(root: Path, stage: str) -> None:
     (root / "markers").mkdir(parents=True, exist_ok=True)
     (root / "markers" / stage).write_text(time.strftime("%Y-%m-%d %H:%M:%S"))
+
+
+# ------------------------------------------------------------------------------------------ check --
+def set_environment(root: Path | None = None) -> None:
+    """Settings that have to be in place before the libraries that read them are loaded: where the Hub keeps its
+    files, its fast transfer path, and an allocator that does not fragment while the batch size is being found.
+    A value already set is left alone."""
+    if root is not None:
+        os.environ.setdefault("HF_HOME", str(root / "hf"))
+    os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")  # measured: 138 MB/s against 14 MB/s on one connection
+    os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
+
+def machine() -> dict:
+    """CPU cores, RAM and shared memory of this machine (GB)."""
+    ram = 0.0
+    try:
+        with open("/proc/meminfo") as handle:
+            for line in handle:
+                if line.startswith("MemTotal:"):
+                    ram = int(line.split()[1]) / 1e6
+    except OSError:
+        pass
+    return {"cores": os.cpu_count() or 1, "ram_gb": ram, "shm_gb": shared_memory_gb()}
+
+
+def disk_needed_gb(args) -> float:
+    """Disk the run fills: each speech archive twice while it is unpacked, the prepared audio (16-bit at 24 kHz
+    is 0.17 GB an hour), VocalSet, and the checkpoints with their backups."""
+    shards = emilia_shards(args.emilia_hours)
+    return 2.2 * shards + 0.18 * (shards * EMILIA_SHARD_HOURS + 12) + 6 + 40
+
+
+def card_test(device) -> None:
+    """The kinds of work the stages do, once each on the card: a bf16 step with fused AdamW, the transforms, the
+    batch augmentation and the pitch tracker. Seconds, against an error an hour into a stage."""
+    import torch
+
+    from helix_lm.audio.singing import estimate_f0
+    from helix_lm.music.regularize import align_frames, augment_batch, shift_timbre
+
+    net = torch.nn.Sequential(
+        torch.nn.Conv1d(1, 8, 9, padding=4), torch.nn.GELU(), torch.nn.Conv1d(8, 1, 9, padding=4)
+    ).to(device)
+    optimizer = adamw(net.parameters(), 1e-3, device)
+    wave = 0.1 * torch.randn(8, 1, 24000, device=device)
+    with torch.autocast(device.type, dtype=torch.bfloat16):
+        loss = (net(wave) - wave).pow(2).mean()
+    loss.backward()
+    norm = torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
+    optimizer.step()
+    heard, chosen = augment_batch(wave[:, 0], 24000, prob=1.0, return_chosen=True)
+    faster = shift_timbre(heard, 1.15)
+    pitch = estimate_f0(heard, 24000, frame_rate=100)
+    lined = align_frames(pitch[:, :, None], 100, 1.15)
+    for name, value in (("the loss", loss), ("the gradient", norm), ("the augmentation", heard), ("the shift", faster),
+                        ("the pitch track", pitch), ("the alignment", lined)):  # fmt: skip
+        if not bool(torch.isfinite(value).all()):
+            raise RuntimeError(f"{name} is not a number")
+    if heard.shape != wave[:, 0].shape or chosen.shape[0] != 8:
+        raise RuntimeError("the augmentation changed the shape of the batch")
+
+
+def mp3_problem(sample_rate: int) -> str | None:
+    """None when this install reads MP3 (the speech clips are MP3), else what to do about it."""
+    import tempfile
+
+    import torch
+
+    from helix_lm.audio.data import read_wave
+
+    try:
+        import soundfile
+    except ImportError:
+        return "soundfile is not installed (pip install soundfile)"
+    if "MP3" not in soundfile.available_formats():
+        return "this soundfile cannot read MP3 (pip install -U soundfile brings a libsndfile that can)"
+    with tempfile.TemporaryDirectory() as folder:
+        path = Path(folder) / "check.mp3"
+        tone = (0.3 * torch.sin(torch.arange(sample_rate) * 2 * math.pi * 220 / sample_rate)).numpy()
+        try:
+            soundfile.write(str(path), tone, sample_rate, format="MP3")
+            back = read_wave(path, sample_rate)
+        except Exception as error:
+            return f"an MP3 written here could not be read back ({type(error).__name__}: {str(error)[:60]})"
+        if abs(back.shape[-1] - sample_rate) > sample_rate // 5 or float(back.abs().max()) < 0.05:
+            return "an MP3 written here came back wrong"
+    return None
+
+
+def first_bytes(url: str, count: int = 1 << 20) -> tuple[int, float]:
+    """``(bytes read, seconds)`` of a ranged read of the start of ``url``: the route works and how fast it is."""
+    import urllib.request
+
+    began = time.time()
+    request = urllib.request.Request(
+        url, headers={"Range": f"bytes=0-{count - 1}", "User-Agent": "helix-lm tristream_molab"}
+    )
+    with urllib.request.urlopen(request, timeout=60) as response:
+        got = len(response.read())
+    return got, max(1e-3, time.time() - began)
+
+
+def rehearse(args) -> None:
+    """Every training stage for a few seconds on made-up voices in a scratch folder: the model at its real size,
+    the discriminators on from the first step, a save, and a resume from that save. An error that only this
+    card or this install shows (a tensor on the wrong device, a type under bf16, an optimizer state that will not
+    load) shows now, in about three minutes, not after the downloads and the prepare stage."""
+    import copy
+
+    import torch
+
+    from helix_lm.audio.data import synthetic_voice, write_wave
+
+    scratch = Path(args.root) / "rehearsal"
+    shutil.rmtree(scratch, ignore_errors=True)
+    rate = args.sample_rate
+
+    def voice(seconds: float, f0: float, seed: int) -> torch.Tensor:
+        wave = synthetic_voice(seconds, rate, f0=f0, seed=seed)
+        edge = int(0.05 * rate)
+        wave[:edge] *= torch.linspace(0, 1, edge)
+        wave[-edge:] *= torch.linspace(1, 0, edge)
+        return 0.5 * torch.cat([wave, torch.zeros(int(0.3 * rate))])  # the voice stops: the room can be measured
+
+    for singer in range(8):
+        for take in range(3):
+            path = scratch / "raw" / "vocalset" / "FULL" / f"s{singer}" / "belt" / f"s{singer}_take_{take}.wav"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            write_wave(path, voice(3.0 + take, 110.0 * 1.28**singer, 10 * singer + take), rate)
+    spoken = scratch / "raw" / "emilia-yodas" / "extracted" / "EN-B000000"
+    spoken.mkdir(parents=True)
+    for speaker in range(6):
+        for take in range(2):
+            write_wave(spoken / f"EN_B00000_S0000{speaker}_W00000{take}.wav",
+                       voice(3.5, 105.0 + 22 * speaker, 100 + 2 * speaker + take), rate)  # fmt: skip
+    (spoken / ".extracted").write_text("rehearsal")
+    quick = copy.copy(args)
+    quick.root, quick.hf_repo, quick.force = str(scratch), "", False
+    quick.emilia_hours, quick.air_hours, quick.skip = 0.0, 0.0, list(args.skip)
+    seconds = float(os.environ.get("HELIX_REHEARSAL_SECONDS", "25"))
+    quick.codec_hours = quick.refiner_hours = seconds / 3600
+    quick.train_hours = 1.5 * seconds / 3600
+    names = "CODEC_DISC_AFTER CODEC_TIME_WEIGHT_AFTER REFINER_DISC_AFTER CODEC_AUDIT_EVERY CODEC_SAVE_EVERY"
+    kept = {name: globals()[name] for name in names.split()}
+    began, stage = time.time(), "prepare"
+    try:
+        globals().update(CODEC_DISC_AFTER=0, CODEC_TIME_WEIGHT_AFTER=64, REFINER_DISC_AFTER=0, CODEC_AUDIT_EVERY=5,
+                         CODEC_SAVE_EVERY=10)  # fmt: skip
+        for stage, run in (("prepare", stage_prepare), ("codec", stage_codec), ("refiner", stage_refiner),
+                           ("train", stage_train)):  # fmt: skip
+            log(f"rehearsal: {stage}")
+            run(quick)
+            if STOP.is_set():
+                raise KeyboardInterrupt("stopped during the rehearsal")
+            if not (scratch / "markers" / stage).exists():
+                raise RuntimeError("the stage ended without finishing (see the lines above)")
+        stage = "train, going on from its checkpoint"
+        log(f"rehearsal: {stage}")
+        quick.train_hours *= 1.5
+        stage_train(quick)
+        for made in ("codec/codec.pt", "refiner/refiner.pt", f"runs/{args.size}/latest.pt"):
+            state = load_checkpoint(scratch / made, torch.device("cpu"), "rehearsal")
+            if state is None:
+                raise RuntimeError(f"{made} was not written or does not load")
+            if int(state.get("step", 0)) < 1:
+                raise RuntimeError(f"{made} holds no training step: the stage did not train")
+    except (KeyboardInterrupt, CheckFailed):
+        raise
+    except Exception as error:
+        traceback.print_exc()
+        raise CheckFailed(
+            f"the rehearsal failed in {stage} ({type(error).__name__}: {str(error)[:200]}). Nothing was "
+            "downloaded or trained. Send the lines above; --no-rehearsal skips this test"
+        ) from error
+    finally:
+        globals().update(kept)
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    shutil.rmtree(scratch, ignore_errors=True)
+    log(f"rehearsal: every training stage ran, saved and resumed in {time.time() - began:.0f} s")
+
+
+def stage_check(args) -> None:
+    """Before anything long or paid for: is there a card and does it do the work, is there room on the disk, does
+    the token read the speech data and write to the repo, do the download routes answer, does every training
+    stage run. A problem stops the run here with what to do about it. --no-check skips all of it."""
+    import torch
+
+    root = Path(args.root)
+    if getattr(args, "no_check", False):
+        log("check: skipped (--no-check)")
+        mark(root, "check")
+        return
+    problems: list[str] = []
+    cpu_allowed = getattr(args, "allow_cpu", False) or os.environ.get("HELIX_ALLOW_CPU") == "1"
+    if torch.cuda.is_available():
+        props = torch.cuda.get_device_properties(0)
+        free, total = torch.cuda.mem_get_info()
+        log(f"check: {props.name}, {total / 1e9:.0f} GB ({free / 1e9:.0f} GB free), PyTorch {torch.__version__}, "
+            f"CUDA {torch.version.cuda}")  # fmt: skip
+        if torch.cuda.device_count() > 1:
+            log(f"check: {torch.cuda.device_count()} GPUs are visible; this program trains on the first")
+        if free < 0.8 * total:
+            log(f"!! check: {(total - free) / 1e9:.0f} GB of the card are in use by something else")
+        try:
+            card_test(torch.device("cuda"))
+            log("check: a bf16 step, fused AdamW, the transforms, the batch augmentation and the pitch tracker "
+                "run on the card")  # fmt: skip
+        except Exception as error:
+            problems.append(f"the test on the GPU failed ({type(error).__name__}: {str(error)[:160]}). A PyTorch "
+                            "older than the card gives this: pip install -U torch, then run again")
+    elif cpu_allowed:
+        log("check: no GPU; the stages will train on the CPU as asked (a test, not a real run)")
+        try:
+            card_test(torch.device("cpu"))
+        except Exception as error:
+            problems.append(f"the test on the CPU failed ({type(error).__name__}: {str(error)[:160]})")
+    else:
+        problems.append(
+            "no GPU is visible to PyTorch (torch.cuda.is_available() is False). Check nvidia-smi, and that "
+            f"PyTorch {torch.__version__} is a CUDA build; --allow-cpu runs on the CPU for a test"
+        )
+    here = machine()
+    free_gb, need_gb = shutil.disk_usage(root).free / 1e9, disk_needed_gb(args)
+    log(f"check: {here['cores']} CPU cores, {here['ram_gb']:.0f} GB RAM, {here['shm_gb']:.0f} GB shared memory, "
+        f"{free_gb:.0f} GB free on the disk (the run fills about {need_gb:.0f} GB)")  # fmt: skip
+    if free_gb < need_gb and os.environ.get("HELIX_SKIP_DISK_CHECK") != "1":
+        problems.append(f"{free_gb:.0f} GB free under {root} and the run fills about {need_gb:.0f} GB: lower "
+                        "--emilia-hours or point --root at a bigger disk")  # fmt: skip
+    if here["shm_gb"] < 4.0 and torch.cuda.is_available():
+        log("check: shared memory is small, so the batch workers run as threads; they only read files, so that "
+            "is no longer slow")  # fmt: skip
+    if args.emilia_hours > 0 and token():
+        wrong = mp3_problem(args.sample_rate)
+        if wrong:
+            problems.append(f"the speech clips are MP3 and {wrong}")
+        else:
+            log("check: MP3 is read")
+    # the account
+    if not token():
+        if args.hf_repo or args.emilia_hours > 0:
+            problems.append('no Hugging Face token (HF_TOKEN): the speech data and the push need one; '
+                            '--hf-repo "" --emilia-hours 0 runs without')  # fmt: skip
+    else:
+        api = hub_api()
+        try:
+            api.whoami()
+            log("check: the token is valid")
+        except Exception as error:
+            problems.append(f"the Hugging Face token is refused ({type(error).__name__}: {str(error)[:80]})")
+            api = None
+        if api is not None and args.hf_repo:
+            try:
+                with contextlib.suppress(Exception):  # may write but not create: the upload below decides
+                    api.create_repo(args.hf_repo, exist_ok=True, private=not args.public)
+                stamp = f"checked {time.strftime('%Y-%m-%d %H:%M:%S')}\n".encode()
+                api.upload_file(path_or_fileobj=stamp, path_in_repo="markers/check", repo_id=args.hf_repo,
+                                commit_message="preflight check")  # fmt: skip
+                log(f"check: the token writes to {args.hf_repo}")
+            except Exception as error:
+                problems.append(f"the token cannot write to {args.hf_repo} ({type(error).__name__}: "
+                                f"{str(error)[:100]}): give it write access to that repo")  # fmt: skip
+        if api is not None and args.emilia_hours > 0 and "emilia-yodas" not in args.skip:
+            try:
+                from huggingface_hub import snapshot_download
+
+                emilia = root / "raw" / "emilia-yodas"
+                if archive_extracted(emilia, "EN-B000000.tar") or any(emilia.rglob("EN-B000000.tar")):
+                    log("check: the first speech archive is already on disk")
+                else:
+                    began = time.time()
+                    snapshot_download("amphion/Emilia-Dataset", repo_type="dataset", local_dir=str(emilia),
+                                      allow_patterns=["Emilia-YODAS/EN/EN-B000000.tar"], token=token())  # fmt: skip
+                    took = max(1e-3, time.time() - began)
+                    got = sum(p.stat().st_size for p in emilia.rglob("EN-B000000.tar"))
+                    if got < 1 << 20:
+                        raise OSError("the first archive did not arrive")
+                    log(f"check: the speech data is open to this token; the first archive ({got / 1e9:.2f} GB) "
+                        f"came at {got / 1e6 / took:.0f} MB/s and is kept for the data stage")  # fmt: skip
+            except Exception as error:
+                problems.append(
+                    f"the speech data cannot be read with this token ({type(error).__name__}: {str(error)[:100]}). "
+                    "Open https://huggingface.co/datasets/amphion/Emilia-Dataset signed in as the token's account "
+                    "and accept the terms, or pass --emilia-hours 0 to train without speech"
+                )
+    # the download routes of the singing sets
+    sources = {**CLEAN_SOURCES, **(NONCOMMERCIAL_SOURCES if noncommercial(args) else {})}
+    for name, info in sources.items():
+        if name in args.skip or name == "slakh2100" or source_on_disk(root / "raw" / name):
+            continue
+        try:
+            files = zenodo_files(info["zenodo"])
+            files = [f for f in files if f["name"].lower().endswith((".zip", ".tar.gz", ".tgz"))]
+            refused = licence_problem(files, noncommercial(args))
+            if refused:
+                log(f"!! check: {name}: {refused}; the data stage will leave it out")
+                continue
+            got, took = first_bytes(files[0]["url"]) if files else (0, 1.0)
+            if got < 1024:
+                raise OSError("the download route gave no data")
+            licence = files[0].get("licence") or "licence not stated"
+            log(f"check: {name} answers ({sum(f['size'] for f in files) / 1e9:.1f} GB, {licence}, "
+                f"{got / 1e6 / took:.1f} MB/s on one connection; the download uses sixteen)")  # fmt: skip
+        except Exception as error:
+            problems.append(f"{name} (zenodo.org record {info['zenodo']}) does not answer "
+                            f"({type(error).__name__}: {str(error)[:80]})")  # fmt: skip
+    if problems:
+        for problem in problems:
+            log(f"!! check: {problem}")
+        raise CheckFailed(f"{len(problems)} problem(s) found before the run: " + " | ".join(problems))
+    if getattr(args, "no_rehearsal", False):
+        log("check: the rehearsal is skipped (--no-rehearsal)")
+    else:
+        rehearse(args)
+    log("check: passed")
+    mark(root, "check")
 
 
 # ------------------------------------------------------------------------------------------ setup --
@@ -869,7 +1428,6 @@ def stage_setup(args) -> None:
     root = Path(args.root)
     for sub in ("raw", "uploads", "prepared", "codec", "runs", "eval", "markers", "hf"):
         (root / sub).mkdir(parents=True, exist_ok=True)
-    os.environ.setdefault("HF_HOME", str(root / "hf"))
     if not torch.cuda.is_available():
         log("!! no GPU visible; the data stages run, training will not")
     else:
@@ -893,10 +1451,22 @@ def stage_setup(args) -> None:
 # ------------------------------------------------------------------------------------------- data --
 CLEAN_SOURCES = {
     "vocalset": {"zenodo": "1193957", "note": "20 pro singers, techniques, CC BY 4.0"},
-    "dagstuhl-choirset": {"zenodo": "4607766", "note": "choir close mics with F0, CC BY 4.0"},
-    "esmuc": {"zenodo": "5848990", "note": "12 singers, F0 + notes, CC BY 4.0"},
     "slakh2100": {"zenodo": "4599666", "note": "synthesized instrumentals for augmentation, CC BY 4.0"},
 }
+#: Zenodo lists these two as CC BY-NC-SA 4.0 and CC BY-NC 4.0 (read on 2026-11-29). Until 2.6.0 this program
+#: called them CC BY 4.0 and trained on them. They are fetched and trained on only with --train-on-noncommercial,
+#: and a model trained with them is not for commercial use.
+NONCOMMERCIAL_SOURCES = {
+    "dagstuhl-choirset": {"zenodo": "4607766", "note": "choir close mics with F0, CC BY-NC-SA 4.0"},
+    "esmuc": {"zenodo": "5848990", "note": "12 singers, F0 + notes, CC BY-NC 4.0"},
+}
+#: one Emilia-YODAS EN archive: 68.1 h in 25,482 clips of 820 speakers (EN-B000000.tar, measured), 1.09 GB each
+EMILIA_SHARD_HOURS = 68.0
+
+
+def emilia_shards(hours: float) -> int:
+    """Archives to fetch for at least ``hours`` of speech."""
+    return max(1, math.ceil(hours / EMILIA_SHARD_HOURS)) if hours > 0 else 0
 RESEARCH_SOURCES = {
     "gtsinger": "AaronZ345/GTSinger",  # CC BY-NC-SA: evaluation and research only
 }
@@ -907,6 +1477,7 @@ def zenodo_files(record: str) -> list[dict]:
 
     with urllib.request.urlopen(f"https://zenodo.org/api/records/{record}", timeout=60) as response:
         payload = json.load(response)
+    licence = str(((payload.get("metadata") or {}).get("license") or {}).get("id", "")).lower()
     return [
         {
             "name": f["key"],
@@ -914,9 +1485,22 @@ def zenodo_files(record: str) -> list[dict]:
             "size": int(f.get("size", 0) or 0),
             "checksum": f.get("checksum", ""),
             "record": record,
+            "licence": licence,
         }
         for f in payload.get("files", [])
     ]
+
+
+def licence_problem(files: list[dict], allow_noncommercial: bool) -> str | None:
+    """Why a source may not be trained on, from the licence its publisher states today (None: it may). A set
+    that turns out to be non-commercial ("nc") or no-derivatives ("nd") is refused unless that was asked for."""
+    licence = next((f.get("licence", "") for f in files if f.get("licence")), "")
+    parts = set(licence.replace("_", "-").split("-"))
+    if "nd" in parts:
+        return f"its licence is {licence}: no derivatives, so nothing may be trained on it"
+    if "nc" in parts and not allow_noncommercial:
+        return f"its licence is {licence}: not for commercial use (--train-on-noncommercial trains on it anyway)"
+    return None
 
 
 def alternate_url(info: dict) -> str | None:
@@ -1111,6 +1695,16 @@ def _fetch_parallel(url: str, tmp: Path, size: int, log=log, connections: int = 
     return tmp.stat().st_size
 
 
+def retry_after(error: Exception) -> float:
+    """Seconds a server asks to wait (HTTP 429 or 503 with Retry-After), capped at five minutes; 0 otherwise."""
+    if getattr(error, "code", None) not in (429, 503):
+        return 0.0
+    try:
+        return min(300.0, max(1.0, float((getattr(error, "headers", None) or {}).get("Retry-After", 60))))
+    except (TypeError, ValueError):
+        return 60.0
+
+
 def download(
     url: str,
     target: Path,
@@ -1147,7 +1741,7 @@ def download(
         log(f"  {target.name}: resuming, {partial / 1e6:,.0f} of {size / 1e6:,.0f} MB already on disk")
     else:
         log(f"downloading {url} -> {target.name}" + (f" ({size / 1e9:.2f} GB)" if size else ""))
-    problem, stalls, attempt, ranges_refused = "not started", 0, 0, False
+    problem, stalls, attempt, ranges_refused, limited = "not started", 0, 0, False, 0
     while stalls < attempts:
         route = routes[attempt % len(routes)]
         before = tmp.stat().st_size if tmp.exists() else 0
@@ -1167,6 +1761,12 @@ def download(
         except Exception as error:
             have = tmp.stat().st_size if tmp.exists() else 0
             log(f"  pass {attempt}: {type(error).__name__}: {str(error)[:100]} ({have / 1e6:.0f} MB on disk)")
+            wait = retry_after(error)
+            if wait and limited < 10:  # the server's rate limit: wait as long as it says, then go on
+                limited += 1
+                log(f"  the server asks for a pause of {wait:.0f} s (rate limit)")
+                time.sleep(wait)
+                continue
             stalls = 0 if have > before else stalls + 1
             time.sleep(min(60, 5 * stalls))
             continue
@@ -1191,11 +1791,20 @@ def stage_data(args) -> None:
     root = Path(args.root)
     raw = root / "raw"
     found = {}
-    for name, info in CLEAN_SOURCES.items():
+    sources = {**CLEAN_SOURCES, **(NONCOMMERCIAL_SOURCES if noncommercial(args) else {})}
+    if noncommercial(args):
+        log("!! --train-on-noncommercial: Dagstuhl ChoirSet (CC BY-NC-SA) and ESMUC (CC BY-NC) are trained on; the "
+            "model is then not for commercial use")  # fmt: skip
+    for name, info in sources.items():
         if name in args.skip:
             continue
         try:
             files = zenodo_files(info["zenodo"])
+            refused = licence_problem(files, noncommercial(args))
+            if refused:
+                log(f"!! {name}: {refused}; skipped")
+                args.skip = [*args.skip, name]  # not wanted any more: the data stage is whole without it
+                continue
             kept = [
                 f
                 for f in files
@@ -1232,24 +1841,27 @@ def stage_data(args) -> None:
         try:
             from huggingface_hub import snapshot_download
 
-            # Emilia-YODAS is the CC BY 4.0 half (1,362 EN archives named EN-B000000.tar ...; about 50 h each):
+            # Emilia-YODAS is the CC BY 4.0 half (1,362 EN archives named EN-B000000.tar ...; about 68 h each):
             # fetch exactly the first N, by name, and only those whose clips are not already unpacked (the tar is
             # deleted once its clips are out, so the tar being gone means nothing)
             emilia = raw / "emilia-yodas"
-            shards = [f"EN-B{i:06d}" for i in range(max(1, int(args.emilia_hours / 50)))]
+            shards = [f"EN-B{i:06d}" for i in range(emilia_shards(args.emilia_hours))]
             todo = [s for s in shards if not archive_extracted(emilia, s + ".tar")]
             if todo:
                 log(f"emilia-yodas: {len(shards) - len(todo)} of {len(shards)} shards already on disk; "
-                    f"downloading {len(todo)}")  # fmt: skip
-                for shard in todo:  # one at a time, so a session about to end does not start another
-                    stop_if_session_ends(args, "data (emilia-yodas)")
-                    snapshot_download(
-                        "amphion/Emilia-Dataset",
-                        repo_type="dataset",
-                        allow_patterns=[f"Emilia-YODAS/EN/{shard}.tar"],
-                        local_dir=str(emilia),
-                        token=token(),
-                    )
+                    f"downloading {len(todo)} ({len(todo) * 1.09:.1f} GB), all at once")  # fmt: skip
+                stop_if_session_ends(args, "data (emilia-yodas)")
+                began = time.time()
+                snapshot_download(  # one call, every shard at once: a call a shard listed the whole set each time
+                    "amphion/Emilia-Dataset",
+                    repo_type="dataset",
+                    allow_patterns=[f"Emilia-YODAS/EN/{shard}.tar" for shard in todo],
+                    local_dir=str(emilia),
+                    token=token(),
+                    max_workers=min(16, len(todo)),
+                )
+                took = max(1e-3, time.time() - began)
+                log(f"emilia-yodas: {len(todo)} shards in {took:.0f} s ({len(todo) * 1090 / took:.0f} MB/s)")
             else:
                 log(f"emilia-yodas: all {len(shards)} shards already on disk, not downloaded again")
             stop_if_session_ends(args, "data (emilia-yodas)")
@@ -1301,10 +1913,28 @@ def emilia_speaker(path: Path) -> str:
     return match.group(1) if match else path.parent.name
 
 
+#: VocalSet's technique folders in the model's names; a folder that is not here keeps its own name (lip_trill,
+#: vocal_fry, trillo, inhaled, fast_forte ...), which training reads as plain
+VOCALSET_TECHNIQUES = {"belt": "belting", "breathy": "breathy", "vibrato": "vibrato", "vibrado": "vibrato",
+                       "straight": "plain", "spoken": "plain"}  # fmt: skip
+
+
+def vocalset_singer(path: Path) -> str:
+    """``f1_arpeggios_belt_c_a.wav`` -> ``vocalset/f1``."""
+    return "vocalset/" + path.stem.split("_")[0]
+
+
+def vocalset_technique(path: Path) -> str:
+    """The technique of a VocalSet take, from its folder (``.../arpeggios/belt/f1_arpeggios_belt_c_a.wav``)."""
+    name = path.parent.name.lower()
+    return VOCALSET_TECHNIQUES.get(name, name or "plain")
+
+
 def stage_prepare(args) -> None:
     import torch
 
     from helix_lm.music.data import PITCH_TRACKER, find_audio, prepare_uploads, refresh_pitch
+    from helix_lm.music.prepare_cache import RULE
     from helix_lm.music.separation import try_pretrained
 
     root = Path(args.root)
@@ -1313,29 +1943,47 @@ def stage_prepare(args) -> None:
     log("separator:", "HT-Demucs (MIT)" if separate else "none (install demucs); full songs will be rejected")
     log(f"measurements on {device}, {loader_workers(args.prepare_workers)} workers")
     manifests = {}
+    # folder, full songs, accent, song analysis, singer of a file, domain, the dryness gate, technique of a file.
+    # VocalSet was recorded in a studio booth: its room is measured and written down, never a reason to turn a
+    # take away. Uploads and speech found in the wild go through the gate.
     sources = [
-        ("uploads", args.uploads_are_mixtures, args.upload_accent, True, None, "singing"),
-        ("raw/vocalset", False, "unknown", True, lambda p: "vocalset/" + p.stem.split("_")[0], "singing"),
-        ("raw/dagstuhl-choirset", False, "unknown", True, None, "choir"),
-        ("raw/esmuc", False, "unknown", True, None, "choir"),
-        ("raw/emilia-yodas", False, "unknown", False, emilia_speaker, "speech"),  # speech: no song analysis
+        ("uploads", args.uploads_are_mixtures, args.upload_accent, True, None, "singing", True, None),
+        ("raw/vocalset", False, "unknown", True, vocalset_singer, "singing", False, vocalset_technique),
+        ("raw/dagstuhl-choirset", False, "unknown", True, None, "choir", True, None),
+        ("raw/esmuc", False, "unknown", True, None, "choir", True, None),
+        ("raw/emilia-yodas", False, "unknown", False, emilia_speaker, "speech", True, None),  # no song analysis
     ]
-    for folder, is_mixture, accent, analysis, singer_of, domain in sources:
+    for folder, is_mixture, accent, analysis, singer_of, domain, gate, technique_of in sources:
         path = root / folder
         if not path.exists() or not find_audio([path]):
+            continue
+        if folder in NONCOMMERCIAL_FOLDERS and not noncommercial(args):
+            log(f"{folder}: on disk but licensed for non-commercial use only; left out "
+                "(--train-on-noncommercial prepares and trains on it)")  # fmt: skip
             continue
         out = root / "prepared" / folder.replace("/", "_")
         if (out / "manifest.json").exists() and not args.force:
             manifests[folder] = json.loads((out / "manifest.json").read_text())
-            if manifests[folder].get("pitch_tracker") != PITCH_TRACKER:  # prepared by 2.3 or before
-                manifests[folder] = refresh_pitch(out, manifests[folder], args.sample_rate, device=device,
-                                                  should_stop=session().wrap_up, log=log)  # fmt: skip
-            continue
+            if manifests[folder].get("rule") != RULE:  # prepared by 2.6.0 or before: the dryness check was wrong
+                log(f"{folder}: prepared under an older dryness check; its clips are measured again")
+                del manifests[folder]
+            else:
+                if manifests[folder].get("pitch_tracker") != PITCH_TRACKER:  # prepared by 2.3 or before
+                    manifests[folder] = refresh_pitch(out, manifests[folder], args.sample_rate, device=device,
+                                                      should_stop=should_stop, log=log)  # fmt: skip
+                continue
         from helix_lm.music.prepare_cache import progress
 
         files = find_audio([path])
         ready, _ = progress(out, files)
         log(f"preparing {folder}: {len(files)} files" + (f", {ready} done by an earlier run" if ready else ""))
+        began = time.time()
+
+        def said(done: int, total: int, folder=folder, began=began) -> None:
+            rate = done / max(1e-6, time.time() - began)
+            left = (total - done) / max(rate, 1e-6) / 60
+            log(f"  {folder}: {done:,} of {total:,} clips ({rate:.0f} a second, about {left:.0f} min left)")
+
         manifests[folder] = prepare_uploads(
             [path],
             out,
@@ -1350,13 +1998,29 @@ def stage_prepare(args) -> None:
             workers=loader_workers(args.prepare_workers),
             singer_of=singer_of,
             domain=domain,
-            should_stop=session().wrap_up,
+            should_stop=should_stop,
+            gate=gate,
+            technique_of=technique_of,
+            progress=said,
         )
-        log(f"  {folder}: {manifests[folder]['accepted']} clips accepted, {manifests[folder]['hours']:.1f} h")
-    hours = sum(m.get("hours", 0) for m in manifests.values())
+        made = manifests[folder]
+        clips = max(1, len(made.get("clips", [])))
+        log(f"  {folder}: {made['accepted']:,} of {clips:,} clips accepted, "
+            f"{made.get('accepted_hours', made['hours']):.1f} h of {made['hours']:.1f} h")  # fmt: skip
+        if made["accepted"] < 0.5 * clips:
+            reasons: dict[str, int] = {}
+            for clip in made.get("clips", []):
+                if not clip.get("accepted"):
+                    key = re.sub(r"[0-9.]+", "N", str(clip.get("reason", "")))[:60]
+                    reasons[key] = reasons.get(key, 0) + 1
+            worst = sorted(reasons.items(), key=lambda kv: -kv[1])[:3]
+            log(f"!! {folder}: under half of the clips were accepted; the reasons: {worst}")
+    hours = sum(m.get("accepted_hours", m.get("hours", 0)) for m in manifests.values())
     accepted = sum(m.get("accepted", 0) for m in manifests.values())
     all_gaps = [g for m in manifests.values() for g in m.get("gaps", [])]
-    log(f"prepared: {accepted} clips accepted, {hours:.1f} h; gaps: {all_gaps[:6]}")
+    log(f"prepared: {accepted:,} clips accepted, {hours:.1f} h to train on; gaps: {all_gaps[:6]}")
+    if accepted == 0:
+        raise RuntimeError("no clip was accepted by the prepare stage: there is nothing to train on")
     (root / "prepared" / "summary.json").write_text(
         json.dumps({"hours": hours, "accepted": accepted, "sources": list(manifests)}, indent=1)
     )
@@ -1364,6 +2028,48 @@ def stage_prepare(args) -> None:
 
 
 # ------------------------------------------------------------------------------------------ codec --
+class CheckFailed(RuntimeError):
+    """The machine or the account cannot run the program. It stops at once and is not tried again: a stage
+    started again cannot grow a GPU."""
+
+
+def train_device(args):
+    """The card the stage trains on. Without one, training would crawl on the CPU through the paid hours and
+    get nowhere, so the stage refuses to start unless --allow-cpu is given (tests and rehearsals)."""
+    import torch
+
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    if getattr(args, "allow_cpu", False) or os.environ.get("HELIX_ALLOW_CPU") == "1":
+        return torch.device("cpu")
+    raise CheckFailed(
+        "no GPU is visible to PyTorch (torch.cuda.is_available() is False): training will not run on the CPU. "
+        "Check nvidia-smi and that PyTorch is a CUDA build; --allow-cpu trains on the CPU anyway, for a test"
+    )
+
+
+def adamw(parameters, lr: float, device, betas=(0.8, 0.99)):
+    """AdamW, with its fused kernel on a GPU (one call for all parameters instead of one a tensor)."""
+    import torch
+
+    return torch.optim.AdamW(parameters, lr=lr, betas=betas, fused=device.type == "cuda")
+
+
+def restore_optimizer(optimizer, saved, what: str, device=None) -> None:
+    """The optimizer's moments from a checkpoint, so a resumed stage does not start with cold ones. A state that
+    does not fit (a checkpoint of 2.6.0 or before has none) is said and left out."""
+    if not saved:
+        return
+    try:
+        optimizer.load_state_dict(saved)
+        if device is not None:
+            for group in optimizer.param_groups:
+                if "fused" in group:
+                    group["fused"] = device.type == "cuda"
+    except Exception as error:
+        log(f"{what}: the optimizer starts fresh ({type(error).__name__}: {str(error)[:60]})")
+
+
 def stage_codec(args) -> None:
     import torch
 
@@ -1377,7 +2083,7 @@ def stage_codec(args) -> None:
         log("codec stage skipped (--codec-hours 0)")
         mark(root, "codec")
         return
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = train_device(args)
     config = CodecConfig.at_frame_rate(args.codec_rate, sample_rate=args.sample_rate)
     codec, disc = AudioCodec(config).to(device), MultiPeriodDiscriminator().to(device)
     files = find_audio([root / "prepared"])
@@ -1389,20 +2095,22 @@ def stage_codec(args) -> None:
     (root / "codec").mkdir(parents=True, exist_ok=True)  # every stage makes its own folder: no order dependence
     ckpt = root / "codec" / "codec.pt"
     step = 0
-    if ckpt.exists():
-        state = torch.load(ckpt, map_location=device)
+    opt_g = adamw(codec.parameters(), 1e-4, device)
+    opt_d = adamw(disc.parameters(), 1e-4, device)
+    state = load_checkpoint(ckpt, device, "codec")
+    if state is not None:
         codec.load_state_dict(state["codec"])
         disc.load_state_dict(state["disc"])
         step = state["step"]
-    opt_g = torch.optim.AdamW(codec.parameters(), lr=1e-4, betas=(0.8, 0.99))
-    opt_d = torch.optim.AdamW(disc.parameters(), lr=1e-4, betas=(0.8, 0.99))
-    budget = Budget(args.codec_hours, checkpoint_meta(ckpt).get("hours", 0.0) if ckpt.exists() else 0.0)
+        restore_optimizer(opt_g, state.get("opt_g"), "codec", device)
+        restore_optimizer(opt_d, state.get("opt_d"), "codec discriminator", device)
+    budget = Budget(args.codec_hours, float(state.get("hours", 0.0)) if state else 0.0)
     crop = int(1.5 * args.sample_rate)
     g = torch.Generator().manual_seed(step)
     sizer = BatchSizer(args.batch if args.batch > 0 else (96 if device.type == "cuda" else 4), "codec", device,
                        fixed=args.batch > 0)  # fmt: skip
     # the schedule counts clips, not steps, so a bigger batch does not delay the discriminator
-    clips_seen = int(state.get("clips", step * 96)) if ckpt.exists() else 0
+    clips_seen = int(state.get("clips", step * 96)) if state else 0
     speech_files = [f for f in files if "emilia" in str(f)]
     sung_files = [f for f in files if "emilia" not in str(f)] or files
     log(
@@ -1421,7 +2129,7 @@ def stage_codec(args) -> None:
     log(f"codec: {len(high_files)} high-register files get {args.high_register_share:.0%} of each batch")
     from helix_lm.audio.codec import codebook_usage_by_register
     from helix_lm.audio.refiner import high_band_loss
-    from helix_lm.music.regularize import augment
+    from helix_lm.music.regularize import augment_batch
 
     def pick_file(gen) -> Path:
         draw = float(torch.rand((), generator=gen))
@@ -1441,51 +2149,72 @@ def stage_codec(args) -> None:
         return wave[start : start + length]
 
     def make_batch(gen, n: int) -> torch.Tensor:
-        batch = []
-        for _ in range(n):
-            wave = crop_of(pick_file(gen), crop, gen)
-            if float(torch.rand((), generator=gen)) < args.augment_prob:  # rooms, EQ, noise: "clean" is not a domain
-                wave, _ = augment(wave, args.sample_rate, seed=int(torch.randint(0, 1 << 30, (), generator=gen)))
-            batch.append(wave)
-        return torch.stack(batch)[:, None]
+        # the workers only read and cut: the rooms, EQ and noise are put on by the GPU, a whole batch at once
+        return torch.stack([crop_of(pick_file(gen), crop, gen) for _ in range(n)])[:, None]
+
+    def save() -> None:
+        if not all_finite(codec, disc):
+            raise RuntimeError("codec: a weight is not a number; not saved, going back to the last checkpoint")
+        save_checkpoint(
+            {
+                "codec": codec.state_dict(),
+                "disc": disc.state_dict(),
+                "opt_g": opt_g.state_dict(),
+                "opt_d": opt_d.state_dict(),
+                "step": step,
+                "clips": clips_seen,
+                "config": config.__dict__,
+                "hours": budget.elapsed,
+            },
+            ckpt,
+        )
 
     audit_high = torch.stack([crop_of(f, crop, g) for f in high_files[:16]]) if high_files else None
     audit_low = torch.stack([crop_of(f, crop, g) for f in low_files[:16]]) if high_files else None
     prefetch = Prefetcher(make_batch, lambda: sizer.size, chunk=16, workers=loader_workers(args.loader_workers),
                           seed=step, device=device, mode=args.loader_mode)  # fmt: skip
-    log(f"codec: {prefetch.workers} {prefetch.kind} build the batches")
+    log(f"codec: {prefetch.workers} {prefetch.kind} read the clips; rooms, EQ and noise are added on {device}")
     last_save = time.time()
+    watch, watch_d = Watch("codec", device), Watch("codec discriminator", device)
+    budget.start = time.time()  # the hours count training, not the set-up above
     while keep_going(budget, root):
         wave = prefetch.get().to(device, non_blocking=True)
-        disc_on = clips_seen > 5000 * 96
+        disc_on = clips_seen > CODEC_DISC_AFTER
         try:
-            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
+            wave = augment_batch(wave[:, 0], args.sample_rate, prob=args.augment_prob)[:, None]
+            with watch.cast():
                 out = codec(wave)
                 terms = codec_losses(
                     out,
                     wave,
                     config,
                     discriminator=disc if disc_on else None,
-                    time_weight=1.0 if clips_seen < 20000 * 96 else 0.1,
+                    time_weight=1.0 if clips_seen < CODEC_TIME_WEIGHT_AFTER else 0.1,
                 )
                 terms["high_band"] = 2.0 * high_band_loss(out["recon"].float(), wave.float(), args.sample_rate)
                 terms["total"] = terms["total"] + terms["high_band"]
-            opt_g.zero_grad()
+            opt_g.zero_grad(set_to_none=True)
             terms["total"].backward()
-            torch.nn.utils.clip_grad_norm_(codec.parameters(), 10.0)
-            opt_g.step()
-            if disc_on:
+            taken = watch.ok(torch.nn.utils.clip_grad_norm_(codec.parameters(), 10.0))
+            if taken:
+                opt_g.step()
+            if taken and disc_on:
                 d_loss = discriminator_loss(disc, out["recon"].float(), wave)
-                opt_d.zero_grad()
+                opt_d.zero_grad(set_to_none=True)
                 d_loss.backward()
-                opt_d.step()
+                if watch_d.ok(torch.nn.utils.clip_grad_norm_(disc.parameters(), 1e9)):  # the norm; nothing clipped
+                    opt_d.step()
         except torch.cuda.OutOfMemoryError:
             opt_g.zero_grad(set_to_none=True)
             opt_d.zero_grad(set_to_none=True)
             del wave
+            out = terms = None
             torch.cuda.empty_cache()
             prefetch.drain()
             log(f"codec out of memory: batch now {sizer.out_of_memory()}")
+            continue
+        if not taken:
+            opt_g.zero_grad(set_to_none=True)
             continue
         step += 1
         clips_seen += wave.shape[0]
@@ -1495,8 +2224,9 @@ def stage_codec(args) -> None:
                 f"codec step {step}: mel {terms['mel'].item():.3f} high-band {terms['high_band'].item():.3f} "
                 f"commit {terms['commitment'].item():.4f} usage {codec.quantizer.semantic.usage():.0%} "
                 f"batch {wave.shape[0]}, GPU waited for data {prefetch.wait_share():.0%}"
+                + (f", {watch.skipped + watch_d.skipped} steps skipped" if watch.skipped + watch_d.skipped else "")
             )
-        if step % 2000 == 0 and audit_high is not None:
+        if step % CODEC_AUDIT_EVERY == 0 and audit_high is not None:
             codec.eval()
             audit = codebook_usage_by_register(codec, audit_high.to(device), audit_low.to(device))
             codec.train()
@@ -1508,32 +2238,12 @@ def stage_codec(args) -> None:
                 + " ".join(f"{u:.0%}" for u in audit["low"])
                 + (" !! upper tiers starved on the high register" if audit["starved"] else " (ok)")
             )
-        if step % 2000 == 0 or time.time() - last_save > 1800:
-            save_checkpoint(
-                {
-                    "codec": codec.state_dict(),
-                    "disc": disc.state_dict(),
-                    "step": step,
-                    "clips": clips_seen,
-                    "config": config.__dict__,
-                    "hours": budget.elapsed,
-                },
-                ckpt,
-            )
+        if step % CODEC_SAVE_EVERY == 0 or time.time() - last_save > SAVE_SECONDS:
+            save()
             last_save = time.time()
             hub_push(args, reason=f"codec step {step}")
     prefetch.close()
-    save_checkpoint(
-        {
-            "codec": codec.state_dict(),
-            "disc": disc.state_dict(),
-            "step": step,
-            "clips": clips_seen,
-            "config": config.__dict__,
-            "hours": budget.elapsed,
-        },
-        ckpt,
-    )
+    save()
     log(f"codec saved at step {step}")
     stop_if_session_ends(args, "codec")
     mark(root, "codec")
@@ -1584,7 +2294,7 @@ def stage_refiner(args) -> None:
         log("refiner stage skipped (--refiner-hours 0)")
         mark(root, "refiner")
         return
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = train_device(args)
     codec = load_codec(root, device)
     if codec is None:
         log("!! no codec (run the codec stage first)")
@@ -1600,21 +2310,23 @@ def stage_refiner(args) -> None:
     )
     refiner = HarmonicNoiseRefiner(config).to(device)
     disc = MultiPeriodDiscriminator().to(device)
-    opt = torch.optim.AdamW(refiner.parameters(), lr=2e-4, betas=(0.8, 0.99))
-    opt_d = torch.optim.AdamW(disc.parameters(), lr=2e-4, betas=(0.8, 0.99))
+    opt = adamw(refiner.parameters(), 2e-4, device)
+    opt_d = adamw(disc.parameters(), 2e-4, device)
     step = 0
-    if ckpt.exists():
-        state = torch.load(ckpt, map_location=device)
+    state = load_checkpoint(ckpt, device, "refiner")
+    if state is not None:
         refiner.load_state_dict(state["refiner"])
         disc.load_state_dict(state["disc"])
         step = state["step"]
+        restore_optimizer(opt, state.get("opt"), "refiner", device)
+        restore_optimizer(opt_d, state.get("opt_d"), "refiner discriminator", device)
         log(f"refiner resumed at step {step}")
         warn_if_codec_moved(root, ckpt, "refiner")
     log(f"refiner: {refiner.num_parameters() / 1e6:.1f}M parameters, {len(files)} clips, {args.refiner_hours:.0f} h")
-    budget = Budget(args.refiner_hours, checkpoint_meta(ckpt).get("hours", 0.0) if ckpt.exists() else 0.0)
+    budget = Budget(args.refiner_hours, float(state.get("hours", 0.0)) if state else 0.0)
     sizer = BatchSizer(max(4, args.batch if args.batch > 0 else (48 if device.type == "cuda" else 4)), "refiner",
                        device, fixed=args.batch > 0)  # fmt: skip
-    clips_seen = int(state.get("clips", step * 48)) if ckpt.exists() else 0
+    clips_seen = int(state.get("clips", step * 48)) if state else 0
     need = int(2.0 * args.sample_rate)
     hop_fine = config.hop
     tf = need // hop_fine
@@ -1622,10 +2334,14 @@ def stage_refiner(args) -> None:
     last_save = time.time()
 
     def save() -> None:
+        if not all_finite(refiner, disc):
+            raise RuntimeError("refiner: a weight is not a number; not saved, going back to the last checkpoint")
         save_checkpoint(
             {
                 "refiner": refiner.state_dict(),
                 "disc": disc.state_dict(),
+                "opt": opt.state_dict(),
+                "opt_d": opt_d.state_dict(),
                 "step": step,
                 "clips": clips_seen,
                 "config": config.__dict__,
@@ -1634,7 +2350,7 @@ def stage_refiner(args) -> None:
             ckpt,
         )
 
-    from helix_lm.music.regularize import augment
+    from helix_lm.music.regularize import augment_batch
 
     def make_batch(gen, n: int):
         waves = []
@@ -1643,43 +2359,54 @@ def stage_refiner(args) -> None:
             if wave.shape[-1] < need:
                 wave = torch.nn.functional.pad(wave, (0, need - wave.shape[-1]))
             start = int(torch.randint(0, wave.shape[-1] - need + 1, (), generator=gen))
-            wave = wave[start : start + need]
-            if float(torch.rand((), generator=gen)) < args.augment_prob:
-                wave, _ = augment(wave, args.sample_rate, seed=int(torch.randint(0, 1 << 30, (), generator=gen)))
-            waves.append(wave)
-        waves = torch.stack(waves)
-        # the pitch track is CPU work: done here, in the workers, so the GPU never waits on it
-        f0_fine = estimate_f0(waves, args.sample_rate, frame_rate=config.fine_rate)[:, :tf]
-        return waves, torch.nn.functional.pad(f0_fine, (0, tf - f0_fine.shape[-1]))
+            waves.append(wave[start : start + need])
+        return torch.stack(waves)  # read and cut only: augmentation and the pitch track run on the GPU
+
+    def pitch_of(waves: torch.Tensor) -> torch.Tensor:
+        """The 100 Hz pitch track of a batch on its own device, 256 clips at a time. On the CPU this was most of
+        what the batch workers did (18 ms a clip, more than reading and augmenting together)."""
+        parts = [estimate_f0(part, args.sample_rate, frame_rate=config.fine_rate)[:, :tf] for part in waves.split(256)]
+        track = torch.cat(parts)
+        return torch.nn.functional.pad(track, (0, tf - track.shape[-1]))
 
     prefetch = Prefetcher(make_batch, lambda: sizer.size, chunk=8, workers=loader_workers(args.loader_workers),
                           seed=step, device=device, mode=args.loader_mode)  # fmt: skip
-    log(f"refiner: {prefetch.workers} {prefetch.kind} build the batches and their pitch tracks")
+    log(f"refiner: {prefetch.workers} {prefetch.kind} read the clips; augmentation and pitch tracks on {device}")
+    watch, watch_d = Watch("refiner", device), Watch("refiner discriminator", device)
+    budget.start = time.time()  # the hours count training, not the set-up above
     while keep_going(budget, root):
-        wave, f0_fine = prefetch.get()
-        wave = wave.to(device, non_blocking=True)
-        f0_fine = f0_fine.to(device, non_blocking=True)
-        disc_on = clips_seen > 2000 * 48
+        wave = prefetch.get().to(device, non_blocking=True)
+        disc_on = clips_seen > REFINER_DISC_AFTER
         try:
             with torch.no_grad():
+                wave = augment_batch(wave, args.sample_rate, prob=args.augment_prob)
+                f0_fine = pitch_of(wave)
                 frames = codec.listen(wave)
                 recon = codec.decode_frames(frames)[:, :, :need]
-            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
+            with watch.cast():
                 out = refiner(recon, frames, f0_fine)
                 terms = refiner_losses(out, wave, args.sample_rate, disc if disc_on else None)
-            opt.zero_grad()
+            opt.zero_grad(set_to_none=True)
             terms["total"].backward()
-            torch.nn.utils.clip_grad_norm_(refiner.parameters(), 1.0)
-            opt.step()
-            if disc_on:
-                opt_d.zero_grad()
+            taken = watch.ok(torch.nn.utils.clip_grad_norm_(refiner.parameters(), 1.0))
+            if taken:
+                opt.step()
+            if taken and disc_on:
+                opt_d.zero_grad(set_to_none=True)
                 discriminator_loss(disc, out["wave"].detach(), wave[:, None]).backward()
-                opt_d.step()
+                if watch_d.ok(torch.nn.utils.clip_grad_norm_(disc.parameters(), 1e9)):  # the norm; nothing clipped
+                    opt_d.step()
         except torch.cuda.OutOfMemoryError:
             opt.zero_grad(set_to_none=True)
+            opt_d.zero_grad(set_to_none=True)
+            del wave
+            out = terms = frames = recon = f0_fine = None
             torch.cuda.empty_cache()
             prefetch.drain()
             log(f"refiner out of memory: batch now {sizer.out_of_memory()}")
+            continue
+        if not taken:
+            opt.zero_grad(set_to_none=True)
             continue
         step += 1
         clips_seen += wave.shape[0]
@@ -1689,8 +2416,9 @@ def stage_refiner(args) -> None:
                 f"refiner step {step}: "
                 + " ".join(f"{k} {float(v.detach()):.3f}" for k, v in terms.items())
                 + f" batch {wave.shape[0]}, GPU waited for data {prefetch.wait_share():.0%}"
+                + (f", {watch.skipped + watch_d.skipped} steps skipped" if watch.skipped + watch_d.skipped else "")
             )
-        if time.time() - last_save > 1800:
+        if time.time() - last_save > SAVE_SECONDS:
             save()
             last_save = time.time()
             hub_push(args, reason=f"refiner step {step}")
@@ -1721,18 +2449,19 @@ def stage_air(args) -> None:
         log("!! no uploads to learn the air band from")
         mark(root, "air")
         return
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = train_device(args)
     (root / "air").mkdir(parents=True, exist_ok=True)
     ckpt = root / "air" / "air.pt"
     config = AirConfig(in_rate=args.sample_rate, out_rate=48000)
     air = AirBandExtension(config).to(device)
     opt = torch.optim.AdamW(air.parameters(), lr=3e-4)
     step = 0
-    if ckpt.exists():
-        state = torch.load(ckpt, map_location=device)
+    state = load_checkpoint(ckpt, device, "air band")
+    if state is not None:
         air.load_state_dict(state["air"])
         step = state["step"]
-    budget = Budget(args.air_hours, checkpoint_meta(ckpt).get("hours", 0.0) if ckpt.exists() else 0.0)
+    budget = Budget(args.air_hours, float(state.get("hours", 0.0)) if state else 0.0)
+    watch = Watch("air band", device)
     g = torch.Generator().manual_seed(step)
     need = int(2.0 * 48000)
     ratio = 48000 // args.sample_rate
@@ -1751,6 +2480,8 @@ def stage_air(args) -> None:
         terms = air_losses(out, target, 48000, cutoff=args.sample_rate / 2 * 0.95)
         opt.zero_grad()
         terms["total"].backward()
+        if not watch.ok(torch.nn.utils.clip_grad_norm_(air.parameters(), 1e9)):  # the norm; nothing clipped
+            continue
         opt.step()
         step += 1
         if step % 50 == 0:
@@ -1767,16 +2498,36 @@ def stage_air(args) -> None:
 
 
 def stage_train(args) -> None:
+    """The singing model. Each batch is one of two lessons. **Conversion** (--convert-share of them): every frame
+    is masked, and what the model is given is what :func:`helix_lm.music.conversion.Converter` gives it later:
+    the pitch and the energy, the content codes of what it hears, and a voice to sing in. What it hears is the
+    clip played a little faster or slower, so its pitch and formants are another singer's, and the voice comes
+    from another clip of the same singer: the words must come from the input and the voice from the reference.
+    **Editing** (the rest): a span is masked and filled in from the frames around it, in the clip's own voice.
+
+    Until 2.6.0 only the second lesson was taught, without the content codes: the model never saw the case
+    conversion puts to it (all frames masked, content codes, a voice from elsewhere)."""
+    import zlib
+
     import torch
 
     from helix_lm.audio import SpeakerEncoder
     from helix_lm.audio.data import read_wave
-    from helix_lm.music.regularize import ACCENTS, ClipTags, augment, mixture_weights, speech_share_at
+    from helix_lm.audio.singing import TECHNIQUES
+    from helix_lm.music.regularize import (
+        ACCENTS,
+        ClipTags,
+        align_frames,
+        augment_batch,
+        mixture_weights,
+        shift_timbre,
+        speech_share_at,
+    )
     from helix_lm.music.tristream import TriStreamConfig, TriStreamForSinging, noise_features, source_features
     from helix_lm.optim import build_optimizer
 
     root = Path(args.root)
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    device = train_device(args)
     codec = load_codec(root, device)
     if codec is None:
         log("!! no codec (run the codec stage, or point --codec at a saved one)")
@@ -1794,6 +2545,9 @@ def stage_train(args) -> None:
     tags = [ClipTags(**r["tags"]) for r in records]
     split = singer_split(tags)
     train_idx = [i for i, t in enumerate(tags) if split[t.singer] == "train"]
+    if not train_idx:
+        log("!! no training clips: every accepted clip belongs to a held-out singer")
+        return
     train_tags = [tags[i] for i in train_idx]
     sung = sum(t.domain != "speech" for t in train_tags)
     log(
@@ -1820,11 +2574,11 @@ def stage_train(args) -> None:
     run.mkdir(parents=True, exist_ok=True)
     step = 0
     ckpt = run / "latest.pt"
-    if ckpt.exists():
-        state = torch.load(ckpt, map_location=device)
+    state = load_checkpoint(ckpt, device, "singing model")
+    if state is not None:
         model.load_state_dict(state["model"])
         speaker_encoder.load_state_dict(state["speaker"])
-        optimizer.load_state_dict(state["optimizer"])
+        restore_optimizer(optimizer, state.get("optimizer"), "singing model")
         step = state["step"]
         log(f"resumed at step {step}")
         warn_if_codec_moved(root, ckpt, "singing model")
@@ -1832,48 +2586,79 @@ def stage_train(args) -> None:
         f"TriStream-2 {args.size}: {model.num_parameters() / 1e6:.0f}M parameters, {len(train_idx)} training clips, "
         f"{len(records) - len(train_idx)} validation clips (singer-disjoint)"
     )
-    budget = Budget(args.train_hours, checkpoint_meta(ckpt).get("hours", 0.0) if ckpt.exists() else 0.0)
+    budget = Budget(args.train_hours, float(state.get("hours", 0.0)) if state else 0.0)
     log(f"train: {budget.remaining:.1f} h left of {args.train_hours} h")
     frames_per_clip = int(args.clip_seconds * config.frame_rate)
-    singer_ids = {t.singer: i % config.num_singers for i, t in enumerate(tags)}
+    # a singer's number comes from the name, so it is the same in every run whatever order the clips are read in
+    singer_ids = {t.singer: zlib.crc32(t.singer.encode()) % config.num_singers for t in tags}
+    by_singer: dict[str, list[int]] = {}
+    for i in train_idx:
+        by_singer.setdefault(tags[i].singer, []).append(i)
+    lone = sum(len(v) == 1 for v in by_singer.values())
+    log(f"voices: {len(by_singer)} singers and speakers to learn from"
+        + (f"; {lone} have one clip, which is then its own reference" if lone else ""))  # fmt: skip
+    need = int(args.clip_seconds * args.sample_rate)
+    reference_samples = int(min(4.0, args.clip_seconds) * args.sample_rate)
     last_save = time.time()
+
+    def cut(wave: torch.Tensor, length: int, gen) -> tuple[torch.Tensor, int]:
+        if wave.shape[-1] < length:
+            wave = torch.nn.functional.pad(wave, (0, length - wave.shape[-1]))
+        start = int(torch.randint(0, wave.shape[-1] - length + 1, (), generator=gen))
+        return wave[start : start + length], start
 
     def make_batch(gen, n: int):
         chosen = torch.multinomial(weights, n, replacement=True, generator=gen).tolist()
         batch_rows = [records[train_idx[i]] for i in chosen]
-        waves, f0s, accents, singers = [], [], [], []
+        waves, f0s, accents, singers, techniques, references = [], [], [], [], [], []
         loss_weights = [
             1.0 if r["tags"].get("domain", "singing") != "speech" else args.speech_loss_weight for r in batch_rows
         ]
         for r in batch_rows:
             stem = Path(r["path"]).stem
-            wave = read_wave(Path(r["dir"]) / f"{stem}.vocal.wav", args.sample_rate)
+            wave, start = cut(read_wave(Path(r["dir"]) / f"{stem}.vocal.wav", args.sample_rate), need, gen)
             f0 = torch.load(Path(r["dir"]) / f"{stem}.f0.pt")
-            need = int(args.clip_seconds * args.sample_rate)
-            if wave.shape[-1] < need:
-                wave = torch.nn.functional.pad(wave, (0, need - wave.shape[-1]))
-                f0 = torch.nn.functional.pad(f0, (0, max(0, frames_per_clip - f0.shape[-1])))
-            start = int(torch.randint(0, wave.shape[-1] - need + 1, (), generator=gen))
+            f0 = torch.nn.functional.pad(f0, (0, max(0, frames_per_clip - f0.shape[-1])))
             f_start = int(start / args.sample_rate * config.frame_rate)
-            waves.append(wave[start : start + need])
+            waves.append(wave)
             f0s.append(f0[f_start : f_start + frames_per_clip])
             accents.append(ACCENTS.index(r["tags"]["accent"]) if r["tags"]["accent"] in ACCENTS else 0)
             singers.append(singer_ids[r["tags"]["singer"]])
-        clean = torch.stack(waves)
-        dirty = (
-            clean.clone()
-        )  # what the model hears: the dry take through rooms, EQ, noise, holes; the target stays dry
-        for i in range(clean.shape[0]):
-            if float(torch.rand((), generator=gen)) < args.augment_prob:
-                dirty[i], _ = augment(
-                    clean[i], args.sample_rate, seed=int(torch.randint(0, 1 << 30, (), generator=gen))
-                )
-        return clean, dirty, f0s, accents, singers, len(batch_rows), torch.tensor(loss_weights)
+            technique = r["tags"].get("technique", "plain")
+            techniques.append(TECHNIQUES.index(technique) if technique in TECHNIQUES else 0)
+            mates = by_singer.get(r["tags"]["singer"]) or []  # the voice to sing in: another clip of this singer
+            other = records[mates[int(torch.randint(0, len(mates), (), generator=gen))]] if mates else r
+            other_wave = read_wave(Path(other["dir"]) / f"{Path(other['path']).stem}.vocal.wav", args.sample_rate)
+            references.append(cut(other_wave, reference_samples, gen)[0])
+        # read and cut only: the rooms, EQ and noise of what the model hears are put on by the GPU
+        return (torch.stack(waves), f0s, accents, singers, len(batch_rows), torch.tensor(loss_weights), techniques,
+                torch.stack(references))  # fmt: skip
+
+    def save() -> None:
+        if not all_finite(model, speaker_encoder):
+            raise RuntimeError("train: a weight is not a number; not saved, going back to the last checkpoint")
+        save_checkpoint(
+            {
+                "model": model.state_dict(),
+                "speaker": speaker_encoder.state_dict(),
+                "optimizer": optimizer.state_dict(),
+                "step": step,
+                "config": config.__dict__,
+                "hours": budget.elapsed,
+                "recipe": 2,
+            },
+            ckpt,
+        )
 
     prefetch = Prefetcher(make_batch, lambda: sizer.size, chunk=8, workers=loader_workers(args.loader_workers),
                           seed=step, device=device, mode=args.loader_mode)  # fmt: skip
-    log(f"train: {prefetch.workers} {prefetch.kind} build the batches")
+    log(f"train: {prefetch.workers} {prefetch.kind} read the clips; what the model hears is made on {device}")
+    log(f"train: {args.convert_share:.0%} of the batches teach conversion (all frames masked, the input in a "
+        f"voice shifted by up to {math.exp(args.timbre_shift) - 1:.0%}), the rest teach editing")  # fmt: skip
     last_share = -1.0
+    watch = Watch("train", device)
+    converted = 0
+    budget.start = time.time()  # the hours count training, not the set-up above
     while keep_going(budget, root):
         share = speech_share_at(
             budget.elapsed / max(budget.hours, 1e-6), args.speech_share_start, args.speech_share_end
@@ -1882,73 +2667,74 @@ def stage_train(args) -> None:
             weights.copy_(mixture_weights(train_tags, share))
             last_share = share
             log(f"curriculum: speech share now {share:.0%}")
-        wave, dirty, f0s, accents, singers, rows, loss_weights = prefetch.get()
+        wave, f0s, accents, singers, rows, loss_weights, techniques, references = prefetch.get()
         wave = wave.to(device, non_blocking=True)
-        dirty = dirty.to(device, non_blocking=True)
-        with torch.no_grad():
-            frames = codec.listen(wave)[:, :frames_per_clip]
-            frames_in = codec.listen(dirty)[:, :frames_per_clip]
-        t = frames.shape[1]
-        f0 = torch.stack([torch.nn.functional.pad(f, (0, max(0, t - f.shape[0])))[:t] for f in f0s]).to(device)
-        energy = frames.pow(2).mean(-1)
-        speaker = speaker_encoder(frames)  # the clip's own voice: the model learns to copy it (in-context cloning)
-        batch = {
-            "source": source_features(f0, energy), "noise": noise_features(frames_in), "frames": frames_in,
-            "target_frames": frames,
-            "phonemes": torch.full((rows, 1), -1, dtype=torch.long, device=device),
-            "speaker": speaker, "singer": torch.tensor(singers, device=device),
-            "accent": torch.tensor(accents, device=device), "f0_hz": f0, "weights": loss_weights.to(device),
-        }  # fmt: skip
+        references = references.to(device, non_blocking=True)
+        convert = float(torch.rand(())) < args.convert_share
+        factor = 1.0
+        if convert and args.timbre_shift > 0:
+            amount = args.timbre_shift * (0.25 + 0.75 * float(torch.rand(())))
+            factor = math.exp(amount if float(torch.rand(())) < 0.5 else -amount)
         try:
-            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=device.type == "cuda"):
+            with torch.no_grad():
+                heard, touched = augment_batch(wave, args.sample_rate, prob=args.augment_prob, return_chosen=True)
+                heard_frames = codec.listen(shift_timbre(heard, factor))
+                frames = codec.listen(wave)[:, :frames_per_clip]
+                t = frames.shape[1]
+                frames_in = align_frames(heard_frames, t, factor)
+                semantic = align_frames(codec.quantizer.semantic(heard_frames)[1], t, factor)
+                voice = codec.listen(references)
+            f0 = torch.stack([torch.nn.functional.pad(f, (0, max(0, t - f.shape[0])))[:t] for f in f0s]).to(device)
+            energy = frames.pow(2).mean(-1)
+            # the voice comes from another clip of the singer: the model learns to copy a voice it is shown
+            batch = {
+                "source": source_features(f0, energy), "noise": noise_features(frames_in), "frames": frames_in,
+                "target_frames": frames, "semantic": semantic,
+                "phonemes": torch.full((rows, 1), -1, dtype=torch.long, device=device),
+                "speaker": speaker_encoder(voice), "singer": torch.tensor(singers, device=device),
+                "accent": torch.tensor(accents, device=device),
+                "technique": torch.tensor(techniques, device=device),
+                "quality": torch.where(touched, 0.6, 1.0),  # what the intake says of a rough input, and of a clean one
+                "f0_hz": f0, "weights": loss_weights.to(device),
+            }  # fmt: skip
+            if convert:
+                batch["mask_all"] = True
+            with watch.cast():
                 losses = model(batch)
-            optimizer.zero_grad()
-            losses["total"].backward()
-            torch.nn.utils.clip_grad_norm_(params, 1.0)
-            optimizer.step()
-        except torch.cuda.OutOfMemoryError:
-            # pushing the 96 GB to the edge: start big, halve on the first out-of-memory, keep going
             optimizer.zero_grad(set_to_none=True)
-            del batch, frames
+            losses["total"].backward()
+            taken = watch.ok(torch.nn.utils.clip_grad_norm_(params, 1.0))
+            if taken:
+                optimizer.step()
+        except torch.cuda.OutOfMemoryError:
+            # the batch grew past the card: back to the last size that fit, and on
+            optimizer.zero_grad(set_to_none=True)
+            del wave, references
+            batch = losses = frames = frames_in = heard = heard_frames = semantic = voice = None
             torch.cuda.empty_cache()
             prefetch.drain()
             log(f"out of memory: batch now {sizer.out_of_memory()} clips of {args.clip_seconds:.0f} s")
             continue
+        if not taken:
+            optimizer.zero_grad(set_to_none=True)
+            continue
         step += 1
+        converted += int(convert)
         sizer.tick(rows)
         if step % 20 == 0:
             log(
                 f"step {step}: "
                 + " ".join(f"{k} {float(v.detach()):.3f}" for k, v in losses.items() if k != "mask_fraction")
                 + f" batch {rows}, GPU waited for data {prefetch.wait_share():.0%}"
+                + (f", {watch.skipped} steps skipped" if watch.skipped else "")
             )
-        if time.time() - last_save > 1800:
-            save_checkpoint(
-                {
-                    "model": model.state_dict(),
-                    "speaker": speaker_encoder.state_dict(),
-                    "optimizer": optimizer.state_dict(),
-                    "step": step,
-                    "config": config.__dict__,
-                    "hours": budget.elapsed,
-                },
-                ckpt,
-            )
+        if time.time() - last_save > SAVE_SECONDS:
+            save()
             last_save = time.time()
-            log(f"checkpoint at step {step} ({budget.elapsed:.1f} h trained)")
+            log(f"checkpoint at step {step} ({budget.elapsed:.1f} h trained, {converted} conversion steps this run)")
             hub_push(args, reason=f"train step {step}")
     prefetch.close()
-    save_checkpoint(
-        {
-            "model": model.state_dict(),
-            "speaker": speaker_encoder.state_dict(),
-            "optimizer": optimizer.state_dict(),
-            "step": step,
-            "config": config.__dict__,
-            "hours": budget.elapsed,
-        },
-        ckpt,
-    )
+    save()
     log(f"saved at step {step}")
     stop_if_session_ends(args, "train")
     mark(root, "train")
@@ -2013,6 +2799,8 @@ def stage_eval(args) -> None:
                 "frames": frames,
                 "phonemes": torch.full((1, 1), -1, dtype=torch.long, device=device),
                 "speaker": speaker_encoder(frames),
+                "semantic": codec.quantizer.semantic(frames)[1],
+                "quality": torch.ones(1, device=device),
             }
             audio, report = synthesize_with_gates(
                 model, codec, batch, args.sample_rate, f0[0], refiner=refiner, source_wave=wave, gates=gates
@@ -2070,8 +2858,8 @@ def stage_push(args, quiet: bool = False) -> None:
 # -------------------------------------------------------------------------------------------- eta --
 def stage_eta(args) -> None:
     """What the budgets add up to on one GPU, and where the time goes."""
-    emilia_shards = max(1, int(args.emilia_hours / 50)) if args.emilia_hours > 0 else 0
-    download_gb = 10 + emilia_shards * 2.5 + (104 if "slakh2100" not in args.skip and args.max_gb >= 105 else 0)
+    shards = emilia_shards(args.emilia_hours)
+    download_gb = 3 + shards * 1.1 + (104 if "slakh2100" not in args.skip and args.max_gb >= 105 else 0)
     download_h = download_gb / (50 * 3.6)  # 50 MB/s
     prepare_h = (
         args.emilia_hours * 360 / 20 + 15 * 360 / 10
@@ -2137,7 +2925,7 @@ def stage_swap(args) -> None:
 
 # ------------------------------------------------------------------------------------------- main --
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="TriStream-2 on one 96 GB GPU, stage by stage")
+    parser = argparse.ArgumentParser(description="TriStream-2 on one GPU, stage by stage")
     parser.add_argument("--root", default="/workspace/tristream")
     parser.add_argument("--stage", default="all", help="all or one of: " + ", ".join(STAGES))
     parser.add_argument("--size", default="ts-765m", choices=["ts-tiny", "ts-300m", "ts-765m"])
@@ -2174,6 +2962,25 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--include-research", action="store_true", help="data: also fetch non-commercial sets for evaluation"
     )
+    parser.add_argument(
+        "--train-on-noncommercial", action="store_true",
+        help="data: also fetch and train on Dagstuhl ChoirSet (CC BY-NC-SA) and ESMUC (CC BY-NC); the model is "
+        "then not for commercial use",
+    )  # fmt: skip
+    parser.add_argument("--allow-cpu", action="store_true", help="train on the CPU when there is no GPU (a test)")
+    parser.add_argument("--no-check", action="store_true", help="skip the checks before the run")
+    parser.add_argument("--no-rehearsal", action="store_true", help="check: skip the short run of every stage")
+    parser.add_argument(
+        "--convert-share", type=float, default=0.6,
+        help="train: share of the batches that teach conversion (all frames masked, a shifted input voice)",
+    )  # fmt: skip
+    parser.add_argument(
+        "--timbre-shift", type=float, default=0.18,
+        help="train: how far the input's pitch and formants are moved in a conversion batch (0.18 = up to 20%%)",
+    )  # fmt: skip
+    parser.add_argument(
+        "--push-in-foreground", action="store_true", help="hub: training waits for each push (no background upload)"
+    )
     parser.add_argument("--skip", nargs="*", default=[])
     parser.add_argument(
         "--uploads-are-mixtures", action="store_true", help="prepare: the uploads are full songs (separate them)"
@@ -2195,6 +3002,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     root = Path(args.root)
     root.mkdir(parents=True, exist_ok=True)
+    set_environment(root)
     if args.stage == "eta":
         stage_eta(args)
         return 0
@@ -2207,59 +3015,82 @@ def main(argv: list[str] | None = None) -> int:
     global SESSION
     SESSION = Session.find()
     log(SESSION.describe())
+    STOP.clear()
+    import signal
+
+    for name in ("SIGTERM", "SIGINT"):  # a stop from the machine or the notebook: save, push, then end
+        with contextlib.suppress(ValueError, OSError, AttributeError):  # not the main thread: the default stays
+            signal.signal(getattr(signal, name), on_stop_signal)
     gpu_max()
     hub_pull(args)
-    if args.stage != "all":
-        log(f"== stage {args.stage}")
-        try:
-            globals()[f"stage_{args.stage}"](args)
-        except SessionEnding as ending:
-            if not ending.pushed:
-                hub_push(args, force=True, reason="session end")
-            log(f"{ending}. Run the cell again in a new session to go on from here")
-            return 0
-        return 0
-    attempt, last_failure, repeats = 0, "", 0
-    while True:
-        try:
-            for stage in STAGES[:-1]:
-                if complete(root, stage, args) and stage != "push":
-                    log(f"{stage}: done earlier, skipped (delete markers/{stage} to redo)")
-                    continue
-                log(f"== stage {stage}")
-                globals()[f"stage_{stage}"](args)
-                if (root / "stop").exists():
-                    log("stop file found; stopping")
-                    hub_push(args, force=True, reason="stop file")
-                    return 0
-            log("all stages done")
-            return 0
-        except SessionEnding as ending:
-            if not ending.pushed:
-                hub_push(args, force=True, reason="session end")
-            log(f"{ending}. Everything is on the Hub; run the cell again in a new session to go on from here")
-            return 0
-        except KeyboardInterrupt:
-            log("interrupted: saving the state to the Hub")
-            hub_push(args, force=True, reason="interrupted")
-            return 130
-        except Exception as error:
-            attempt += 1
-            failure = f"{type(error).__name__}: {str(error)[:200]}"
-            repeats = repeats + 1 if failure == last_failure else 1
-            last_failure = failure
-            log(f"!! stage failed ({failure[:160]}); attempt {attempt} of {args.retries}")
-            traceback.print_exc()
-            hub_push(args, force=True, reason=f"after failure {attempt}")
-            if attempt >= args.retries or repeats >= SAME_FAILURE_LIMIT:
-                if repeats >= SAME_FAILURE_LIMIT:
-                    log(f"!! the same failure came back {repeats} times in a row; stopping instead of trying again")
-                raise
-            if session().wrap_up():
-                log("the session is about to end; everything is on the Hub, run the cell again to go on")
+    try:
+        if args.stage != "all":
+            log(f"== stage {args.stage}")
+            try:
+                globals()[f"stage_{args.stage}"](args)
+            except SessionEnding as ending:
+                if not ending.pushed:
+                    hub_push(args, force=True, reason="session end")
+                log(f"{ending}. Run the cell again in a new session to go on from here")
                 return 0
-            time.sleep(args.retry_wait)
-            hub_pull(args)
+            except CheckFailed as failed:
+                log(f"!! {failed}")
+                return 2
+            except KeyboardInterrupt:
+                log("stopped: saving the state to the Hub")
+                hub_push(args, force=True, reason="stopped")
+                return 130
+            return 0
+        attempt, last_failure, repeats = 0, "", 0
+        while True:
+            try:
+                for stage in STAGES[:-1]:
+                    if complete(root, stage, args) and stage != "push":
+                        log(f"{stage}: done earlier, skipped (delete markers/{stage} to redo)")
+                        continue
+                    log(f"== stage {stage}")
+                    globals()[f"stage_{stage}"](args)
+                    if stop_asked(root):
+                        log("stop asked for; stopping")
+                        hub_push(args, force=True, reason="stop")
+                        return 0
+                log("all stages done")
+                return 0
+            except SessionEnding as ending:
+                if not ending.pushed:
+                    hub_push(args, force=True, reason="session end")
+                log(f"{ending}. Everything is on the Hub; run the cell again in a new session to go on from here")
+                return 0
+            except CheckFailed as failed:
+                log(f"!! {failed}")
+                log("!! stopped before the run started; nothing was trained")
+                return 2
+            except KeyboardInterrupt:
+                log("interrupted: saving the state to the Hub")
+                hub_push(args, force=True, reason="interrupted")
+                return 130
+            except Exception as error:
+                attempt += 1
+                failure = f"{type(error).__name__}: {str(error)[:200]}"
+                repeats = repeats + 1 if failure == last_failure else 1
+                last_failure = failure
+                log(f"!! stage failed ({failure[:160]}); attempt {attempt} of {args.retries}")
+                traceback.print_exc()
+                hub_push(args, force=True, reason=f"after failure {attempt}")
+                if attempt >= args.retries or repeats >= SAME_FAILURE_LIMIT:
+                    if repeats >= SAME_FAILURE_LIMIT:
+                        log(f"!! the same failure came back {repeats} times in a row; stopping, not trying again")
+                    raise
+                if session().wrap_up():
+                    log("the session is about to end; everything is on the Hub, run the cell again to go on")
+                    return 0
+                if stop_asked(root):
+                    log("stop asked for; stopping")
+                    return 0
+                time.sleep(args.retry_wait)
+                hub_pull(args)
+    finally:
+        finish_push()
 
 
 if __name__ == "__main__":

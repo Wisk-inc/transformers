@@ -245,7 +245,7 @@ before and after repair and the report carries both counts.
 | source | kind | hours | licence | role |
 |---|---|---|---|---|
 | VocalSet | singing, 20 pro singers, techniques | 10 | CC BY 4.0 | train |
-| Dagstuhl ChoirSet, ESMUC choir | choir, close mics, F0 | 1.5 | CC BY 4.0 | train |
+| Dagstuhl ChoirSet, ESMUC choir | choir, close mics, F0 | 1.5 | CC BY-NC-SA 4.0, CC BY-NC 4.0 | only with `--train-on-noncommercial` |
 | vocadito | singing excerpts with notes and lyrics | 0.3 | CC BY 4.0 | eval |
 | Emilia-YODAS | speech, 114k h | 1,000 used | CC BY 4.0 | train (source-filter prior, breath, accents) |
 | Slakh2100 | synthesized multitrack, no vocals | 145 | CC BY 4.0 | train (separator negatives, instruments) |
@@ -279,14 +279,16 @@ stage `prepare` of the molab program, with `<root>/uploads` as the folder.
 
 ---
 
-## 8. The 96 GB program (`helix tristream molab`, `python -m helix_lm.scripts.tristream_molab`)
+## 8. The program (`helix tristream molab`, `python -m helix_lm.scripts.tristream_molab`)
 
-One file, eight stages, every stage resumable from a marker, a `stop` file to end a run cleanly:
+One file, every stage resumable from a marker, a `stop` file or a signal to end a run cleanly (section 15 has
+the checks, the fail-safes and what 2.6.1 changed):
 
 | stage | what | default budget |
 |---|---|---|
 | `setup` | packages, GPU check, token (from `$HF_TOKEN` or `/root/hf_token`) | minutes |
-| `data` | Zenodo downloads (VocalSet, Dagstuhl, ESMUC, Slakh), Emilia-YODAS archives (`--emilia-hours`), research sets only with `--include-research`, size cap `--max-gb` | hours, network-bound |
+| `check` | the preflight: GPU, disk, token, speech data, download sites, a rehearsal of every training stage (section 15) | 3 minutes |
+| `data` | Zenodo downloads (VocalSet; Slakh opt-in; Dagstuhl and ESMUC only with `--train-on-noncommercial`), Emilia-YODAS archives of 68 h each (`--emilia-hours`), research sets only with `--include-research`, size cap `--max-gb` | minutes, network-bound |
 | `prepare` | separate, resample, F0, breaths, dryness, tags, manifests; your `uploads/` first | hours, CPU-bound |
 | `codec` | the 2.0 codec at 24 kHz (or `--codec-rate 50`) with the multi-period discriminator, continuous passthrough 0.25 | `--codec-hours 240` |
 | `refiner` | the sample-rate refiner on (codec reconstruction, original) pairs: phase-true harmonics, 10 ms noise, snake residual, transient and high-band losses, discriminator after 2,000 steps | `--refiner-hours 48` |
@@ -712,3 +714,108 @@ lines; the codebook audit returns per-tier usage and a starvation flag; the augm
 and the model trains with a dirty input against a dry target; the formant curve has no step larger than
 0.02 and the pop detector catches a click at the crossing; the transition anchors land on chunk edges and
 the extra look-ahead changes only the frames before the drop.
+
+## 15. The check before a B300 run (2.6.1)
+
+Before a paid run on one B300 (24 CPU cores, 346 GB RAM, 512 GB disk) the program was read line by line, run on
+real recordings for the first time, and its download sites were tested live. This section says what was found,
+what changed, and what is still untested.
+
+### 15.1 What was wrong
+
+1. **Almost no real recording passed the dryness check.** The check timed how long the band above 2 kHz took to
+   fall 20 dB after each onset. A held note does not fall after its onset, so singing and speech read as one to
+   four seconds of room. On real data: 3 of 48 VocalSet takes accepted, 0 of 240 Emilia clips. The made-up test
+   voices passed, which is why no test saw it. The singing model trains on accepted clips only, so a run would
+   have trained on a few minutes of audio while the log reported hundreds of hours prepared.
+   `analysis.decay_fall` now measures the level lost in the 100 ms after the voice really stops (held for
+   80 ms, then at least 6 dB lower for 200 ms). On the same real clips: 47 of 48 VocalSet takes and 240 of 240
+   Emilia clips read as dry (median 0.19 s and 0.18 s). Put through simulated rooms, the measure reads 0.30 s
+   for a 0.3 s room, 0.58 s for 0.6 s, 0.9 s for 1 s and 1.2 s for 1.5 s. VocalSet was recorded in a booth:
+   its room is measured and written in the tags, but never a reason to turn a take away. A clip with no stop
+   in it cannot be measured and is kept. A source with under half its clips accepted is said loudly, with the
+   reasons, and a run with no accepted clip stops.
+2. **Training did not teach conversion.** `Converter` masks every frame and gives the model the pitch, the
+   energy, the content codes of the input and a voice from a reference. Training masked 10 to 50 % of a clip,
+   never passed the content codes, and took the voice from the clip itself. The content table was never
+   trained and the all-masked case never seen. Now 60 % of the batches (`--convert-share`) are conversion
+   lessons: all frames masked, content codes from what the model hears, the input played up to 20 % faster or
+   slower so its pitch and formants are another singer's (`--timbre-shift`), and the voice from another clip of
+   the same singer. The rest are editing lessons as before, with the content codes. The technique tag
+   (VocalSet's belt, breathy, vibrato, straight) and the input quality are passed too, because the conductor
+   and the intake pass them at inference. This is the standard recipe for voice conversion, but it has not
+   been trained here yet: the first run is the test of it.
+3. **Two sets were not CC BY.** Zenodo lists Dagstuhl ChoirSet as CC BY-NC-SA 4.0 and ESMUC as CC BY-NC 4.0.
+   They are fetched and trained on only with `--train-on-noncommercial`. The licence each publisher states is
+   read at download time, and a set that turns out non-commercial or no-derivatives is refused.
+4. **The preflight did not exist.** With no GPU visible the stages trained on the CPU without a word. `HF_HOME`
+   was set after the Hub library had read it. The speech archives were assumed to hold 50 h (one holds 68 h)
+   and were fetched one call at a time, each call listing the whole dataset.
+
+Smaller ones: singer numbers depended on the order files were read in (now from the name); the codec and
+refiner checkpoints held no optimizer state, so a resume started with cold moments; an out-of-memory error
+left the batch referenced; a rate-limit answer from Zenodo (429) counted as a failed attempt.
+
+### 15.2 The preflight (`--stage check`, first in `all`)
+
+It takes about three minutes and stops the run, with what to do, when something is wrong:
+
+* a GPU is visible, and a bf16 step with fused AdamW, the FFT and STFT, the batch augmentation and the pitch
+  tracker run on it (an old PyTorch on a new card fails here, not an hour in);
+* CPU cores, RAM, shared memory and free disk against what the run fills;
+* MP3 is read (the speech clips are MP3);
+* the token is valid, writes to the repo (one small marker file), and reads the gated speech data: the first
+  archive is fetched, timed and kept for the data stage;
+* each singing set's download route answers and its licence is the expected one;
+* **the rehearsal**: every training stage for a few seconds on made-up voices in a scratch folder, the model at
+  its real size, the discriminators on from the first step, a save, and a resume from that save.
+
+`--no-check` skips it, `--no-rehearsal` skips the last part, `--allow-cpu` lets a test run without a GPU.
+
+### 15.3 Using the whole machine
+
+A B300 with 24 CPU cores is short of CPU, not of GPU. One core augments a clip in 16 to 39 ms and tracks its
+pitch in 18 ms, so 22 workers built about 1,000 to 1,700 clips a second and a large card waited. Now the
+workers only read and cut. The rooms, echoes, EQ, band limits, codec holes and noise are made for the whole
+batch on the GPU (`regularize.augment_batch`: one multiplication in the frequency domain), and the refiner's
+100 Hz pitch track is made there too. Workers that only read files run well as threads, so a container with a
+small `/dev/shm` no longer loses speed. AdamW uses its fused kernel. The batch grows by doubling while clips a
+second rise by more than 8 %, as before: the log line "GPU waited for data" should now stay near 0 %. Hub
+transfers use the fast path (`HF_XET_HIGH_PERFORMANCE`: 145 MB/s here against 14 MB/s on one connection), all
+speech archives come in one call, and pushes run in the background so training does not wait for an upload.
+
+### 15.4 Fail-safes
+
+* **A loss that is not a number**: the step is skipped, weights and optimizer untouched. After 10 in a row the
+  stage leaves bf16 for full precision; after 20 it stops and restarts from the last checkpoint. Weights are
+  checked before every save, so a checkpoint is always one a run can go on from.
+* **Backups**: beside each checkpoint an earlier one (`*.backup.pt`), replaced when it is two training hours
+  behind. A file that does not load is set aside and the backup takes its place. Both are on the Hub.
+* **Pushes**: after each push the sizes on the Hub are compared with the disk before the history is squashed.
+  A push on the schedule reads hard links, so training can replace a file while it is uploading.
+* **Stops**: SIGTERM or one Ctrl-C ends the step, saves and pushes; a second one stops at once. Checkpoints
+  every 20 minutes, so a machine that dies loses at most that.
+* **Disk**: a save that would not fit is refused before it is written.
+* **Out of memory**: the batch goes back to the last size that fit, and the references are dropped first.
+
+### 15.5 What was tested, and what was not
+
+Tested here, on a CPU machine with the real token:
+
+* every download site, live: the Zenodo API and both download routes for each record, the Hugging Face dataset
+  (gated; one whole 1.09 GB archive fetched at 145 MB/s, unpacked to 25,482 clips of 820 speakers, 68.1 h),
+  the HT-Demucs weights, PyPI;
+* the prepare, codec, refiner, train and eval stages on real audio: 48 VocalSet takes pulled from the Zenodo
+  archive by range requests and 240 Emilia clips, with bf16 forced on the CPU;
+* the preflight and its rehearsal, a resume in every training stage, the late paths (discriminators on, the
+  lowered waveform weight, codebook audits);
+* 61 tests for the program, among them the dryness measure against simulated rooms, the backup and the
+  fallback load, the checked and the background push, the stop signal, and the refusal of a machine without
+  a GPU.
+
+Not tested: **anything on a GPU.** There is none here. The code is the same on both devices and the preflight
+runs it on the card first, so an error only a GPU shows should stop the run in its first minutes instead of
+costing hours, but that is a safeguard, not a result. Not measured: the speed on a B300, and how good the
+model is after training. The write to the model repo was not exercised from here, on purpose; the preflight
+does it on the first run.
+

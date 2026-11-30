@@ -167,11 +167,13 @@ def test_run_lock_refuses_a_live_holder_and_takes_over_from_a_dead_one(tmp_path)
 def test_data_stage_is_complete_only_with_every_source_on_disk(tmp_path, monkeypatch):
     monkeypatch.delenv("HF_TOKEN", raising=False)
     monkeypatch.setattr(molab, "token", lambda: None)
-    args = SimpleNamespace(skip=[], emilia_hours=300.0, data_attempts=5)
+    args = SimpleNamespace(skip=[], emilia_hours=300.0, data_attempts=5, train_on_noncommercial=True)
     (tmp_path / "markers").mkdir()
     (tmp_path / "markers" / "data").write_text("x")
-    found = dict.fromkeys(molab.CLEAN_SOURCES, 1)
+    found = dict.fromkeys([*molab.CLEAN_SOURCES, *molab.NONCOMMERCIAL_SOURCES], 1)
     (tmp_path / "data_found.json").write_text(json.dumps(found))
+    # the two choir sets are licensed for non-commercial use: wanted only when the run was told to train on them
+    assert molab.missing_sources(tmp_path, SimpleNamespace(skip=[], emilia_hours=300.0)) == ["vocalset"]
     assert molab.missing_sources(tmp_path, args) == ["vocalset", "dagstuhl-choirset", "esmuc"]
     assert molab.complete(tmp_path, "data", args) is False
     for name in ("vocalset", "dagstuhl-choirset", "esmuc"):
@@ -331,7 +333,7 @@ def test_the_data_stage_run_twice_downloads_nothing_the_second_time(tmp_path, mo
 
     snapshots: list[list[str]] = []
 
-    def fake_snapshot(repo, repo_type, allow_patterns, local_dir, token):
+    def fake_snapshot(repo, repo_type, allow_patterns, local_dir, token, max_workers=1):
         snapshots.append(list(allow_patterns))
         for pattern in allow_patterns:
             shard = Path(local_dir) / pattern
@@ -351,21 +353,26 @@ def test_the_data_stage_run_twice_downloads_nothing_the_second_time(tmp_path, mo
                            include_research=False, data_attempts=5)  # fmt: skip
     try:
         molab.stage_data(args)
-        # one shard per call, so a session about to end never starts another (2.4.1)
-        assert len(served) == 3 and snapshots == [[f"Emilia-YODAS/EN/EN-B{i:06d}.tar"] for i in range(3)]
+        # every shard in one call (2.6.1: a call a shard listed the whole set each time); 150 h is three shards
+        # of 68 h; of the singing sets only VocalSet is fetched, the two non-commercial ones are left out
+        assert len(served) == 1 and snapshots == [[f"Emilia-YODAS/EN/EN-B{i:06d}.tar" for i in range(3)]]
         assert molab.complete(tmp_path, "data", args)
         assert not list((tmp_path / "raw" / "emilia-yodas").rglob("*.tar"))  # unpacked, then removed
         # second run: everything is on disk, so nothing is fetched
         molab.stage_data(args)
-        assert len(served) == 3 and len(snapshots) == 3
+        assert len(served) == 1 and len(snapshots) == 1
         # a zip removed by hand: still unpacked, so still not fetched
         (tmp_path / "raw" / "vocalset" / "VocalSet.zip").unlink()
         molab.stage_data(args)
-        assert len(served) == 3 and len(snapshots) == 3
-        # one more hour of speech asked for: only the new shard is fetched
-        args.emilia_hours = 200.0
+        assert len(served) == 1 and len(snapshots) == 1
+        # more speech asked for: only the new shard is fetched
+        args.emilia_hours = 250.0
         molab.stage_data(args)
         assert snapshots[-1] == ["Emilia-YODAS/EN/EN-B000003.tar"]
+        # told to train on the non-commercial sets too: now they are fetched
+        args.train_on_noncommercial = True
+        molab.stage_data(args)
+        assert len(served) == 3
     finally:
         httpd.shutdown()
         httpd.server_close()

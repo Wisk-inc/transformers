@@ -345,6 +345,123 @@ def augment(
     return (x / peak * 0.95 if peak > 0.95 else x), applied
 
 
+def augment_batch(
+    waves: torch.Tensor,
+    sample_rate: int,
+    prob: float = 1.0,
+    generator: torch.Generator | None = None,
+    max_points: int = 1 << 26,
+    return_chosen: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """
+    :func:`augment` for a whole batch on the batch's own device: ``waves (B, N)`` -> the same shape. Each clip
+    is changed with probability ``prob`` by a random subset of a room (a decaying noise tail under the direct
+    sound), a tempo echo, the EQ of a recording chain (a tilt and one peaking band), a muffle, a band limit, the
+    holes of a low-bitrate codec and a noise floor, then brought under 0.95 full scale. The room, the echo and
+    the three filters are one multiplication in the frequency domain, so a card does a thousand clips in the
+    time one CPU core does one. The small per-clip choices come from ``generator`` (on the CPU, so a seed
+    repeats them); the noise itself is drawn on the device. No gradient flows through it. With
+    ``return_chosen`` the result is ``(waves, chosen (B,) bool)``: which clips were changed.
+
+    The training stages call this on the GPU: with 24 CPU cores and :func:`augment` at 16 to 39 ms a clip, the
+    batch workers could build about 1,000 to 1,700 clips a second, and a large card waited for them.
+    """
+    with torch.no_grad():
+        waves = waves.float()
+        b, n = waves.shape
+        device = waves.device
+        if b == 0 or prob <= 0:
+            return (waves, torch.zeros(b, dtype=torch.bool, device=device)) if return_chosen else waves
+        draw = torch.rand(b, 24, generator=generator).to(device)  # every per-clip choice, one row a clip
+        chosen = draw[:, 0] < prob
+        room = chosen & (draw[:, 1] < 0.5)
+        echo = chosen & (draw[:, 2] < 0.25)
+        eq = chosen & (draw[:, 3] < 0.4)
+        muffle = chosen & (draw[:, 4] < 0.2)
+        band = chosen & (draw[:, 5] < 0.2)
+        holes = chosen & (draw[:, 6] < 0.2)
+        floor = chosen & (draw[:, 7] < 0.25)
+        tail = int(1.0 * sample_rate)  # the room and the echoes are kept for one second
+        size = 1 << (n + tail - 1).bit_length()
+        freqs = torch.fft.rfftfreq(size, 1 / sample_rate).to(device).clamp(min=20.0)
+        t = torch.arange(tail, device=device) / sample_rate
+        out = waves.clone()
+        step = max(1, max_points // size)  # rows at a time: the transforms stay under max_points numbers
+        for a in range(0, b, step):
+            rows = slice(a, a + step)
+            d = draw[rows]
+            k = d.shape[0]
+            # the impulse response: the direct sound, a room tail, the echoes
+            ir = torch.zeros(k, tail, device=device)
+            ir[:, 0] = 1.0
+            t60 = 0.2 + 1.0 * d[:, 8]
+            decay = torch.exp(-6.908 * t[None] / t60[:, None])
+            noise = torch.randn(k, tail, device=device) * decay
+            noise[:, : int(0.004 * sample_rate)] = 0.0  # the first reflections come after the direct sound
+            direct_db = 15.0 * d[:, 9]  # the direct sound 0 to 15 dB over the whole tail
+            level = noise.pow(2).sum(-1, keepdim=True).sqrt().clamp(min=1e-9)
+            noise = noise / level * 10 ** (-direct_db[:, None] / 20)
+            ir = ir + noise * room[rows][:, None]
+            delay = 0.25 + 0.125 * (d[:, 10] >= 0.5).float()
+            for repeat in (1, 2):  # 120 bpm: an eighth or a dotted eighth, feedback 0.3, mix 0.25
+                at = (delay * repeat * sample_rate).long().clamp(max=tail - 1)
+                ir[torch.arange(k, device=device), at] += 0.25 * 0.3 ** (repeat - 1) * echo[rows].float()
+            # the frequency response: tilt and one band, a muffle, a band limit
+            octaves = torch.log2(freqs / 1000.0)[None]
+            tilt = (d[:, 11] * 12.0 - 6.0)[:, None] * octaves.clamp(-3.0, 3.0)
+            centre = 200.0 * (8000.0 / 200.0) ** d[:, 12]
+            width = torch.log2(freqs[None] / centre[:, None]) / 0.5
+            peak = (d[:, 13] * 12.0 - 6.0)[:, None] * torch.exp(-0.5 * width**2)
+            gain = 10 ** ((tilt + peak) * eq[rows][:, None] / 20)
+            cutoff = 800.0 + 2200.0 * d[:, 14]
+            amount = (0.7 + 0.3 * d[:, 15]) * muffle[rows]
+            gain = gain * (1.0 - amount[:, None] * (1.0 - 1.0 / (1.0 + (freqs[None] / cutoff[:, None]) ** 4).sqrt()))
+            limit = 4000.0 + 8000.0 * d[:, 16]
+            limited = 1.0 / (1.0 + (freqs[None] / limit[:, None]) ** 12).sqrt()
+            gain = gain * torch.where(band[rows][:, None], limited, torch.ones_like(limited))
+            spectrum = torch.fft.rfft(waves[rows], size) * torch.fft.rfft(ir, size) * gain
+            out[rows] = torch.fft.irfft(spectrum, size)[:, :n]
+        if bool(holes.any()):
+            picked = holes.nonzero().flatten()
+            n_fft, hop = 2048, 512
+            window = torch.hann_window(n_fft, device=device)
+            for part in picked.split(max(1, max_points // (4 * n))):
+                spec = torch.stft(out[part], n_fft, hop, window=window, return_complex=True)  # (k, bins, frames)
+                level = 20 * torch.log10(spec.abs() + 1e-7)
+                depth = (30.0 + 20.0 * draw[part, 17])[:, None, None]
+                bins = torch.fft.rfftfreq(n_fft, 1 / sample_rate).to(device)[None, :, None]
+                gone = ((level < level.max(1, keepdim=True).values - depth) & (bins > 4000.0)) | (bins > 16000.0)
+                out[part] = torch.istft(spec.masked_fill(gone, 0.0), n_fft, hop, window=window, length=n)
+        if bool(floor.any()):
+            hiss = torch.randn(b, n, device=device)
+            hiss = torch.nn.functional.avg_pool1d(hiss[:, None], 3, 1, 1)[:, 0]  # a duller hiss than white noise
+            level = 10 ** ((-45.0 + 20.0 * draw[:, 18]) / 20)
+            scale = out.pow(2).mean(-1).sqrt() / hiss.pow(2).mean(-1).sqrt().clamp(min=1e-9) * level
+            out = out + hiss * (scale * floor)[:, None]
+        peak_level = out.abs().amax(-1, keepdim=True)
+        out = torch.where(peak_level > 0.95, out / peak_level.clamp(min=1e-9) * 0.95, out)
+        out = torch.where(chosen[:, None], out, waves)
+        return (out, chosen) if return_chosen else out
+
+
+def shift_timbre(waves: torch.Tensor, factor: float) -> torch.Tensor:
+    """``waves (B, N)`` played ``factor`` times faster (``N / factor`` samples): the pitch and the formants
+    move together, so the result is the same words in another voice. Training uses it on what the model hears
+    (never on its target), so the voice has to come from the reference, not from the input; see
+    :func:`align_frames` for bringing the frames of the shifted clip back onto the target's time line."""
+    if abs(factor - 1.0) < 1e-6:
+        return waves
+    length = max(1, round(waves.shape[-1] / factor))
+    return F.interpolate(waves[:, None].float(), size=length, mode="linear", align_corners=False)[:, 0]
+
+
+def align_frames(frames: torch.Tensor, length: int, factor: float) -> torch.Tensor:
+    """Frames ``(B, T', ...)`` of a clip played ``factor`` times faster, picked back onto ``length`` frames of
+    the original time line: frame ``j`` of the original is frame ``j / factor`` of the faster clip."""
+    index = (torch.arange(length, device=frames.device) / factor).round().long().clamp(max=frames.shape[1] - 1)
+    return frames[:, index]
+
+
 def codec_hole_augment(x: torch.Tensor, sample_rate: int, depth_db: float = 36.0, seed: int = 0) -> torch.Tensor:
     """Zero the time-frequency bins above 4 kHz that sit ``depth_db`` under their frame's peak, and cut above
     16 kHz: what an MP3 at 128 kbps leaves of a vocal."""

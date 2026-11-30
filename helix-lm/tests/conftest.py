@@ -2,6 +2,7 @@
 """A tiny corpus, tokenizer and prepared shards shared by the data and training tests."""
 
 import json
+import os
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -10,6 +11,9 @@ import pytest
 from helix_lm.data.catalog import Source
 from helix_lm.data.prepare import prepare_identity, prepare_source
 from helix_lm.tokenizer import train_tokenizer
+
+# the tests train for a few steps on the CPU; the TriStream program refuses a CPU unless it is told this is a test
+os.environ.setdefault("HELIX_ALLOW_CPU", "1")
 
 WEB = [
     f"Document {i}: the quick brown fox number {i} jumps over the lazy dog and writes a long enough paragraph "

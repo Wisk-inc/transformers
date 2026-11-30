@@ -1,16 +1,26 @@
-# TriStream-V2-SVS: one cell, plain Python. Runs in molab, Jupyter, or as "python tristream_molab_cell.py" on
-# a rented GPU. Paste your Hugging Face token below and run it. It stops any earlier run by itself, installs
-# helix-lm 2.4.1, pulls the latest checkpoints from the private repo CorxLabs/Tristream-V2-SVS and goes on with
-# the hours that are left. A molab session ends after 12 hours: the run saves, pushes and stops 30 minutes before
-# that, so run this cell again in the next session and it carries on. Stopping this cell stops the run too.
+# TriStream-V2-SVS: one cell, plain Python. Runs in Jupyter, in molab, or as "python tristream_molab_cell.py" on
+# a rented GPU (written for one B300 with 24 CPU cores). Paste your Hugging Face token below and run it.
+#
+# What it does, in order: stops any earlier run, installs helix-lm 2.6.1, pulls the latest checkpoints from the
+# private repo, then checks the machine before anything long starts: the GPU does the work (a bf16 step, the
+# transforms, the batch augmentation, the pitch tracker), the disk has room, the token reads the speech data and
+# writes to the repo, the download sites answer, and every training stage runs for a few seconds on made-up
+# voices, saves and resumes. If a check fails it stops there and says what to do; nothing is trained.
+# Then: data, prepare, codec, refiner, the singing model, eval, push.
+#
+# While it trains: a checkpoint every 20 minutes and a backup of an earlier one, both pushed to the Hub in the
+# background and checked there; a step whose loss is not a number is skipped; a stop of this cell (or a SIGTERM
+# from the machine) saves and pushes first. Run the cell again at any time and it goes on from where it stopped.
 # ruff: noqa: E402  (the settings come first, so they are the first thing seen in the notebook)
 
 HF_TOKEN = "PASTE_YOUR_ORG_TOKEN_HERE"      # a Hugging Face write token for the CorxLabs organisation
-HF_REPO = "CorxLabs/Tristream-V2-SVS"       # private: checkpoints, markers, benchmark results
+HF_REPO = "CorxLabs/Tristream-V2-SVS"       # private: checkpoints, backups, markers, benchmark results
 GPU_HOURS = 32                              # the GPU hours you have in total for this model; 0 = the full budgets
 SIZE = "ts-765m"                            # "ts-300m" for a smaller, faster model
 ROOT = "auto"                               # "auto": the folder that already holds this run, else /workspace/tristream
-HELIX = "2.4.1"
+NONCOMMERCIAL = False                       # True also trains on two choir sets licensed for non-commercial use
+                                            # only (CC BY-NC); the model is then not for commercial use
+HELIX = "2.6.1"
 
 import os
 import signal
@@ -106,7 +116,7 @@ def plan(gpu_hours: float) -> list:
         hours = {"--emilia-hours": "300", "--codec-hours": "240", "--refiner-hours": "48", "--train-hours": "200",
                  "--push-every-hours": "2"}
     else:
-        left = max(1.0, gpu_hours - (1.5 if gpu_hours < 60 else 2.5) - 1.0)
+        left = max(1.0, gpu_hours - (1.0 if gpu_hours < 60 else 1.5) - 1.0)   # the check, data, prepare; then eval
         hours = {"--emilia-hours": "100" if gpu_hours < 24 else ("150" if gpu_hours < 60 else "300"),
                  "--codec-hours": f"{0.47 * left:.1f}", "--refiner-hours": f"{0.10 * left:.1f}",
                  "--train-hours": f"{0.43 * left:.1f}", "--push-every-hours": "1" if gpu_hours < 48 else "2"}
@@ -114,7 +124,10 @@ def plan(gpu_hours: float) -> list:
 
 
 code = run([sys.executable, "-m", PROGRAM, "--root", root, "--stage", "all", "--hf-repo", HF_REPO, "--size", SIZE]
-           + plan(GPU_HOURS))
+           + plan(GPU_HOURS) + (["--train-on-noncommercial"] if NONCOMMERCIAL else []))
 print(f"\nthe program ended with code {code}.", flush=True)
-print(f"checkpoints and benchmark results: https://huggingface.co/{HF_REPO}/tree/main", flush=True)
-print("If it stopped for the session's end, run this cell again in a new session: it goes on from there.")
+if code == 2:
+    print("A check before the run failed: the lines marked !! above say what and what to do. Nothing was trained.")
+else:
+    print(f"checkpoints and benchmark results: https://huggingface.co/{HF_REPO}/tree/main", flush=True)
+    print("Run this cell again at any time: it goes on from the last checkpoint.")

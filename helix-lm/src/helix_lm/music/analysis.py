@@ -12,7 +12,7 @@ Music analysis from the waveform, in PyTorch, with the standard algorithms writt
   diatonic tonic/subdominant/dominant chord;
 * **structure**: Foote's checkerboard novelty on a beat-synchronous self-similarity matrix, segments labelled
   by energy rank and position (intro, verse, build, chorus, drop, bridge, outro);
-* **reverb**: a decay-time proxy from the energy decay after onsets;
+* **reverb**: a decay time from how fast the level falls when the sound stops;
 * **groove**: syncopation (energy on off-beats relative to on-beats) and beat regularity;
 * a **vibe vector** (tempo, brightness, density, percussiveness, dynamic range, mode, reverb, syncopation)
   and the named cues a conductor reads from it ("ethereal", "aggressive", "acoustic", "one-drop", ...).
@@ -268,27 +268,67 @@ def spectral_rolloff(
     return torch.fft.rfftfreq(n_fft, 1 / sample_rate).to(wave.device)[idx]
 
 
+def decay_fall(wave: torch.Tensor, sample_rate: int) -> tuple[float, int]:
+    """
+    How fast the sound dies when the voice stops: ``(fall in dB, stops found)``. A stop is a frame whose level
+    was held for the 80 ms before it (within 6 dB) and stays at least 6 dB lower from 100 to 200 ms after it, so
+    a vibrato dip, a trill or the closure of a consonant is not one. The fall is the level lost in the 100 ms
+    after the stop, measured from 300 Hz to 2 kHz and above 2 kHz (the band that falls further counts: a quiet
+    vowel has too little above 2 kHz to measure), and the 80th percentile over the stops: the room shows in the
+    cleanest stops, a singer fading a note out slowly is not a room.
+
+    On real recordings (48 VocalSet takes, 60 Emilia clips) a dry voice falls 23 to 55 dB. The same takes put
+    through a simulated room with as much reverberation as direct sound fall about 25 dB at a decay time of
+    0.3 s, 17 dB at 0.6 s, 14 dB at 1 s and 12 dB at 1.5 s. Singing held from the first sample to the last has
+    no stop: the function then says so (0 stops) instead of guessing.
+    """
+    n_fft, hop = 512, 128
+    if wave.shape[-1] < n_fft:
+        return 0.0, 0
+    window = torch.hann_window(n_fft, device=wave.device)
+    power = torch.stft(wave, n_fft, hop, window=window, return_complex=True).abs().pow(2)
+    freqs = torch.fft.rfftfreq(n_fft, 1 / sample_rate).to(wave.device)
+    after = max(2, round(0.1 * sample_rate / hop))  # frames in the 100 ms after a stop
+    before = max(1, round(0.08 * sample_rate / hop))  # frames the sound was held for
+    pool = torch.nn.functional.max_pool1d
+    best, stops = 0.0, 0
+    for low_hz, high_hz in ((300.0, 2000.0), (2000.0, sample_rate / 2 + 1)):
+        band = power[(freqs >= low_hz) & (freqs < high_hz)]
+        if band.shape[0] == 0:
+            continue
+        env = 10 * band.mean(0).clamp(min=1e-12).log10()
+        size = env.numel() - 2 * after - before
+        if size < 1:
+            continue
+        level = env[before - 1 : before - 1 + size]
+        held = -pool(-env[None, None], before, 1)[0, 0][:size]  # the lowest level in the frames up to the stop
+        lowest = -pool(-env[None, None], after, 1)[0, 0][before : before + size]  # the lowest in the 100 ms after
+        later = pool(env[None, None], after, 1)[0, 0][before + after : before + after + size]  # 100 to 200 ms after
+        fall = torch.where((held >= level - 6.0) & (later <= level - 6.0), level - lowest, torch.zeros_like(level))
+        peak = pool(fall[None, None], 2 * after + 1, 1, after)[0, 0]
+        found = fall[(fall == peak) & (fall > 3.0)]  # one value for each stop: its largest
+        if found.numel():
+            best = max(best, float(torch.quantile(found.float(), 0.8)))
+            stops = max(stops, int(found.numel()))
+    return best, stops
+
+
 def reverb_time(wave: torch.Tensor, sample_rate: int, hop: int = 512) -> float:
     """
-    A decay-time proxy (seconds): in the band above 2 kHz, where sustained tones carry little energy, the time
-    the level takes to fall 20 dB after each strong onset, median over onsets, extrapolated to 60 dB and capped
-    at 4 s. Dry vocals give about 0.1-0.3 s, a hall 1.5 s and more. Sustained harmonic content fools any
-    blind estimate; treat the number as a hint.
+    The room in a recording, as a decay time in seconds (0.05 to 4): from :func:`decay_fall`, with the fit of
+    its fall against simulated rooms of known decay time (fall = 9.15 + 4.73 / seconds). A dry studio take gives
+    0.1 to 0.35 s, a living room 0.5 s, a hall over 1 s. 0.0 means the sound never stops in the clip, so the
+    room cannot be measured. A close microphone in a live room reads drier than the room is, which is also how
+    it sounds. ``hop`` is unused (kept so older calls still work): the measure needs its own time resolution.
+
+    Before 2.6.1 this was the median time the band above 2 kHz took to fall 20 dB after each onset. A held note
+    does not fall after its onset, so real singing and real speech read as 1 to 4 s of room: 45 of 48 VocalSet
+    takes and 240 of 240 Emilia clips were turned away as "not dry".
     """
-    n_fft = 2048
-    mag = stft_magnitude(wave, n_fft, hop)
-    freqs = torch.fft.rfftfreq(n_fft, 1 / sample_rate).to(wave.device)
-    high = mag[freqs > 2000].pow(2).mean(0).clamp(min=1e-10)
-    env = 10 * high.log10()
-    onset = onset_envelope(wave, sample_rate, hop)[: env.shape[0]]
-    peaks = (onset > onset.mean() + 2 * onset.std()).nonzero().flatten()
-    times = []
-    for p in peaks.tolist():
-        level = env[p]
-        below = (env[p:] < level - 20).nonzero()
-        if below.numel():
-            times.append(min(4.0, int(below[0]) * hop / sample_rate * 3))
-    return float(torch.tensor(times).median()) if times else 0.0
+    fall, stops = decay_fall(wave, sample_rate)
+    if stops == 0:
+        return 0.0
+    return float(min(4.0, max(0.05, 4.73 / max(fall - 9.15, 1.1825))))
 
 
 def groove(onset: torch.Tensor, beats: torch.Tensor) -> tuple[float, float]:

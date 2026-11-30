@@ -45,8 +45,10 @@ MUSIC_SOURCES: tuple[MusicSource, ...] = (
     MusicSource(
         "vocalset", "zenodo 1193957", "singing", 10.1, "CC BY 4.0", True, "20 pro singers, techniques, vowels"
     ),
-    MusicSource("dagstuhl-choirset", "zenodo 4607766", "choir", 1.0, "CC BY 4.0", True, "close mics, F0"),
-    MusicSource("esmuc", "zenodo 5848990", "choir", 0.5, "CC BY 4.0", True, "12 singers, F0 + notes"),
+    MusicSource(
+        "dagstuhl-choirset", "zenodo 4607766", "choir", 1.0, "CC BY-NC-SA 4.0", False, "close mics, F0", "research"
+    ),
+    MusicSource("esmuc", "zenodo 5848990", "choir", 0.5, "CC BY-NC 4.0", False, "12 singers, F0 + notes", "research"),
     MusicSource("vocadito", "zenodo", "singing", 0.3, "CC BY 4.0", True, "40 excerpts, f0, notes, lyrics", "eval"),
     MusicSource("emilia-yodas", "amphion/Emilia-Dataset", "speech", 114_000, "CC BY 4.0", True, "the YODAS half only"),
     MusicSource("slakh2100", "zenodo 4599666", "stems", 145, "CC BY 4.0", True, "synthesized multitrack, no vocals"),
@@ -268,6 +270,8 @@ def measure_clip(
     device=None,
     analysis: bool = True,
     domain: str = "singing",
+    gate: bool = True,
+    technique: str = "plain",
 ) -> ClipRecord:
     """
     One upload -> a record: resampled mono audio, the vocal (separated when the file is a full song and a
@@ -275,7 +279,8 @@ def measure_clip(
     sections) so the model can be trained with beat-aware timing. Rejected clips are kept in the manifest with
     the reason, never silently dropped. ``device`` runs the pitch, breath and dryness measurements on a GPU
     (the difference between days and hours on a thousand hours of speech); ``analysis=False`` skips the song
-    analysis, which means nothing for speech.
+    analysis, which means nothing for speech. ``gate=False`` measures the room and writes it in the tags but
+    never turns a clip away for it (a corpus recorded in a studio booth); ``technique`` is the take's label.
     """
     out_dir.mkdir(parents=True, exist_ok=True)
     stem = path.stem
@@ -315,6 +320,7 @@ def measure_clip(
         dry=dry,
         breaths=breaths,
         domain=domain,
+        technique=technique,
     )
     torch.save(f0, out_dir / f"{stem}.f0.pt")
     write_wave(out_dir / f"{stem}.vocal.wav", vocal, sample_rate)
@@ -331,9 +337,9 @@ def measure_clip(
             }
         except Exception as error:  # analysis must never lose a clip
             summary = {"error": f"{type(error).__name__}: {error}"}
-    accepted = dry and high > 0
-    if not dry:
-        reason = f"not dry enough (reverb {dryness['reverb']:.2f}s): kept for listening data, not as a target"
+    accepted = (dry or not gate) and high > 0
+    if not dry and gate:
+        reason = f"not dry enough (reverb {dryness['reverb']:.2f}s): heard by the codec, not a target to sing"
     elif high <= 0:
         reason = "no voiced frames found"
     log(
@@ -360,6 +366,9 @@ def prepare_uploads(
     language: str = "en",
     domain: str = "singing",
     should_stop=None,
+    gate: bool = True,
+    technique_of=None,
+    progress=None,
 ) -> dict:
     """
     Many files or folders -> ``manifest.json`` with one record per clip and the data gaps. ``singer_of(path)``
@@ -367,10 +376,13 @@ def prepare_uploads(
     with the measurements; ``device`` puts the measurements on a GPU. Clips finished by an earlier run are read
     back, not measured again. ``should_stop()`` True stops before the next clip and raises
     :class:`helix_lm.molab.SessionEnding`, with no manifest written: the next run goes on from the clips done.
+    ``gate`` and ``technique_of(path)`` are :func:`measure_clip`'s ``gate`` and ``technique``;
+    ``progress(done, total)`` is called about every half minute, so a long corpus is not silent.
     """
+    import threading
     from concurrent.futures import ThreadPoolExecutor
 
-    from .prepare_cache import duplicate_stems
+    from .prepare_cache import RULE, duplicate_stems
 
     out_dir = Path(out_dir)
     files = find_audio(paths)
@@ -381,10 +393,20 @@ def prepare_uploads(
             return ClipRecord(str(f), 0.0, {}, {}, "", False, f"same file name as {twins[f]}")
         if should_stop is not None and should_stop():
             return None
-        return prepare_clip(
+        record = prepare_clip(
             f, out_dir, sample_rate, singer_of(f) if singer_of else singer, accent, emotion, language,
             is_mixture=mixtures, separate=separate, log=log, device=device, analysis=analysis, domain=domain,
+            gate=gate, technique=technique_of(f) if technique_of else "plain",
         )  # fmt: skip
+        if progress is not None:
+            with lock:
+                seen["done"] += 1
+                if time.time() - seen["last"] >= 30:
+                    seen["last"] = time.time()
+                    progress(seen["done"], len(files))
+        return record
+
+    lock, seen = threading.Lock(), {"done": 0, "last": time.time()}
 
     if workers > 1 and len(files) > 1:
         with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -405,12 +427,15 @@ def prepare_uploads(
         "clips": [asdict(r) for r in records],
         "accepted": sum(r.accepted for r in records),
         "hours": sum(r.seconds for r in records) / 3600,
+        "accepted_hours": sum(r.seconds for r in records if r.accepted) / 3600,
+        "rule": RULE,
         "gaps": report_gaps(tags) if tags else ["no clips"],
         "pitch_tracker": PITCH_TRACKER,
     }
     _write_json(out_dir / "manifest.json", manifest)
     log(
-        f"[data] {manifest['accepted']}/{len(records)} clips accepted, {manifest['hours']:.2f} h; "
+        f"[data] {manifest['accepted']}/{len(records)} clips accepted, {manifest['accepted_hours']:.2f} h of "
+        f"{manifest['hours']:.2f} h; "
         f"gaps: {manifest['gaps']}"
     )
     return manifest
