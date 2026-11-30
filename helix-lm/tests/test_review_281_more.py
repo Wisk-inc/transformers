@@ -292,3 +292,13 @@ def test_the_programs_swap_stage_checks_the_key_and_the_model_first(tmp_path, mo
     args.key = "octave"
     molab.stage_swap(args)
     assert "is not octave, free, none" in said[0] and "no trained model" in said[1]
+
+
+def test_the_singing_benchmark_leaves_out_a_singers_spoken_take(tmp_path):
+    # VocalSet has each singer reading the words too: the benchmark scored that take as singing
+    from helix_lm.bench.data import vocalset
+
+    for name in ("f2_row_spoken.wav", "f2_arpeggios_belt_a.wav", "m3_scales_vibrato_e.wav"):
+        write_wave(tmp_path / name, synthetic_voice(0.2, SR), SR)
+    assert sorted(item.path.name for item in vocalset.items(tmp_path)) == ["f2_arpeggios_belt_a.wav",
+                                                                           "m3_scales_vibrato_e.wav"]

@@ -78,9 +78,6 @@ def test_the_weights_reader_takes_every_dtype_a_published_file_holds(tmp_path):
 
 
 def test_with_a_speaker_model_the_voice_score_stays_between_the_old_voice_and_the_new():
-    import sys
-
-    sys.path.insert(0, "/home/user/transformers/helix-lm/tests")
     from test_tristream_frontier import SR, held, voice
 
     from helix_lm.audio import MelCodec

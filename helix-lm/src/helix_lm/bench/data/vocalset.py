@@ -30,7 +30,7 @@ def items(root: str | Path, split: str = "test") -> list[Item]:
     out = []
     for path in sorted(Path(root).rglob("*.wav")):
         info = parse(path)
-        if info is None:
+        if info is None or info["technique"] == "spoken":  # a singer reading the words: speech, not a sung take
             continue
         held = info["singer"] in TEST_SINGERS
         if split == "all" or (split == "test") == held:
