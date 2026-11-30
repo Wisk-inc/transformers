@@ -994,7 +994,8 @@ same few hours of singing thousands of times. The danger moves from "too few ste
   turned into sound and heard by the content model, and those content codes are what the model is given. Its
   target is still the real clip. The speed change of the usual lesson only makes the same singer smaller or
   larger; this is a different voice altogether, so what the units still carry of the singer stops helping. A
-  rendition that lost the words (under 30 % of the codes kept) is not used.
+  rendition that lost the words is not used: it must keep at least half as many content codes as the same
+  clip merely played at another speed keeps, a measure that sets itself whatever the number of units.
 * **The pitch is checked** (`--pitch-weight`). The frames a step would produce are read by the reader and
   must be at the pitch that was asked for, next to the checks of content and voice. All three now start at
   zero and grow over the first 2,000 steps, while the readers learn.
@@ -1034,12 +1035,21 @@ Every one of these would have ended the same way: a good output judged bad, more
 spent on it, and at last the unconverted vocal handed back in its place. After the three changes all 24 pass.
 The gates are still calibrated on 24 takes of one corpus; rough voices and other styles may show more.
 
+One more fault of the same kind, found by reading and not by measuring. The model's encoders add a learned
+vector for each position in the sequence. Training showed them 12 s clips with a prompt in front. A long
+track was converted 30 s at a time, so from the thirteenth second of every chunk the model read positions it
+had never been taught. The model's configuration now records the length of its training clips, and the
+converter never cuts a chunk longer than that (`conversion.chunk_for`; 12 s for a checkpoint of 2.6).
+
 ### 17.7 What was tested, and what was not
 
-Tested here, on the CPU: 44 new tests on small stand-in networks (nothing is downloaded); the published
-weights against the reference implementation and on real singing; the gates on real takes sent through the
+Tested here, on the CPU: 42 new tests, 41 of them on small stand-in networks (nothing is downloaded) and one
+on the published weights against the reference implementation; the gates on real takes sent through the
 vocoder; the rehearsal with both backends and bf16 forced; the whole program from prepare through evaluation
-and the benchmark with real VocalSet takes.
+and the benchmark with real VocalSet takes; and a seven-minute training of a tiny model on those takes with
+the published weights, in which the reader went from 8 % to 48 % of units read right in 60 steps and the
+scores on held-out singers fell (flow 2.21 to 2.07, content 0.51 to 0.47, pitch 0.52 to 0.38). That shows the
+new signals teach; it says nothing about how good a full model gets.
 
 Not tested: anything on a GPU. And nothing here says how good a trained model is. A vocoder trained at scale
 removes one way for the run to fail; it does not add singing data. The honest limits of section 16.8 stand.
