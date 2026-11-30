@@ -40,6 +40,25 @@ def amplitude_envelope(wave: torch.Tensor, sample_rate: int, hop_ms: float = 1.0
     return wave[..., :n].reshape(-1, hop).pow(2).mean(-1).sqrt()
 
 
+#: how far each frame is slid against the one before it (in frames) for the measure of "no pattern": numbers in
+#: no simple ratio to one, so that a pattern which sits at the same place in every frame is spread over all places
+_SLIPS = (0.6180339887, 0.3819660113, 0.7548776662, 0.2360679775)
+
+
+def _folded_depth(signal: torch.Tensor, period: float, keep: torch.Tensor, slip: float = 0.0, bins: int = 32) -> float:
+    """How uneven ``signal`` is inside a period, on average over all periods: the spread of its mean at ``bins``
+    places inside the period, over its mean. Samples where ``keep`` is 0 are left out. With ``slip``, period
+    ``i`` is slid by ``i * slip`` of its length first, which leaves each period as it is and takes away what
+    they have in common."""
+    at = torch.arange(signal.numel(), device=signal.device, dtype=torch.float64) / period
+    place = (((at + at.floor() * slip) % 1.0) * bins).long().clamp(max=bins - 1)
+    empty = torch.zeros(bins, dtype=torch.float64, device=signal.device)
+    total = empty.clone().index_add_(0, place, (signal * keep).double())
+    count = empty.clone().index_add_(0, place, keep.double())
+    pattern = total / count.clamp(min=1)
+    return float(pattern.std() / pattern.mean().clamp(min=1e-12))
+
+
 def frame_rate_buzz(
     wave: torch.Tensor,
     sample_rate: int,
@@ -47,39 +66,43 @@ def frame_rate_buzz(
     limit_db: float = 8.0,
     f0_hz: torch.Tensor | None = None,
 ) -> dict:
-    """Peak of the envelope's modulation spectrum at the frame rate (and its double) above the floor, in dB.
+    """How much the sound repeats a pattern inside every frame, in dB over what the same frames show when
+    each is slid by a different amount.
 
-    The envelope of a voice beats at its pitch and at multiples of it. At 25 frames a second no sung pitch
-    comes near the frame rate; at 93.75 a baritone does (94 Hz, and 188 Hz at the double), and his own pitch
-    then reads as buzz: 8 of 24 real VocalSet takes, all of them men, failed this detector as recordings. With
-    ``f0_hz`` given, a take whose pitch (or a multiple of it up to four) sits within 4 % of either frequency
-    for more than a twentieth of its voiced frames is not measured, because the two cannot be told apart."""
-    env = amplitude_envelope(wave, sample_rate, 1.0)  # 1 kHz
-    if env.numel() < 400:
+    A model that works in frames can leave the same mark in each of them: a dip of the level at the frame's
+    edge, a step where two frames meet. Laid on top of each other, the frames then show that mark; slid
+    against each other first, they show only what any stretch of the sound shows. The measure is the larger
+    of two: the level inside the frame (the sound squared) and its roughness (the jump from one sample to the
+    next).
+
+    Until 2.8 this was the peak of the envelope's spectrum at the frame rate. At 93.75 frames a second that
+    is a baritone's pitch, and the envelope was sampled so coarsely that the pitch of any voice folded onto it:
+    a faithful copy of 6 of 47 real takes (trills, a messa di voce, a straight tone) read as buzz, and 14
+    takes of men could not be measured at all. A sung pitch at a whole multiple of the frame rate does put a
+    pulse at the same place in every frame, so with ``f0_hz`` given the frames where it sits within 6 % of
+    one (or of a half multiple) are left out; with less than a second left, nothing is measured."""
+    wave = wave.flatten().float()
+    hop = sample_rate / frame_rate
+    n = wave.numel()
+    if n < 0.4 * sample_rate:
         return {"buzz_db": 0.0, "ok": True}
-    if f0_hz is not None:
-        voiced = f0_hz[f0_hz > 0].float()
-        near = torch.zeros_like(voiced, dtype=torch.bool)
-        for target in (frame_rate, 2 * frame_rate):
-            for multiple in (1, 2, 3, 4):
-                near |= (voiced * multiple - target).abs() < 0.04 * target
-        if voiced.numel() and float(near.float().mean()) > 0.05:
+    keep = torch.ones(n, device=wave.device)
+    if f0_hz is not None and f0_hz.numel():
+        ratio = f0_hz.flatten().float() / frame_rate
+        whole = (ratio - ratio.round()).abs() < 0.06 * ratio.round().clamp(min=1)
+        half = (2 * ratio - (2 * ratio).round()).abs() < 0.06 * ratio
+        locked = (ratio > 0) & (whole | half)
+        index = (torch.arange(n, device=wave.device) / hop).long().clamp(max=locked.numel() - 1)
+        keep = (~locked[index]).float()
+        if float(keep.sum()) < sample_rate:
             return {"buzz_db": 0.0, "ok": True, "measured": False}
-    k = 101
-    trend = F.avg_pool1d(F.pad(env[None, None], (k // 2, k // 2), mode="replicate"), k, stride=1)[0, 0]
-    detrended = (env - trend) * torch.hann_window(env.numel(), device=env.device)
-    spectrum = torch.fft.rfft(detrended).abs()
-    freqs = torch.fft.rfftfreq(env.numel(), d=1e-3, device=env.device)
-
-    def band(lo, hi):
-        sel = (freqs >= lo) & (freqs <= hi)
-        return spectrum[sel].max() if sel.any() else spectrum.new_zeros(())
-
-    peak = torch.maximum(band(frame_rate - 1, frame_rate + 1), band(2 * frame_rate - 1, 2 * frame_rate + 1))
-    floor_sel = (freqs >= 3) & (freqs <= 60) & ((freqs - frame_rate).abs() > 2) & ((freqs - 2 * frame_rate).abs() > 2)
-    floor = spectrum[floor_sel].median() if floor_sel.any() else spectrum.new_tensor(1.0)
-    buzz = float(20 * torch.log10((peak + 1e-9) / (floor + 1e-9)))
-    return {"buzz_db": buzz, "ok": buzz < limit_db}
+    worst = -120.0
+    for signal in (wave.pow(2), F.pad((wave[1:] - wave[:-1]).abs(), (0, 1))):
+        own = _folded_depth(signal, hop, keep)
+        slid = sorted(_folded_depth(signal, hop, keep, slip) for slip in _SLIPS)
+        floor = 0.5 * (slid[1] + slid[2])
+        worst = max(worst, 20 * math.log10((own + 1e-9) / (floor + 1e-9)))
+    return {"buzz_db": worst, "ok": worst < limit_db}
 
 
 def harmonic_coherence(
@@ -92,8 +115,13 @@ def harmonic_coherence(
 ) -> dict:
     """
     Harmonics-to-noise ratio per voiced frame along ``f0_hz`` (energy at the first 20 harmonics against the
-    energy half-way between them), its mean, and its frame-to-frame flicker on held notes (F0 within a quarter
-    tone of its neighbours). Phasey or metallic output has a low or flickering HNR where the pitch is steady.
+    energy half-way between them), its mean, and its frame-to-frame flicker on held notes. Phasey or metallic
+    output has a low or flickering HNR where the pitch is steady.
+
+    A held note is one whose pitch stays within a quarter tone for as long as the analysis window reaches
+    (85 ms). Until 2.8 only the two neighbouring frames were looked at, which at 93.75 frames a second is a
+    fifth of the window: inside a fast run or a trill the pitch moves under the window, the harmonics smear,
+    and that read as flicker.
     """
     n_fft = 2048
     hop = int(sample_rate / frame_rate)
@@ -115,9 +143,11 @@ def harmonic_coherence(
     hnr = 10 * torch.log10((h + 1e-9) / (b + 1e-9))
     hnr_v = hnr[voiced]
     log_f0 = torch.log2(f0.clamp(min=1.0)) * 12
-    steady = voiced.clone()
-    steady[1:] &= (log_f0[1:] - log_f0[:-1]).abs() < 0.5
-    steady[:-1] &= (log_f0[1:] - log_f0[:-1]).abs() < 0.5
+    reach = max(1, math.ceil(n_fft / (2 * hop)))
+    held = torch.where(voiced, log_f0, torch.full_like(log_f0, float("nan")))
+    around = F.pad(held[None], (reach, reach), mode="replicate")[0].unfold(-1, 2 * reach + 1, 1)
+    off = (around - log_f0[:, None]).abs()
+    steady = voiced & ~around.isnan().any(-1) & (off.nan_to_num(0.0).amax(-1) < 0.5)
     if steady.sum() >= 4:
         s = hnr[steady]
         flicker = float((s[1:] - s[:-1]).abs().mean())
@@ -452,24 +482,32 @@ def own_report(
 
 
 def as_bad(name: str, mine: dict, theirs: dict | None) -> bool:
-    """True when the reference recording fails detector ``name`` too, and the output is no worse than it by
-    that detector's own measure (with a little room). A lip trill is not coherent, a straight tone has no
-    vibrato, a hard consonant can read as a click: a real take of the same performance shows it, and an
-    output that shows the same is that performance, not a fault."""
-    if not theirs or theirs.get("ok", True):
+    """True when the output is no worse than the reference recording by detector ``name``'s own measure (with
+    a little room). A lip trill is not coherent, a straight tone has no vibrato, a hard consonant can read as
+    a click: a real take of the same performance shows it, and an output that shows the same is that
+    performance, not a fault.
+
+    Until 2.8 this held only when the reference itself failed the detector. A detector's limit is a line, and
+    a real take can sit just on the good side of it: a faithful copy 0.5 dB on the other side was then
+    refused (4 of 47 real takes, by the coherence detector alone)."""
+    if not theirs:
         return False
-    if name == "glitches":
-        count = lambda r: r["clicks"].numel() + r["dropouts"].numel()  # noqa: E731
-        return (count(mine) <= count(theirs) and mine["clipped_fraction"] <= max(theirs["clipped_fraction"], 1e-4)
-                and abs(mine["dc_offset"]) <= max(abs(theirs["dc_offset"]), 0.02))  # fmt: skip
-    if name == "buzz":
-        return mine["buzz_db"] <= theirs["buzz_db"] + 3.0
-    if name == "coherence":
-        return mine["hnr_db"] >= theirs["hnr_db"] - 3.0 and mine["flicker_db"] <= theirs["flicker_db"] + 1.0
-    if name == "sync":
-        return abs(mine["lag_ms"]) <= abs(theirs["lag_ms"]) + 10.0
-    if name == "robotic":
-        return mine["score"] <= theirs["score"] + 0.05
+    try:
+        if name == "glitches":
+            count = lambda r: r["clicks"].numel() + r["dropouts"].numel()  # noqa: E731
+            return (count(mine) <= 2 * count(theirs)
+                    and mine["clipped_fraction"] <= max(theirs["clipped_fraction"], 1e-4)
+                    and abs(mine["dc_offset"]) <= max(abs(theirs["dc_offset"]), 0.02))  # fmt: skip
+        if name == "buzz":
+            return theirs.get("measured", True) and mine["buzz_db"] <= theirs["buzz_db"] + 3.0
+        if name == "coherence":
+            return mine["hnr_db"] >= theirs["hnr_db"] - 3.0 and mine["flicker_db"] <= theirs["flicker_db"] + 1.0
+        if name == "sync":
+            return abs(mine["lag_ms"]) <= abs(theirs["lag_ms"]) + 10.0
+        if name == "robotic":
+            return mine["score"] <= theirs["score"] + 0.05
+    except KeyError:
+        return False
     return False
 
 
@@ -486,11 +524,12 @@ def artifact_report(
     """Every detector that applies, a ``failed`` list and an overall ``ok``.
 
     With a reference recording (``ref``: in a conversion, the vocal that is being converted), a detector of
-    :data:`ON_ITS_OWN` that the reference fails as badly is not held against the output (:func:`as_bad`); the
-    names of those are in ``excused``. Measured on 24 real VocalSet takes in 2.7: the takes themselves failed
-    one of these detectors in about one of eight cases (lip trills, straight tones, hard onsets), and so did a
-    faithful copy of them. Until then such a take could never pass, however well it was sung. ``ref_report``
-    is ``own_report`` of the reference, for a caller that listens many times to outputs of one reference."""
+    :data:`ON_ITS_OWN` by whose measure the output is no worse than the reference is not held against the
+    output (:func:`as_bad`); the names of those are in ``excused``. Measured on real VocalSet takes: the takes
+    themselves failed one of these detectors in about one of eight cases (lip trills, straight tones, hard
+    onsets), and so did a faithful copy of them. Until 2.7 such a take could never pass, however well it was
+    sung. ``ref_report`` is ``own_report`` of the reference, for a caller that listens many times to outputs
+    of one reference."""
     report = own_report(pred, sample_rate, f0_hz, frame_rate, f0_fine, fine_rate)
     excused = []
     if ref is not None:

@@ -101,10 +101,12 @@ def test_refiner_is_phase_true_and_trains():
 def test_the_ear_hears_buzz_smear_lag_and_robots():
     voice = synthetic_voice(0.64, SR)
     f025 = estimate_f0(voice[None], SR, 25)[0]
-    clean = frame_rate_buzz(voice, SR)["buzz_db"]
-    t = torch.arange(voice.numel()) / SR
-    buzzed = frame_rate_buzz(voice * (1 + 0.5 * torch.sin(2 * math.pi * 25 * t)), SR)
-    assert buzzed["buzz_db"] > clean + 20 and not buzzed["ok"]
+    long = synthetic_voice(3.0, SR)                                 # the more frames, the plainer their pattern
+    clean = frame_rate_buzz(long, SR)
+    t = torch.arange(long.numel()) / SR
+    buzzed = frame_rate_buzz(long * (1 + 0.5 * torch.sin(2 * math.pi * 25 * t)), SR)
+    assert clean["ok"] and buzzed["buzz_db"] > clean["buzz_db"] + 12 and not buzzed["ok"]
+    assert not frame_rate_buzz(voice * (1 + 0.5 * torch.sin(2 * math.pi * 25 * t[: voice.numel()])), SR)["ok"]
     smeared = consonant_sharpness(lowpass(voice, 1500, SR), voice, SR)
     assert smeared["ratio"] < consonant_sharpness(voice, voice, SR)["ratio"] and not smeared["ok"]
     human = humanize(NOTES, HumanStyle(), 100.0, seed=1)["f0_hz"]

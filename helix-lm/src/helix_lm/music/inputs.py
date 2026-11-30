@@ -69,14 +69,16 @@ def mend_octaves(f0: torch.Tensor, window: int = 5) -> torch.Tensor:
 
 @torch.no_grad()
 def pitch_track(
-    wave: torch.Tensor, sample_rate: int, frame_rate: float, frames: int | None = None, chunk: int = 32
+    wave: torch.Tensor, sample_rate: int, frame_rate: float, frames: int | None = None, chunk: int = 32,
+    centre: float = 0.5,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``wave (B, N)`` -> ``(f0 (B, T) in Hz with 0 where unvoiced, aperiodicity (B, T) from 0 to 1)``, frame
-    ``i`` centred on the middle of codec frame ``i``, cut or filled to ``frames``. ``chunk`` clips at a time: the
-    tracker holds a window of samples for every frame, which for a whole batch at once is gigabytes."""
+    ``i`` centred on the middle of codec frame ``i`` (``centre=0`` puts it at the frame's start), cut or filled
+    to ``frames``. ``chunk`` clips at a time: the tracker holds a window of samples for every frame, which for a
+    whole batch at once is gigabytes."""
     f0s, rough = [], []
     for part in wave.reshape(-1, wave.shape[-1]).split(chunk):
-        f0, confidence = yin_f0(part, sample_rate, frame_rate, return_confidence=True, centre=0.5)
+        f0, confidence = yin_f0(part, sample_rate, frame_rate, return_confidence=True, centre=centre)
         f0s.append(f0)
         away = 1.0 - confidence
         # silence has no period and no noise either: the tracker's difference is 0 there, which would read as
