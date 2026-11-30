@@ -218,6 +218,15 @@ class MelCodec(nn.Module):
         """``(B, 1, T)`` codes: the content units, as the one codebook this backend has."""
         return self.content(wave)[:, None]
 
+    @torch.no_grad()
+    def content_of_frames(self, frames: torch.Tensor, chunk: int = 4) -> torch.Tensor:
+        """The content codes ``(B, T)`` of frames a model produced: turned into sound by the vocoder, a few
+        clips at a time, and heard by the content model, as any other sound would be."""
+        codes = []
+        for part in frames.split(chunk):
+            codes.append(self.content(self.decode_frames(part)[:, 0], part))
+        return torch.cat(codes)
+
     def read(self, frames: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
         """``(content logits (B, T, units), pitch logits (B, T, bins + 1))`` read back from frames by the
         reader; differentiable in the frames."""

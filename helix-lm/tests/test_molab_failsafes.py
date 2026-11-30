@@ -325,7 +325,7 @@ def test_the_rehearsal_runs_every_training_stage_saves_and_resumes(tmp_path, mon
     monkeypatch.setattr(molab, "log", lambda *parts: said.append(" ".join(map(str, parts))))
     code = molab.main(["--root", str(tmp_path), "--hf-repo", "", "--emilia-hours", "0", "--skip", "vocalset",
                        "slakh2100", "--size", "ts-tiny", "--batch", "4", "--loader-mode", "thread",
-                       "--loader-workers", "2", "--clip-seconds", "4", "--teacher", "none",
+                       "--loader-workers", "2", "--clip-seconds", "4", "--teacher", "none", "--backend", "own",
                        "--stage", "check"])  # fmt: skip
     text = "\n".join(said)
     assert code == 0, text[-3000:]

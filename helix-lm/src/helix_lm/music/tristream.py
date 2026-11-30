@@ -97,6 +97,11 @@ class TriStreamConfig:
     # 2.6.2: where the flow is trained and how a voice is shown to the model
     time_sampling: str = "logit_normal"  # flow times drawn near the middle of the path; or "uniform"
     prompt_seconds: float = 0.0  # set by training: seconds of the reference laid before the clip as a voice prompt
+    # 2.7: set by training, so a model is used the way it was taught (docs/TRISTREAM.md section 17)
+    noise_input: str = "frames"  # what the noise stream reads: "frames" (a projection of them), or "measured"
+    guide_prompt: bool = False  # guidance hides the voice prompt too, not only the speaker vector
+    trunk_block: int = 8  # frames in one block of the trunk; 8 at 25 frames a second, 32 at 93.75
+    level_peak: float = 0.0  # clips are brought to a peak near this before they are read; 0 = left as they are
     name: str = "tristream"
 
     @property
@@ -153,7 +158,7 @@ class TriStreamConfig:
             num_recurrent_heads=max(1, self.heads // 2), prelude_layers=self.trunk_prelude,
             core_layers=self.trunk_core, coda_layers=self.trunk_coda, mean_loops=self.trunk_loops,
             min_loops=1, max_loops=max(2, math.ceil(self.trunk_loops) + 1), num_streams=self.trunk_streams,
-            ngram_memory_size=0, mtp_depth=0, loss_chunk_tokens=0, block_size=8, local_blocks=4,
+            ngram_memory_size=0, mtp_depth=0, loss_chunk_tokens=0, block_size=self.trunk_block, local_blocks=4,
             index_branching=4, index_topk=4, landmark_dim=32, attention_backend="sdpa",
         )  # fmt: skip
 
@@ -370,8 +375,11 @@ class TriStreamForSinging(nn.Module):
         x = torch.zeros(b, t, c.hidden, device=batch["source"].device)
         if frames is not None:
             fx = self.frame_in(frames)
-            if mask is not None:
-                fx = torch.where(mask[..., None], self.mask_token.expand_as(fx), fx)
+            unseen = mask
+            if batch.get("_hide") is not None:  # frames taken away without being asked for (a hidden prompt)
+                unseen = batch["_hide"] if mask is None else mask | batch["_hide"]
+            if unseen is not None:
+                fx = torch.where(unseen[..., None], self.mask_token.expand_as(fx), fx)
             x = x + fx
         if batch.get("semantic") is not None:
             x = x + self.semantic_embed(batch["semantic"].clamp(min=0))
@@ -500,9 +508,12 @@ class TriStreamForSinging(nn.Module):
         t = batch["source"].shape[1]
         f0 = batch.get("prompt_f0")
         f0 = torch.zeros(b, p, device=prompt.device) if f0 is None else f0.to(prompt.device).float()
-        source = source_features(f0, prompt.pow(2).mean(-1), subframes=batch["source"].shape[-1] - 7)
+        energy = batch.get("prompt_energy")  # the codec's own measure of loudness; a codec of 2.6 has none
+        energy = prompt.pow(2).mean(-1) if energy is None else energy.to(prompt.device).float()
+        source = source_features(f0, energy, subframes=batch["source"].shape[-1] - 7)
         out["source"] = torch.cat([source.to(batch["source"].dtype), batch["source"]], dim=1)
-        noise = noise_features(prompt, bands=batch["noise"].shape[-1] - 2)
+        noise = batch.get("prompt_noise")
+        noise = noise_features(prompt, bands=batch["noise"].shape[-1] - 2) if noise is None else noise
         out["noise"] = torch.cat([noise.to(batch["noise"].dtype), batch["noise"]], dim=1)
         frames = batch.get("frames")
         frames = prompt.new_zeros(b, t, prompt.shape[-1]) if frames is None else frames
@@ -525,6 +536,30 @@ class TriStreamForSinging(nn.Module):
         if mask is not None:
             mask = torch.cat([torch.zeros(b, p, dtype=torch.bool, device=mask.device), mask], dim=1)
         return out, mask, p
+
+    def _hide_prompt(self, batch: dict, drop: torch.Tensor, lead: int) -> dict:
+        """
+        ``batch`` with the voice prompt (its first ``lead`` frames) taken away for the rows in ``drop (B,)``: the
+        frames (through ``_hide``), the pitch and loudness, the noise features and the content codes of the
+        prompt. With the speaker vector dropped as well, such a row says nothing about the voice. Training does
+        this to a share of the rows; guidance then compares what the model does with the voice and without it.
+        Until 2.7 only the speaker vector was dropped, the prompt stayed, and guidance could not sharpen what
+        the prompt gives, which is most of the likeness.
+        """
+        if lead <= 0 or not bool(drop.any()):
+            return batch
+        out = dict(batch)
+        t = batch["source"].shape[1]
+        hide = torch.zeros(drop.shape[0], t, dtype=torch.bool, device=drop.device)
+        hide[:, :lead] = drop[:, None]
+        out["_hide"] = hide
+        for key in ("source", "noise"):
+            out[key] = batch[key].masked_fill(hide[..., None], 0.0)
+        if batch.get("semantic") is not None:
+            out["semantic"] = batch["semantic"].masked_fill(hide, self.config.semantic_codebook)  # the "none" code
+        if batch.get("f0_hz") is not None:
+            out["f0_hz"] = batch["f0_hz"].masked_fill(hide, 0.0)
+        return out
 
     def forward(self, batch: dict, num_loops: int | None = None) -> dict:
         """
@@ -555,6 +590,8 @@ class TriStreamForSinging(nn.Module):
         batch = dict(batch)
         if self.training and c.cfg_dropout > 0:
             batch["_drop_condition"] = torch.rand(b, device=frames.device) < c.cfg_dropout
+            if getattr(c, "guide_prompt", False):
+                batch = self._hide_prompt(batch, batch["_drop_condition"], lead)
         lyric_states, lyric_pad = self.encode_lyrics(batch["phonemes"])
         bias = self.lyric_alignment(batch, lyric_states, lyric_pad)
         batch["_alignment_bias"] = bias
@@ -685,10 +722,15 @@ class TriStreamForSinging(nn.Module):
         hidden = self.fuse_streams(source, filt, noise, lyric_states, lyric_pad, num_loops, events, bias)
         sketch, _, _ = self.sketch(hidden, batch["source"], batch.get("tract_ratio"))
         if guidance != 1.0:
-            uncond = dict(batch, _drop_condition=torch.ones(b, dtype=torch.bool, device=device))
+            nobody = torch.ones(b, dtype=torch.bool, device=device)
+            uncond = dict(batch, _drop_condition=nobody)
+            source_u, noise_u = source, noise
+            if getattr(c, "guide_prompt", False) and lead > 0:  # a model taught with the prompt hidden at times
+                uncond = self._hide_prompt(uncond, nobody, lead)
+                source_u, noise_u = self.encode_source(uncond["source"]), self.encode_noise(uncond["noise"])
             filt_u = self.encode_filter(uncond, lyric_states, lyric_pad, mask)
-            hidden_u = self.fuse_streams(source, filt_u, noise, lyric_states, lyric_pad, num_loops, events, bias)
-            sketch_u, _, _ = self.sketch(hidden_u, batch["source"], batch.get("tract_ratio"))
+            hidden_u = self.fuse_streams(source_u, filt_u, noise_u, lyric_states, lyric_pad, num_loops, events, bias)
+            sketch_u, _, _ = self.sketch(hidden_u, uncond["source"], batch.get("tract_ratio"))
         times = sway_schedule(steps, sway, device)
         # the noise is drawn where the generator lives and then moved: a seeded CPU generator (the fail-safe loop's)
         # gives the same noise on any card, where drawing it on the GPU with a CPU generator is an error
@@ -835,6 +877,73 @@ def noise_features(frames: torch.Tensor, breath: torch.Tensor | None = None, ban
     flatness = (energies.exp().log().mean(-1) - energies.exp().mean(-1).clamp(min=1e-6).log())[..., None]
     breath = torch.zeros(b, t, 1, device=frames.device) if breath is None else breath.float()[..., None]
     return torch.cat([energies, breath, flatness], dim=-1)
+
+
+def measured_noise(
+    wave: torch.Tensor,
+    sample_rate: int,
+    hop: int,
+    frames: int,
+    aperiodicity: torch.Tensor | None = None,
+    bands: int = 32,
+) -> torch.Tensor:
+    """
+    The noise stream's input measured on the sound itself: ``wave (B, N)`` -> ``(B, frames, bands + 2)``, of which
+    four channels are used. Per frame: how far the frame is from periodic (``aperiodicity (B, frames)``, from the
+    pitch tracker), the share of its power above 4 kHz, the flatness of its spectrum between 300 Hz and 8 kHz,
+    and the level of its band above 4 kHz. That is where a breath, an /s/ or a /t/ sits and how strong it is,
+    and next to nothing about whose voice it is.
+
+    :func:`noise_features` gave this stream 32 projections of the whole frame: most of the input's spectrum, and
+    with it the input singer's voice, went around the content codes into the model. In a conversion that is a
+    leak from the voice to be replaced; in an edit it let the model copy the span it was asked to fill in.
+    """
+    n_fft = 1024
+    wave = wave.reshape(-1, wave.shape[-1]).float()
+    pad = max(0, (n_fft - hop) // 2)
+    padded = F.pad(wave[:, None], (pad, pad + n_fft), mode="constant")[:, 0]  # room for the last frame
+    window = torch.hann_window(n_fft, device=wave.device)
+    power = torch.stft(padded, n_fft, hop, n_fft, window, center=False, return_complex=True).abs().pow(2)
+    power = power[:, :, :frames]
+    if power.shape[-1] < frames:
+        power = F.pad(power, (0, frames - power.shape[-1]))
+    freqs = torch.fft.rfftfreq(n_fft, 1.0 / sample_rate).to(wave.device)
+    total = power.sum(1) + 1e-10
+    high = power[:, freqs >= 4000.0].sum(1)
+    mid = power[:, (freqs >= 300.0) & (freqs <= 8000.0)] + 1e-10
+    flatness = torch.exp(mid.log().mean(1)) / mid.mean(1)
+    out = torch.zeros(wave.shape[0], frames, bands + 2, device=wave.device)
+    if aperiodicity is not None:
+        n = min(frames, aperiodicity.shape[-1])
+        out[:, :n, 0] = aperiodicity[:, :n].float().clamp(0, 1)
+    out[..., 1] = torch.log10(high / total + 1e-4) / 4 + 1
+    out[..., 2] = torch.log10(flatness + 1e-4) / 4 + 1
+    out[..., 3] = torch.log10(high + 1e-8) / 8 + 1
+    return out
+
+
+def resample_pitch(f0_hz: torch.Tensor, size: int) -> torch.Tensor:
+    """A pitch track ``(..., T)`` at ``size`` frames. Whether a frame is voiced is taken from the nearest old
+    frame, and the pitch is interpolated through the unvoiced gaps: a plain linear interpolation runs from 0 Hz
+    up to the note at every onset, and those in-between pitches are notes nobody sang."""
+    t = f0_hz.shape[-1]
+    if t == size:
+        return f0_hz
+    shape = f0_hz.shape[:-1]
+    track = f0_hz.reshape(-1, t).float()
+    voiced = track > 0
+    index = torch.arange(t, device=track.device).expand_as(track)
+    before = torch.where(voiced, index, torch.full_like(index, -1)).cummax(-1).values
+    after = torch.where(voiced, index, torch.full_like(index, t)).flip(-1).cummin(-1).values.flip(-1)
+    left = track.gather(-1, before.clamp(min=0))
+    right = track.gather(-1, after.clamp(max=t - 1))
+    filled = torch.where(before < 0, right, torch.where(after >= t, left, torch.where(
+        index - before <= after - index, left, right)))  # fmt: skip
+    filled = torch.where(voiced, track, filled)
+    log = torch.log(filled.clamp(min=1.0))
+    fine = torch.exp(F.interpolate(log[:, None], size=size, mode="linear", align_corners=False)[:, 0])
+    keep = F.interpolate(voiced.float()[:, None], size=size, mode="nearest")[:, 0] > 0.5
+    return torch.where(keep, fine, torch.zeros_like(fine)).reshape(*shape, size)
 
 
 def describe_tristream_sizes() -> str:

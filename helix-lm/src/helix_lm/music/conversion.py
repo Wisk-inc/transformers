@@ -23,7 +23,9 @@ from ..audio.singing import estimate_f0
 from .analysis import AnalysisResult, analyze, reverb_time
 from .effects import detect_glitches, limit, match_reverb, place_in_mix, repair_glitches, retune
 from .harmony import fit_to_range
+from .inputs import at_level, clip_inputs, gates_for, hop_of, level_of, pitch_track, prompt_inputs
 from .separation import BandSplitSeparator, bleed_report, harmonic_gate, try_pretrained
+from .tristream import resample_pitch
 
 
 @dataclass
@@ -63,6 +65,7 @@ class Converter:
         self.last_reference = None
         self.chunk_seconds = 30.0  # long tracks are converted in chunks on one global grid
         self.candidates = 1  # tries per conversion; the best by voice and words is kept (see best_of)
+        self.guidance = 1.0  # above 1 sharpens the voice; load_converter sets it for a model taught for it
         self._prompt: tuple | None = None  # the voice prompt of the last reference, kept across chunks
         self.anchors: torch.Tensor | None = None  # frames where the song turns: chunk edges snap to them
 
@@ -76,6 +79,8 @@ class Converter:
         ``intake.reference_embedding``), with the report kept in ``self.last_reference``."""
         if self.codec is None or self.speaker_encoder is None:
             return torch.zeros(1, 192)
+        if self.level() > 0:  # at the level the model was taught at
+            reference = at_level(reference.float(), 0.7 * self.level())[0]
         if robust:
             from .intake import reference_embedding
 
@@ -84,6 +89,11 @@ class Converter:
             )
             return embedding
         return self.speaker_encoder(self.codec.listen(reference[None].to(self.device())))
+
+    def level(self) -> float:
+        """The peak this model's clips are brought to before they are read; 0 for a model that reads them as
+        they are (every model before 2.7)."""
+        return level_of(self.model.config) if self.model is not None else 0.0
 
     def voice_prompt(self, reference, sample_rate: int) -> dict:
         """The stretch of the reference with the most sung or spoken frames, as the voice prompt of a model that
@@ -98,21 +108,18 @@ class Converter:
         with torch.no_grad():
             wave = reference.to(self.device()).float()
             wave = wave.reshape(-1, wave.shape[-1]).mean(0)
+            if self.level() > 0:
+                wave = at_level(wave, 0.7 * self.level())[0]
             rate = self.codec.config.frame_rate
-            hop = int(sample_rate / rate)
-            f0 = estimate_f0(wave[None], sample_rate, frame_rate=rate)[0]
+            hop = hop_of(self.codec, sample_rate)
+            f0 = pitch_track(wave[None], sample_rate, rate)[0][0]
             want = int(seconds * rate)
             if f0.numel() > want:
                 voiced = (f0 > 0).float()[None, None]
                 start = int(torch.nn.functional.avg_pool1d(voiced, want, 1)[0, 0].argmax())
-                wave, f0 = wave[start * hop : (start + want) * hop], f0[start : start + want]
-            frames = self.codec.listen(wave[None])
-            n = min(frames.shape[1], f0.numel())
-            prompt = {
-                "prompt_frames": frames[:, :n],
-                "prompt_f0": f0[None, :n],
-                "prompt_semantic": self.codec.quantizer.semantic(frames)[1][:, :n],
-            }
+                wave = wave[start * hop : (start + want) * hop]
+            wave = wave[: max(hop, wave.shape[-1] // hop * hop)]
+            prompt = prompt_inputs(self.codec, self.model.config, wave[None], sample_rate)  # as training made it
         self._prompt = (key, prompt)
         return prompt
 
@@ -123,12 +130,13 @@ class Converter:
         the model's own judges costs only time at conversion, and none in training."""
         best, best_score = None, float("-inf")
         for seed in range(max(1, self.candidates)):
-            frames = self.model.sample(batch, steps=steps, generator=torch.Generator().manual_seed(1000 + seed))
+            frames = self.model.sample(batch, steps=steps, guidance=self.guidance,
+                                       generator=torch.Generator().manual_seed(1000 + seed))  # fmt: skip
             with torch.no_grad():
                 heard = torch.nn.functional.normalize(self.speaker_encoder(frames).float(), dim=-1)
                 score = float((heard * torch.nn.functional.normalize(speaker.float(), dim=-1)).sum(-1).mean())
                 if batch.get("semantic") is not None:
-                    codes = self.codec.quantizer.semantic(frames)[1]
+                    codes = self.codec.content_of_frames(frames)  # the content codes of what was produced
                     n = min(codes.shape[1], batch["semantic"].shape[1])
                     score += 0.5 * float((codes[:, :n] == batch["semantic"][:, :n]).float().mean())
             if score > best_score:
@@ -146,29 +154,38 @@ class Converter:
         quality: float | None = None,
         tract_ratio: float | torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, str]:
+        """``vocal (N,)`` sung in the voice of ``speaker`` (and of ``reference``, as the voice prompt), on the
+        pitch ``f0_hz`` (any frame rate; it is brought to the codec's). A model taught on clips at a set level
+        hears the vocal at that level, and the result is given back at the vocal's own."""
         if self.model is None or self.codec is None:
             return vocal, "no model: the vocal was passed through unchanged"
-        hop = int(sample_rate / self.codec.config.frame_rate)
+        gain, top = 1.0, float(vocal.abs().max()) if vocal.numel() else 0.0
+        if self.level() > 0 and top > 1e-4:
+            gain = 0.7 * self.level() / top
+        out, how = self._convert(vocal * gain, f0_hz, speaker, sample_rate, steps, reference, quality, tract_ratio)
+        return out / gain, how
+
+    def _convert(
+        self, vocal, f0_hz, speaker, sample_rate, steps=16, reference=None, quality=None, tract_ratio=None
+    ) -> tuple[torch.Tensor, str]:
+        hop = hop_of(self.codec, sample_rate)
         if vocal.shape[-1] > self.chunk_seconds * sample_rate:
             return self._convert_long(vocal, f0_hz, speaker, sample_rate, steps, reference, hop, quality, tract_ratio)
-        from .tristream import noise_features, source_features
-
         home, device = vocal.device, self.device()  # the result goes back where the vocal came from
         vocal, f0_hz, speaker = vocal.to(device), f0_hz.float().to(device), speaker.to(device)
         if torch.is_tensor(reference):
             reference = reference.to(device)
         if torch.is_tensor(tract_ratio):
             tract_ratio = tract_ratio.to(device)
-        frames = self.codec.listen(vocal[None])  # (1, T, dim)
+        config = self.model.config
+        made = clip_inputs(self.codec, config, vocal[None], sample_rate, f0=f0_hz[None])  # as training made them
+        frames, f0, codes = made["frames"], made["f0"], made["semantic"]
         t = frames.shape[1]
-        f0 = torch.nn.functional.interpolate(f0_hz[None, None], size=t, mode="linear")[0]
-        energy = frames.pow(2).mean(-1)
-        codes = self.codec.encode(vocal[None])[:, 0]  # the semantic codebook carries the content, not the timbre
         batch = {
-            "source": source_features(f0, energy), "noise": noise_features(frames), "frames": frames,
+            "source": made["source"], "noise": made["noise"], "frames": frames,
             "phonemes": torch.full((1, 1), -1, dtype=torch.long, device=device), "speaker": speaker,
         }  # fmt: skip
-        if int(codes.max()) < self.model.config.semantic_codebook:  # a model trained with this codec's codebook
+        if int(codes.max()) < config.semantic_codebook:  # a model trained with this codec's content codes
             batch["semantic"] = codes[:, :t]
         batch.update(self.voice_prompt(reference, sample_rate))
         if quality is not None:
@@ -180,9 +197,9 @@ class Converter:
             else:
                 batch["tract_ratio"] = torch.tensor([float(tract_ratio)], device=device)
         if self.gates is not None or self.refiner is not None:
-            from .failsafe import Gates, synthesize_with_gates
+            from .failsafe import synthesize_with_gates
 
-            gates = self.gates or Gates(steps=steps)
+            gates = self.gates or gates_for(config, steps=steps)
             wave, report = synthesize_with_gates(
                 self.model, self.codec, batch, sample_rate, f0[0], refiner=self.refiner,
                 speaker_encoder=self.speaker_encoder, reference_wave=reference, source_wave=vocal, gates=gates,
@@ -190,17 +207,19 @@ class Converter:
             self.last_report = report
             how = f"converted with TriStream-2 through the fail-safe loop ({len(report.rounds)} round(s), "
             how += f"{'passed' if report.ok else 'failed: ' + ', '.join(report.final.get('failed', []))})"
-            return wave[: vocal.shape[-1]].to(home), how
+            return fit_to(wave, vocal.shape[-1]).to(home), how
         how = f"converted with TriStream-2 in {steps} flow steps"
         if self.candidates > 1 and self.speaker_encoder is not None:
             out_frames = self.best_of(batch, steps, speaker)
             how += f", the best of {self.candidates} tries by voice and words"
         else:
-            out_frames = self.model.sample(batch, steps=steps)
+            out_frames = self.model.sample(batch, steps=steps, guidance=self.guidance)
         if "prompt_frames" in batch:
             how += ", with a voice prompt"
+        if self.guidance != 1.0:
+            how += f", guidance {self.guidance:g}"
         wave = self.codec.decode_frames(out_frames)[0, 0]
-        return wave[: vocal.shape[-1]].to(home), how
+        return fit_to(wave, vocal.shape[-1]).to(home), how
 
     def _convert_long(
         self, vocal, f0_hz, speaker, sample_rate, steps, reference, hop, quality=None, tract_ratio=None
@@ -211,7 +230,7 @@ class Converter:
 
         frame_rate = sample_rate / hop
         total_frames = vocal.shape[-1] // hop
-        f0 = torch.nn.functional.interpolate(f0_hz[None, None].float(), size=total_frames, mode="linear")[0, 0]
+        f0 = resample_pitch(f0_hz.float(), total_frames)
         curve = None
         if torch.is_tensor(tract_ratio) and tract_ratio.dim() == 1 and tract_ratio.numel() > 1:
             curve = torch.nn.functional.interpolate(tract_ratio.float()[None, None], size=total_frames, mode="linear")
@@ -221,7 +240,7 @@ class Converter:
         def synth(start: int, end: int) -> torch.Tensor:
             seg = vocal[start * hop : end * hop]
             ratio = curve[start:end] if curve is not None else tract_ratio
-            out, how = self.convert(seg, f0[start:end], speaker, sample_rate, steps, reference, quality, ratio)
+            out, how = self._convert(seg, f0[start:end], speaker, sample_rate, steps, reference, quality, ratio)
             hows.append(how)
             return out
 
@@ -238,7 +257,43 @@ class Converter:
         self.last_drift = drift
         how = f"{len(hows)} chunks on one grid; drift {drift['ms_per_minute']:+.1f} ms/min, "
         how += f"offset {drift['offset_ms']:+.0f} ms"
-        return wave, how
+        return fit_to(wave, vocal.shape[-1]), how
+
+
+def fit_to(wave: torch.Tensor, length: int) -> torch.Tensor:
+    """``wave`` cut or filled with silence at its end to ``length`` samples: a codec gives whole frames, and
+    what is laid back into a mix must be as long as what was taken out."""
+    if wave.shape[-1] >= length:
+        return wave[..., :length]
+    return torch.nn.functional.pad(wave, (0, length - wave.shape[-1]))
+
+
+def model_file(root: str | Path, size: str = "ts-765m") -> Path | None:
+    """The checkpoint to use a model from: ``best.pt``, the averaged weights that scored best on held-out
+    clips while training (2.7), when the run kept one that is not from after ``latest.pt``; else ``latest.pt``;
+    None when there is neither."""
+    import json
+
+    run = Path(root) / "runs" / size
+    latest, best = run / "latest.pt", run / "best.pt"
+
+    def step(path: Path) -> int:
+        try:
+            return int(json.loads(path.with_suffix(".json").read_text()).get("step", 0))
+        except Exception:
+            return 0
+
+    if best.exists() and (not latest.exists() or step(best) <= max(step(latest), 1)):
+        return best
+    return latest if latest.exists() else None
+
+
+def load_reader(codec, state: dict) -> None:
+    """The reader a model was trained beside (it reads units and pitch back from frames), put into a codec
+    that has one: the averaged weights when the checkpoint kept them."""
+    weights = state.get("ema_reader") or state.get("reader")
+    if weights and getattr(codec, "reader", None) is not None:
+        codec.reader.load_state_dict(weights)
 
 
 def load_converter(root: str | Path, size: str = "ts-765m", device: str | torch.device | None = None) -> Converter:
@@ -247,25 +302,26 @@ def load_converter(root: str | Path, size: str = "ts-765m", device: str | torch.
     ``helix_lm.scripts.tristream_molab`` writes them). Without both files it returns the pass-through converter,
     so the pipeline still runs and the report says that no model was used.
     """
-    from ..audio import AudioCodec, CodecConfig, SpeakerEncoder
+    from ..audio import SpeakerEncoder
+    from ..audio.pretrained import codec_from_state
     from .tristream import TriStreamConfig, TriStreamForSinging
 
     root = Path(root)
     device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
-    codec_path, model_path = root / "codec" / "codec.pt", root / "runs" / size / "latest.pt"
-    if not codec_path.exists() or not model_path.exists():
+    codec_path, model_path = root / "codec" / "codec.pt", model_file(root, size)
+    if not codec_path.exists() or model_path is None:
         return Converter()
-    state = torch.load(codec_path, map_location=device)
-    codec = AudioCodec(CodecConfig(**state["config"])).to(device).eval()
-    codec.load_state_dict(state["codec"])
+    codec = codec_from_state(torch.load(codec_path, map_location="cpu"), device)  # either backend
     state = torch.load(model_path, map_location=device)
     config = TriStreamConfig(**state["config"])
     model = TriStreamForSinging(config).to(device).eval()
     model.load_state_dict(state.get("ema_model") or state["model"])  # the averaged weights when training kept them
     speaker = SpeakerEncoder(frame_dim=codec.config.dim, embedding_dim=config.speaker_dim).to(device).eval()
     speaker.load_state_dict(state.get("ema_speaker") or state["speaker"])
+    load_reader(codec, state)
     converter = Converter(model, codec, speaker)
     converter.candidates = 3
+    converter.guidance = 2.0 if getattr(config, "guide_prompt", False) else 1.0  # a model taught for guidance
     return converter
 
 
@@ -355,6 +411,8 @@ def swap_voice(
     # 3. capture the effects, track the pitch, keep the harmonics clean
     captured = capture_effects(vocal, sample_rate, analysis)
     f0 = estimate_f0(vocal[None], sample_rate, frame_rate=25)[0]
+    tracked = f0.clone()  # the melody as sung, before it is moved for the new voice
+    rate = float(converter.codec.config.frame_rate) if converter.codec is not None else 25.0
     if gate_harmonics and separator is not None:
         spec = separator.stft(vocal[None])
         gated = harmonic_gate(spec, f0, sample_rate, separator.config.n_fft)
@@ -397,7 +455,14 @@ def swap_voice(
     if analysis is not None:
         from .longform import transition_frames
 
-        converter.anchors = transition_frames(analysis, 25.0)
+        converter.anchors = transition_frames(analysis, rate)
+    if rate != 25.0 and vocal.shape[-1] >= sample_rate // 10:
+        # a codec with finer frames gets the pitch tracked at its own rate (every turn of a run, every cycle
+        # of a vibrato), with the moves made above (octaves for the range, the retune) laid on it as a ratio
+        fine = estimate_f0(vocal[None], sample_rate, frame_rate=rate)[0]
+        moved = torch.where((f0 > 0) & (tracked > 0), f0 / tracked.clamp(min=1.0), torch.ones_like(f0))
+        ratio = torch.exp(torch.nn.functional.interpolate(moved.log()[None, None], size=fine.numel(), mode="linear"))
+        f0 = fine * ratio[0, 0]
     speaker = converter.embed(reference, sample_rate)
     last_reference = getattr(converter, "last_reference", None)
     if last_reference and not last_reference.get("ok", True):

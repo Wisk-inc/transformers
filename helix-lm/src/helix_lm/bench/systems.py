@@ -32,13 +32,12 @@ class TriStream:
 
     @classmethod
     def from_root(cls, root: str | Path, size: str = "ts-765m", device=None) -> TriStream | None:
-        from ..music.conversion import load_converter
+        from ..music.conversion import load_converter, model_file
 
         converter = load_converter(root, size, device)
         if converter.model is None:
             return None
-        return cls(converter, tag=checkpoint_tag(Path(root) / "codec" / "codec.pt",
-                                                 Path(root) / "runs" / size / "latest.pt"))
+        return cls(converter, tag=checkpoint_tag(Path(root) / "codec" / "codec.pt", model_file(root, size)))
 
     def resynthesize(self, wave: torch.Tensor, sample_rate: int) -> torch.Tensor:
         codec = self.converter.codec

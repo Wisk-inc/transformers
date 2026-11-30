@@ -14,6 +14,8 @@ from helix_lm.tokenizer import train_tokenizer
 
 # the tests train for a few steps on the CPU; the TriStream program refuses a CPU unless it is told this is a test
 os.environ.setdefault("HELIX_ALLOW_CPU", "1")
+# and its pretrained backend is stood in for by small random networks: no test downloads the published weights
+os.environ.setdefault("HELIX_TINY_PRETRAINED", "1")
 
 WEB = [
     f"Document {i}: the quick brown fox number {i} jumps over the lazy dog and writes a long enough paragraph "

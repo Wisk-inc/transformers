@@ -252,17 +252,42 @@ def nearest_units(features: torch.Tensor, centres: torch.Tensor, chunk: int = 32
 
 
 @torch.no_grad()
+def spread_start(features: torch.Tensor, count: int, g: torch.Generator, pool: int = 64) -> torch.Tensor:
+    """Where the k-means starts: ``count`` of the vectors, each drawn with a chance that grows with the square
+    of its distance to the ones already drawn (k-means++, Arthur and Vassilvitskii 2007), from a sample of at
+    most ``pool`` vectors a centre. Centres drawn evenly at random often put two in one group of sounds and
+    none in another, and the passes that follow cannot undo that: one group stays split, two stay merged."""
+    n = features.shape[0]
+    if n > pool * count:
+        features = features[torch.randperm(n, generator=g)[: pool * count].to(features.device)]
+        n = features.shape[0]
+    chosen = torch.empty(count, dtype=torch.long, device=features.device)
+    chosen[0] = int(torch.randint(0, n, (), generator=g))
+    nearest = (features - features[chosen[0]]).pow(2).sum(-1)
+    for i in range(1, count):
+        total = float(nearest.sum())
+        if total <= 0:  # every vector left is already a centre: any will do
+            chosen[i:] = torch.randint(0, n, (count - i,), generator=g).to(features.device)
+            break
+        at = float(torch.rand((), generator=g)) * total
+        chosen[i] = int(torch.searchsorted(nearest.cumsum(0), at).clamp(max=n - 1))
+        nearest = torch.minimum(nearest, (features - features[chosen[i]]).pow(2).sum(-1))
+    return features[chosen].clone()
+
+
+@torch.no_grad()
 def fit_units(
     features: torch.Tensor, count: int, iterations: int = 40, seed: int = 0, log=None
 ) -> tuple[torch.Tensor, dict]:
     """K-means over feature vectors ``(n, D)``: ``count`` centres and a report (the mean squared distance at the
-    end, the share of centres in use, how evenly they are used). A centre that loses all its points is put on a
-    point far from its own centre, so none stays dead. Deterministic for a given ``seed``."""
+    end, the share of centres in use, how evenly they are used). The start is spread out (:func:`spread_start`);
+    a centre that loses all its points is put on a point far from its own centre, so none stays dead.
+    Deterministic for a given ``seed``."""
     features = features.float()
     n = features.shape[0]
     count = max(1, min(count, n))
     g = torch.Generator().manual_seed(seed)
-    centres = features[torch.randperm(n, generator=g)[:count].to(features.device)].clone()
+    centres = spread_start(features, count, g)
     last = float("inf")
     for iteration in range(iterations):
         codes = nearest_units(features, centres)
@@ -348,4 +373,5 @@ __all__ = [
     "fold_position_weight",
     "load_hubert",
     "nearest_units",
+    "spread_start",
 ]

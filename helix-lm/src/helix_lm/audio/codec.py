@@ -232,6 +232,11 @@ class AudioCodec(nn.Module):
             frames = self.listen(wave)
         return self.quantizer.semantic(frames)[1]
 
+    @torch.no_grad()
+    def content_of_frames(self, frames: torch.Tensor) -> torch.Tensor:
+        """The content codes ``(B, T)`` of frames a model produced: the first codebook's choice for each."""
+        return self.quantizer.semantic(frames)[1]
+
     def read(self, frames: torch.Tensor) -> tuple[torch.Tensor, None]:
         """``(content logits (B, T, codebook), None)`` read from frames, differentiable in them
         (:func:`semantic_logits`); this codec reads no pitch."""
