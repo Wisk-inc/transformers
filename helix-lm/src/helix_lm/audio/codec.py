@@ -65,6 +65,15 @@ class CodecConfig:
         return self.sample_rate / hop
 
 
+def unit(v: torch.Tensor) -> torch.Tensor:
+    """``v`` at unit length along its last axis, for entries of any size. Squaring entries near 1e19 or 1e-23
+    leaves the range of a float: the length comes out infinite or zero, the result is still a number, and its
+    gradient is not. Dividing by the largest entry first (held still: the result does not depend on it) keeps
+    every square in range."""
+    scale = v.detach().abs().amax(dim=-1, keepdim=True).clamp(min=1e-30)
+    return F.normalize(v / scale, dim=-1)
+
+
 class VectorQuantizer(nn.Module):
     """One codebook in a factorized, normalized code space with EMA updates and dead-code restarts."""
 
@@ -78,29 +87,37 @@ class VectorQuantizer(nn.Module):
         self.decay, self.dead_threshold = decay, dead_threshold
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """``x (B, T, dim)`` -> ``(quantized (B, T, dim), codes (B, T), commitment loss)``."""
-        z = F.normalize(self.down(x), dim=-1)
-        flat = z.reshape(-1, z.shape[-1])
-        distances = flat.pow(2).sum(1, keepdim=True) - 2 * flat @ self.codebook.T + self.codebook.pow(2).sum(1)
-        codes = distances.argmin(dim=-1)
-        picked = self.codebook[codes].reshape(z.shape)
-        if self.training:
-            self._update(flat, codes)
-        commitment = F.mse_loss(z, picked.detach())
-        quantized = z + (picked - z).detach()  # straight-through
-        return self.up(quantized), codes.reshape(z.shape[:-1]), commitment
+        """``x (B, T, dim)`` -> ``(quantized (B, T, dim), codes (B, T), commitment loss)``.
+
+        Always in full precision, whatever the caller casts to. In bf16 the distances to 2,048 codes on a unit
+        sphere differ by less than bf16 can tell apart, so the nearest code was often not the one picked; and the
+        restart of a dead code wrote bf16 values into the float codebook, which is an error: under bf16 the codec
+        stage stopped at its first dead code (fixed in 2.6.2; a CPU run never casts, so no test saw it)."""
+        with torch.autocast(x.device.type, enabled=False):
+            z = unit(self.down(x.float()))
+            flat = z.reshape(-1, z.shape[-1])
+            distances = flat.pow(2).sum(1, keepdim=True) - 2 * flat @ self.codebook.T + self.codebook.pow(2).sum(1)
+            codes = distances.argmin(dim=-1)
+            picked = self.codebook[codes].reshape(z.shape)
+            if self.training:
+                self._update(flat, codes)
+            commitment = F.mse_loss(z, picked.detach())
+            quantized = z + (picked - z).detach()  # straight-through
+            return self.up(quantized), codes.reshape(z.shape[:-1]), commitment
 
     @torch.no_grad()
     def _update(self, flat: torch.Tensor, codes: torch.Tensor) -> None:
-        one_hot = F.one_hot(codes, self.codebook.shape[0]).to(flat.dtype)
-        counts, sums = one_hot.sum(0), one_hot.T @ flat
+        flat = flat.float()
+        size = self.codebook.shape[0]
+        counts = torch.bincount(codes, minlength=size).to(flat.dtype)  # no (frames, codes) one-hot table
+        sums = torch.zeros_like(self.ema_sum).index_add_(0, codes, flat)
         self.ema_size.mul_(self.decay).add_(counts, alpha=1 - self.decay)
         self.ema_sum.mul_(self.decay).add_(sums, alpha=1 - self.decay)
         self.codebook.copy_(F.normalize(self.ema_sum / self.ema_size.clamp(min=1e-5)[:, None], dim=-1))
         dead = self.ema_size < self.dead_threshold * (1 - self.decay) * 10
         if dead.any():  # restart dead codes on random current inputs
             replacement = flat[torch.randint(0, flat.shape[0], (int(dead.sum()),), device=flat.device)]
-            self.codebook[dead] = F.normalize(replacement, dim=-1)
+            self.codebook[dead] = F.normalize(replacement, dim=-1).to(self.codebook.dtype)
             self.ema_sum[dead] = self.codebook[dead]
             self.ema_size[dead] = 1.0
 
@@ -295,6 +312,32 @@ class MultiPeriodDiscriminator(nn.Module):
 
     def forward(self, wave: torch.Tensor):
         return [d(wave) for d in self.discriminators]
+
+
+def semantic_logits(codec: AudioCodec, frames: torch.Tensor, temperature: float = 0.1) -> torch.Tensor:
+    """How strongly each content code is read from continuous frames ``(B, T, dim)``: ``(B, T, codebook)``, the
+    negative distance to each code of the semantic codebook over ``temperature``. Its argmax is the code the
+    quantizer picks; unlike the quantizer it is differentiable in the frames and never moves the codebook, so a
+    loss can ask that frames read as given content."""
+    vq = codec.quantizer.semantic
+    with torch.autocast(frames.device.type, enabled=False):  # in bf16 its gradient is at times not a number
+        z = unit(vq.down(frames.float()))
+        book = vq.codebook.detach()
+        return (2 * z @ book.T - book.pow(2).sum(1)) / temperature
+
+
+def onset_loss(recon: torch.Tensor, wave: torch.Tensor, n_fft: int = 256, hop: int = 64) -> torch.Tensor:
+    """The log-spectrum error on short windows, each frame weighted by how much the target rises in it: the
+    start of a consonant or a breath counts up to eight times a held vowel. A codec at 25 frames a second
+    smears exactly those 10 ms events, and an unweighted loss lets it, because they are few."""
+    window = torch.hann_window(n_fft, device=wave.device)
+    shape = (-1, wave.shape[-1])
+    spec_p = torch.stft(recon.float().reshape(shape), n_fft, hop, window=window, return_complex=True).abs()
+    spec_t = torch.stft(wave.float().reshape(shape), n_fft, hop, window=window, return_complex=True).abs()
+    log_p, log_t = spec_p.clamp(min=1e-5).log(), spec_t.clamp(min=1e-5).log()
+    rise = F.pad((log_t[:, :, 1:] - log_t[:, :, :-1]).clamp(min=0).mean(1), (1, 0))  # (B, frames)
+    weight = (rise / rise.mean(-1, keepdim=True).clamp(min=1e-6)).clamp(max=8.0)
+    return ((log_p - log_t).abs().mean(1) * weight).mean()
 
 
 def codec_losses(

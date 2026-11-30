@@ -62,6 +62,8 @@ class Converter:
         self.last_report = None
         self.last_reference = None
         self.chunk_seconds = 30.0  # long tracks are converted in chunks on one global grid
+        self.candidates = 1  # tries per conversion; the best by voice and words is kept (see best_of)
+        self._prompt: tuple | None = None  # the voice prompt of the last reference, kept across chunks
         self.anchors: torch.Tensor | None = None  # frames where the song turns: chunk edges snap to them
 
     def device(self) -> torch.device:
@@ -82,6 +84,56 @@ class Converter:
             )
             return embedding
         return self.speaker_encoder(self.codec.listen(reference[None].to(self.device())))
+
+    def voice_prompt(self, reference, sample_rate: int) -> dict:
+        """The stretch of the reference with the most sung or spoken frames, as the voice prompt of a model that
+        was trained with one (``config.prompt_seconds > 0``): its frames, its pitch and its content codes, laid
+        before the clip so the model reads the voice from real frames of it. Empty for an older model."""
+        seconds = float(getattr(getattr(self.model, "config", None), "prompt_seconds", 0.0) or 0.0)
+        if seconds <= 0 or not torch.is_tensor(reference) or reference.shape[-1] < sample_rate // 2:
+            return {}
+        key = (id(reference), tuple(reference.shape), sample_rate)
+        if self._prompt is not None and self._prompt[0] == key:
+            return self._prompt[1]
+        with torch.no_grad():
+            wave = reference.to(self.device()).float()
+            wave = wave.reshape(-1, wave.shape[-1]).mean(0)
+            rate = self.codec.config.frame_rate
+            hop = int(sample_rate / rate)
+            f0 = estimate_f0(wave[None], sample_rate, frame_rate=rate)[0]
+            want = int(seconds * rate)
+            if f0.numel() > want:
+                voiced = (f0 > 0).float()[None, None]
+                start = int(torch.nn.functional.avg_pool1d(voiced, want, 1)[0, 0].argmax())
+                wave, f0 = wave[start * hop : (start + want) * hop], f0[start : start + want]
+            frames = self.codec.listen(wave[None])
+            n = min(frames.shape[1], f0.numel())
+            prompt = {
+                "prompt_frames": frames[:, :n],
+                "prompt_f0": f0[None, :n],
+                "prompt_semantic": self.codec.quantizer.semantic(frames)[1][:, :n],
+            }
+        self._prompt = (key, prompt)
+        return prompt
+
+    def best_of(self, batch: dict, steps: int, speaker: torch.Tensor) -> torch.Tensor:
+        """``self.candidates`` tries from different noise, judged in the frame domain before anything is decoded:
+        how near the speaker encoder hears each to the voice asked for, plus half the share of frames whose
+        content codes are the input's. The best is kept. Flow sampling is a draw; taking the best of a few by
+        the model's own judges costs only time at conversion, and none in training."""
+        best, best_score = None, float("-inf")
+        for seed in range(max(1, self.candidates)):
+            frames = self.model.sample(batch, steps=steps, generator=torch.Generator().manual_seed(1000 + seed))
+            with torch.no_grad():
+                heard = torch.nn.functional.normalize(self.speaker_encoder(frames).float(), dim=-1)
+                score = float((heard * torch.nn.functional.normalize(speaker.float(), dim=-1)).sum(-1).mean())
+                if batch.get("semantic") is not None:
+                    codes = self.codec.quantizer.semantic(frames)[1]
+                    n = min(codes.shape[1], batch["semantic"].shape[1])
+                    score += 0.5 * float((codes[:, :n] == batch["semantic"][:, :n]).float().mean())
+            if score > best_score:
+                best, best_score = frames, score
+        return best
 
     def convert(
         self,
@@ -118,6 +170,7 @@ class Converter:
         }  # fmt: skip
         if int(codes.max()) < self.model.config.semantic_codebook:  # a model trained with this codec's codebook
             batch["semantic"] = codes[:, :t]
+        batch.update(self.voice_prompt(reference, sample_rate))
         if quality is not None:
             batch["quality"] = torch.tensor([float(quality)], device=device)
         if tract_ratio is not None:
@@ -138,9 +191,16 @@ class Converter:
             how = f"converted with TriStream-2 through the fail-safe loop ({len(report.rounds)} round(s), "
             how += f"{'passed' if report.ok else 'failed: ' + ', '.join(report.final.get('failed', []))})"
             return wave[: vocal.shape[-1]].to(home), how
-        out_frames = self.model.sample(batch, steps=steps)
+        how = f"converted with TriStream-2 in {steps} flow steps"
+        if self.candidates > 1 and self.speaker_encoder is not None:
+            out_frames = self.best_of(batch, steps, speaker)
+            how += f", the best of {self.candidates} tries by voice and words"
+        else:
+            out_frames = self.model.sample(batch, steps=steps)
+        if "prompt_frames" in batch:
+            how += ", with a voice prompt"
         wave = self.codec.decode_frames(out_frames)[0, 0]
-        return wave[: vocal.shape[-1]].to(home), f"converted with TriStream-2 in {steps} flow steps"
+        return wave[: vocal.shape[-1]].to(home), how
 
     def _convert_long(
         self, vocal, f0_hz, speaker, sample_rate, steps, reference, hop, quality=None, tract_ratio=None
@@ -201,10 +261,12 @@ def load_converter(root: str | Path, size: str = "ts-765m", device: str | torch.
     state = torch.load(model_path, map_location=device)
     config = TriStreamConfig(**state["config"])
     model = TriStreamForSinging(config).to(device).eval()
-    model.load_state_dict(state["model"])
+    model.load_state_dict(state.get("ema_model") or state["model"])  # the averaged weights when training kept them
     speaker = SpeakerEncoder(frame_dim=codec.config.dim, embedding_dim=config.speaker_dim).to(device).eval()
-    speaker.load_state_dict(state["speaker"])
-    return Converter(model, codec, speaker)
+    speaker.load_state_dict(state.get("ema_speaker") or state["speaker"])
+    converter = Converter(model, codec, speaker)
+    converter.candidates = 3
+    return converter
 
 
 def capture_effects(vocal: torch.Tensor, sample_rate: int, analysis: AnalysisResult | None) -> dict:

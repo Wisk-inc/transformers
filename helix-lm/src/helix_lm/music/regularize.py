@@ -357,7 +357,8 @@ def augment_batch(
     :func:`augment` for a whole batch on the batch's own device: ``waves (B, N)`` -> the same shape. Each clip
     is changed with probability ``prob`` by a random subset of a room (a decaying noise tail under the direct
     sound), a tempo echo, the EQ of a recording chain (a tilt and one peaking band), a muffle, a band limit, the
-    holes of a low-bitrate codec and a noise floor, then brought under 0.95 full scale. The room, the echo and
+    leftovers of a backing track (:func:`music_bleed`), the holes of a low-bitrate codec and a noise floor, then
+    brought under 0.95 full scale. The room, the echo and
     the three filters are one multiplication in the frequency domain, so a card does a thousand clips in the
     time one CPU core does one. The small per-clip choices come from ``generator`` (on the CPU, so a seed
     repeats them); the noise itself is drawn on the device. No gradient flows through it. With
@@ -421,6 +422,10 @@ def augment_batch(
             gain = gain * torch.where(band[rows][:, None], limited, torch.ones_like(limited))
             spectrum = torch.fft.rfft(waves[rows], size) * torch.fft.rfft(ir, size) * gain
             out[rows] = torch.fft.irfft(spectrum, size)[:, :n]
+        bleed = chosen & (draw[:, 19] < 0.25)
+        if bool(bleed.any()):  # the leftovers of a backing track under the voice
+            for part in bleed.nonzero().flatten().split(max(1, max_points // (16 * n))):
+                out[part] = out[part] + music_bleed(out[part], sample_rate, draw[part, 20:24])
         if bool(holes.any()):
             picked = holes.nonzero().flatten()
             n_fft, hop = 2048, 512
@@ -444,15 +449,74 @@ def augment_batch(
         return (out, chosen) if return_chosen else out
 
 
+def resample_to(waves: torch.Tensor, length: int) -> torch.Tensor:
+    """``waves (B, N)`` at ``length`` samples by cutting or zero-filling the spectrum: band-limited and exact,
+    where a linear interpolation dulls the top octave and folds images back. Good enough to be a target."""
+    n = waves.shape[-1]
+    if length == n:
+        return waves
+    spectrum = torch.fft.rfft(waves.float(), dim=-1)
+    bins = length // 2 + 1
+    if bins <= spectrum.shape[-1]:
+        spectrum = spectrum[..., :bins]
+    else:
+        fill = spectrum.new_zeros(*spectrum.shape[:-1], bins - spectrum.shape[-1])
+        spectrum = torch.cat([spectrum, fill], dim=-1)
+    return torch.fft.irfft(spectrum, n=length, dim=-1) * (length / n)
+
+
 def shift_timbre(waves: torch.Tensor, factor: float) -> torch.Tensor:
-    """``waves (B, N)`` played ``factor`` times faster (``N / factor`` samples): the pitch and the formants
-    move together, so the result is the same words in another voice. Training uses it on what the model hears
-    (never on its target), so the voice has to come from the reference, not from the input; see
-    :func:`align_frames` for bringing the frames of the shifted clip back onto the target's time line."""
+    """``waves (B, N)`` played ``factor`` times faster (about ``N / factor`` samples): the pitch and the formants
+    move together, so the result is the same words from another, smaller or larger, singer. Training uses it
+    two ways. On what the model hears (never on its target) it hides the input's voice, so the voice has to come
+    from the reference (:func:`align_frames` brings the frames back onto the target's time line). On the target,
+    the reference and the pitch track together (:func:`shift_pitch_track`) it makes a new singer in a higher or
+    lower register out of a real one, as speaker recognition does with speed perturbation."""
     if abs(factor - 1.0) < 1e-6:
         return waves
-    length = max(1, round(waves.shape[-1] / factor))
-    return F.interpolate(waves[:, None].float(), size=length, mode="linear", align_corners=False)[:, 0]
+    length = max(64, round(waves.shape[-1] / factor / 64) * 64)  # a round length keeps the transform fast
+    return resample_to(waves, length)
+
+
+def shift_pitch_track(f0: torch.Tensor, factor: float) -> torch.Tensor:
+    """The pitch track ``(B, T)`` of a clip played ``factor`` times faster: ``T / factor`` frames, each frame's
+    pitch ``factor`` times higher, unvoiced frames (0) still unvoiced."""
+    t = f0.shape[-1]
+    n = max(1, round(t / factor))
+    index = (torch.arange(n, device=f0.device) * factor).round().long().clamp(max=t - 1)
+    return f0[..., index] * factor
+
+
+def fit_length(x: torch.Tensor, length: int) -> torch.Tensor:
+    """``x (..., N)`` cut or zero-padded at its end to ``length``."""
+    if x.shape[-1] >= length:
+        return x[..., :length]
+    return F.pad(x, (0, length - x.shape[-1]))
+
+
+def music_bleed(voice: torch.Tensor, sample_rate: int, draw: torch.Tensor) -> torch.Tensor:
+    """What a separator leaves under a vocal, made from nothing: ``voice (B, N)`` -> a residue ``(B, N)`` to add
+    to it. A chord of three notes with their harmonics under slow swells, and noise hits on a beat, dulled as
+    separator residue is, 8 to 22 dB under the voice. ``draw (B, 4)`` in 0..1 picks the root, the tempo, the
+    level and major or minor. No music is needed to teach the model to sing through leftovers of music."""
+    b, n = voice.shape
+    device = voice.device
+    t = torch.arange(n, device=device) / sample_rate
+    root = 55.0 * 2.0 ** (3.0 * draw[:, 0])
+    third = torch.where(draw[:, 3] < 0.5, 4.0, 3.0).to(root.dtype)
+    notes = root[:, None] * 2.0 ** (torch.stack([torch.zeros_like(third), third, torch.full_like(third, 7.0)], 1) / 12)
+    partials = (notes[:, :, None] * torch.arange(1, 4, device=device)).reshape(b, 9)  # (B, 9) in Hz
+    weight = (1.0 / torch.arange(1, 4, device=device)).repeat(3)
+    phase = 2 * math.pi * torch.rand(b, 9, 1, device=device)
+    swell = 0.5 + 0.5 * torch.sin(2 * math.pi * (0.3 + 1.7 * torch.rand(b, 9, 1, device=device)) * t + phase)
+    tonal = (weight[None, :, None] * swell * torch.sin(2 * math.pi * partials[:, :, None] * t + phase)).sum(1)
+    beat = 60.0 / (80.0 + 80.0 * draw[:, 1])
+    hit = torch.exp(-torch.remainder(t[None], beat[:, None]) / 0.06)
+    drums = F.avg_pool1d((torch.randn(b, n, device=device) * hit)[:, None], 9, 1, 4)[:, 0]
+    level = lambda x: x / x.pow(2).mean(-1, keepdim=True).sqrt().clamp(min=1e-9)  # noqa: E731
+    residue = F.avg_pool1d((0.7 * level(tonal) + 0.5 * level(drums))[:, None], 5, 1, 2)[:, 0]
+    loud = voice.pow(2).mean(-1, keepdim=True).sqrt() * 10 ** ((-22.0 + 14.0 * draw[:, 2:3]) / 20)
+    return level(residue) * loud
 
 
 def align_frames(frames: torch.Tensor, length: int, factor: float) -> torch.Tensor:

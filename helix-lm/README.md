@@ -264,6 +264,16 @@ and fallbacks (`docs/TRISTREAM.md` section 12):
   singing-only evaluation; round three (section 14): a sustain-aware alignment prior for melismas, a codebook
   register audit with high-register oversampling, rooms and EQ on every training input against dry targets,
   a per-frame formant curve with a pop detector, and a two-block look-ahead switched on before drops;
+* **2.6.2**: TriStream makes up for little data with what it asks of each training step
+  ([docs/TRISTREAM.md](docs/TRISTREAM.md) section 16). For voice likeness: a few seconds of the reference
+  go before the clip as a voice prompt, the speaker encoder gets a contrast lesson of its own, and what a
+  step would produce is read back for its voice. For words: it is read back for its content codes, and the
+  codec's first codebook is taught by a frozen HuBERT and to read the same codes from another voice. For
+  consonants: onsets count more in the codec and in the model. For high notes: batches are transposed
+  into new singers in other registers. For leftovers of music: a backing-track residue made from nothing.
+  Also a learning rate that falls with the hours, averaged weights, and the best of three tries at
+  conversion. Two errors that only bf16 on a GPU would have shown are fixed: the quantizer stopped at its
+  first dead code, and picked codes less exactly;
 * **2.6.1**: TriStream checked on real recordings before a B300 run ([docs/TRISTREAM.md](docs/TRISTREAM.md)
   section 15). The dryness check turned away 45 of 48 real VocalSet takes and all 240 real Emilia clips, so
   the model would have trained on almost nothing: it now measures how fast the level falls when the voice

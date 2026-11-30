@@ -819,3 +819,86 @@ costing hours, but that is a safeguard, not a result. Not measured: the speed on
 model is after training. The write to the model repo was not exercised from here, on purpose; the preflight
 does it on the first run.
 
+## 16. Engineering in place of data (2.6.2)
+
+The open singing data is about ten hours, and code cannot turn ten hours into a thousand. What code can do
+is make each training step ask for more of the right things, and make conversion use the model better. This
+section goes through the weak spots one by one. Everything here runs and is tested for being correct (shapes,
+finite losses, gradients, a rehearsal of every stage); **none of it has been measured on a trained model**,
+because none exists yet. The benchmark at the end of the first run is the first measurement.
+
+### 16.1 Voice likeness
+
+* **A voice prompt** (`--prompt-share 0.7`, `--prompt-seconds 4`). In most conversion lessons four seconds of
+  another take of the singer are laid before the clip and never masked. The model reads the voice from real
+  frames of it and carries it into the clip, as Voicebox and F5-TTS do; one embedding vector cannot hold a
+  voice as well. The model does this inside (`TriStreamForSinging._with_prompt`), so the fail-safe loop and
+  the editor see no change. `Converter.voice_prompt` picks the stretch of the reference with the most sung
+  frames.
+* **A lesson for the speaker encoder** (`--contrast-weight`). The voice read from the reference must be nearer
+  to the voice read from the clip than to any other singer's in the batch (`voice_contrast`). Before, the
+  encoder was trained only through what the model did with its output.
+* **The voice is checked** (`--voice-weight`). The frames a step would produce are read by the speaker encoder,
+  with its weights held still, and must sound like the voice shown.
+* **New singers** (`--transpose-share 0.35`). A batch is played up to 15 % faster or 8 % slower, target,
+  reference and pitch track together (`shift_timbre`, exact band-limited resampling). That is a new singer in
+  another register, the way speaker recognition multiplies its speakers.
+
+### 16.2 Words
+
+* **The content is checked** (`--content-weight`). The frames a step would produce are read back through the
+  codec's first codebook (`semantic_logits`) and must give the content codes of the target.
+* **A teacher for the content codes** (`--teacher auto`). A frozen HuBERT (base, Apache-2.0) tells the codec's
+  first codebook what is being said, as Mimi and SpeechTokenizer do. It is used in training only. Without
+  `transformers` or `torchaudio` the codec trains without it and says so.
+* **The same words in another voice** (`--invariance-weight`). A clip played faster or slower is encoded again
+  and must read as the codes of the clip itself. What stays in the first codebook is what was said.
+
+### 16.3 Consonants and breath
+
+* `onset_loss` in the codec (`--onset-weight`): the log-spectrum error on 10 ms windows, each frame weighted
+  by how much the target rises in it, up to eight times.
+* In the model, a loud frame without pitch counts double (`--consonant-weight`).
+
+### 16.4 High notes
+
+Transposition (16.1) gives the top register clips it did not have. The codec is trained on transposed
+clips too, next to its fixed share of high-register files.
+
+### 16.5 Leftovers of music
+
+`music_bleed` makes a backing-track residue from nothing: a chord with harmonics under slow swells and noise
+hits on a beat, dulled, 8 to 22 dB under the voice. It is one more thing `augment_batch` may put on what the
+model hears, so no music is needed to teach singing through leftovers.
+
+### 16.6 Getting more out of the hours
+
+* **Learning rate**: a warm-up of 1,000 steps, then a cosine down to a tenth as the stage's hours run out
+  (`--warmup-steps`, `--lr-floor`), in all three training stages.
+* **Averaged weights**: an exponential moving average of the model and the speaker encoder is saved beside the
+  trained weights, and eval and conversion use it.
+* **Flow times** are drawn near the middle of the path (logit-normal), where the field is hardest.
+* **Batch size**: a doubling is kept only when it gives 30 % more clips a second (`--batch-gain`), because a
+  doubling also halves the steps in an hour. Before, 8 % was enough.
+* **At conversion**: three tries from different noise, judged before decoding by voice likeness and content
+  agreement; the best is kept (`Converter.best_of`).
+
+### 16.7 Two errors only a GPU would have shown
+
+Found by forcing bf16 on the CPU for hundreds of steps. Under bf16 the quantizer's restart of a dead code
+wrote bf16 values into its float codebook, which is an error: the codec stage would have stopped at its first
+dead code on the card. And the search for the nearest code ran in bf16, which cannot tell 2,048 codes on a
+unit sphere apart, and at times gave gradients that were not numbers. The quantizer and the content reading
+now always run in full precision.
+
+A third one, in the fail-safes of 2.6.1: while a checkpoint became its own backup it was missing for an
+instant, and a push in the background that fell in that instant failed and waited for the next checkpoint.
+The backup is now made as a second name for the file, which is never missing.
+
+### 16.8 What is still out of reach
+
+Styles the data does not hold (pop, rap, rough voices) are helped by transposition and by the speech data,
+not solved. Only recordings in those styles fix that: the `uploads` folder is the place for them. And a model
+of this size trained for forty hours from nothing should not be expected to pass systems trained on
+thousands of hours. These changes raise the odds of a good first model; they do not promise one.
+

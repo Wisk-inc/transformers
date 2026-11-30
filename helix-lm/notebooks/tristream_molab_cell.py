@@ -1,7 +1,7 @@
 # TriStream-V2-SVS: one cell, plain Python. Runs in Jupyter, in molab, or as "python tristream_molab_cell.py" on
 # a rented GPU (written for one B300 with 24 CPU cores). Paste your Hugging Face token below and run it.
 #
-# What it does, in order: stops any earlier run, installs helix-lm 2.6.1, pulls the latest checkpoints from the
+# What it does, in order: stops any earlier run, installs helix-lm 2.6.2, pulls the latest checkpoints from the
 # private repo, then checks the machine before anything long starts: the GPU does the work (a bf16 step, the
 # transforms, the batch augmentation, the pitch tracker), the disk has room, the token reads the speech data and
 # writes to the repo, the download sites answer, and every training stage runs for a few seconds on made-up
@@ -20,7 +20,7 @@ SIZE = "ts-765m"                            # "ts-300m" for a smaller, faster mo
 ROOT = "auto"                               # "auto": the folder that already holds this run, else /workspace/tristream
 NONCOMMERCIAL = False                       # True also trains on two choir sets licensed for non-commercial use
                                             # only (CC BY-NC); the model is then not for commercial use
-HELIX = "2.6.1"
+HELIX = "2.6.2"
 
 import os
 import signal
@@ -108,7 +108,8 @@ for attempt in range(3):                    # PyPI first, then the source tree; 
         time.sleep(15 * (attempt + 1))
 if installed() != HELIX:
     raise SystemExit(f"helix-lm {HELIX} could not be installed (found {installed() or 'none'}); the error is above.")
-for module in ("torch", "soundfile", "demucs", "huggingface_hub", "hf_xet"):   # each one checked, added if missing
+# transformers is for the codec's teacher (a frozen HuBERT that tells its first codebook what is being said)
+for module in ("torch", "soundfile", "demucs", "huggingface_hub", "hf_xet", "transformers"):   # added if missing
     if not have(module):
         run(PIP + [module])
 missing = [m for m in ("torch", "soundfile", "huggingface_hub") if not have(m)]

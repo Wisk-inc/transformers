@@ -163,6 +163,9 @@ class Chained:
     def load_state_dict(self, state_dict: dict) -> None:
         for o, s in zip(self.optimizers, state_dict["optimizers"], strict=True):
             o.load_state_dict(s)
+        # loading replaces each optimizer's groups: the joined list must name the new ones, or a schedule set
+        # through it after a resume would change nothing
+        self.param_groups = [g for o in self.optimizers for g in o.param_groups]
 
     @property
     def state(self) -> dict:

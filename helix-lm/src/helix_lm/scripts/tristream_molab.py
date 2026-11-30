@@ -310,6 +310,21 @@ def backup_of(path: Path) -> Path:
     return path.with_name(f"{path.stem}.backup{path.suffix}")
 
 
+def keep_as(source: Path, target: Path) -> None:
+    """``target`` becomes a second name for what ``source`` holds now. ``source`` is never missing on the way: a
+    push in the background may be reading it (until 2.6.2 the file was renamed away for an instant, and a push
+    that fell in that instant failed and waited for the next checkpoint)."""
+    if not source.exists():
+        return
+    spare = target.with_name(target.name + ".new")
+    spare.unlink(missing_ok=True)
+    try:
+        os.link(source, spare)
+    except OSError:  # a disk without hard links
+        shutil.copy2(source, spare)
+    os.replace(spare, target)
+
+
 def load_checkpoint(path: Path, device, what: str) -> dict | None:
     """The checkpoint at ``path``; when that file does not load (cut short, a bad disk block), its backup, which
     then takes its place. None when there is nothing to go on from."""
@@ -397,9 +412,8 @@ def save_checkpoint(obj: dict, path: Path) -> None:
     if path.exists():
         behind = checkpoint_meta(path).get("hours", 0.0) - checkpoint_meta(backup).get("hours", 0.0)
         if not backup.exists() or behind >= BACKUP_HOURS:
-            os.replace(path, backup)  # the newest becomes the backup just before it is replaced
-            if path.with_suffix(".json").exists():
-                os.replace(path.with_suffix(".json"), backup.with_suffix(".json"))
+            keep_as(path, backup)  # the newest becomes the backup just before it is replaced
+            keep_as(path.with_suffix(".json"), backup.with_suffix(".json"))
     os.replace(tmp, path)
     side = {
         "step": int(obj.get("step", 0)),
@@ -681,8 +695,9 @@ class BatchSizer:
     fastest. Past that point a bigger batch only fills memory: the card is already busy and fewer, larger steps
     learn less per clip. On out-of-memory it goes back to the last batch that fit. ``--batch N`` fixes it."""
 
-    def __init__(self, start: int, name: str, device, fixed: bool = False, cap: int = 2048, log=log) -> None:
-        self.size, self.name, self.cap, self.log = start, name, cap, log
+    def __init__(self, start: int, name: str, device, fixed: bool = False, cap: int = 2048, log=log,
+                 gain: float = 1.08) -> None:  # fmt: skip
+        self.size, self.name, self.cap, self.log, self.gain = start, name, cap, log, gain
         self.done = fixed or device.type != "cuda"
         self.best: tuple[int, float] | None = None
         self._reset()
@@ -704,7 +719,7 @@ class BatchSizer:
         if self.steps < 25:
             return
         rate = self.clips / max(1e-6, time.time() - self.start)
-        if self.best is None or rate > 1.08 * self.best[1]:
+        if self.best is None or rate > self.gain * self.best[1]:
             self.best = (self.size, rate)
             if self.size * 2 > self.cap:
                 self._finish(f"batch {self.size} ({rate:.1f} clips/s), the cap")
@@ -878,7 +893,10 @@ def model_card(root: Path, args) -> str:
     for local, remote in checkpoint_files(root, args.size, backups=False):
         if local.exists():
             meta = checkpoint_meta(local)
-            size_gb = local.stat().st_size / 1e9
+            try:
+                size_gb = local.stat().st_size / 1e9
+            except OSError:  # replaced this instant
+                continue
             checkpoints.append(
                 f"| `{remote}` | {meta.get('step', 0):,} | {meta.get('hours', 0.0):.1f} h | {size_gb:.2f} GB |"
             )
@@ -2048,6 +2066,124 @@ def train_device(args):
     )
 
 
+def cosine_rate(step: int, progress: float, warmup: int, floor: float) -> float:
+    """The share of its full learning rate a stage uses now: a linear warm-up over its first steps, then a cosine
+    from 1 down to ``floor`` as the stage's hours run out (``progress`` from 0 to 1). A run of a few hours at a
+    constant rate ends while the weights are still being thrown about; this lets them settle."""
+    warm = min(1.0, (step + 1) / max(1, warmup))
+    return warm * (floor + (1.0 - floor) * 0.5 * (1.0 + math.cos(math.pi * min(1.0, max(0.0, progress)))))
+
+
+def full_rates(optimizers) -> list[list[float]]:
+    """The learning rates the optimizers were built with, read before a checkpoint puts scheduled ones back."""
+    from helix_lm.optim.muon import unwrap_optimizers
+
+    return [[g["lr"] for g in o.param_groups] for optimizer in optimizers for o in unwrap_optimizers(optimizer)]
+
+
+def set_rates(optimizers, full: list[list[float]], factor: float) -> None:
+    from helix_lm.optim.muon import unwrap_optimizers
+
+    real = [o for optimizer in optimizers for o in unwrap_optimizers(optimizer)]
+    for optimizer, rates in zip(real, full, strict=True):
+        for group, rate in zip(optimizer.param_groups, rates, strict=True):
+            group["lr"] = rate * factor
+
+
+class Average:
+    """A slow copy of the weights (an exponential moving average over the last few thousand steps), kept beside
+    the ones being trained and saved for use. Each step throws the weights about; their average sits nearer the
+    middle of where they wander, and what is sampled from it is cleaner. It costs no training hours."""
+
+    def __init__(self, modules: dict, decay: float, every: int = 4) -> None:
+        import copy
+
+        self.modules, self.decay, self.every, self.updates = modules, decay, every, 0
+        self.copies = {name: copy.deepcopy(m).requires_grad_(False).eval() for name, m in modules.items()}
+
+    def load(self, state: dict | None) -> None:
+        for name, copy_ in self.copies.items():
+            saved = (state or {}).get(f"ema_{name}")
+            if saved:
+                copy_.load_state_dict(saved)
+        self.updates = int((state or {}).get("ema_updates", 0))
+
+    def update(self, step: int) -> None:
+        import torch
+
+        if step % self.every:
+            return
+        self.updates += 1
+        decay = min(self.decay**self.every, (1 + self.updates) / (10 + self.updates))  # short memory at first
+        with torch.no_grad():
+            for name, module in self.modules.items():
+                for kept, now in zip(self.copies[name].parameters(), module.parameters(), strict=True):
+                    kept.lerp_(now.detach(), 1 - decay)
+                for kept, now in zip(self.copies[name].buffers(), module.buffers(), strict=True):
+                    kept.copy_(now)
+
+    def state(self) -> dict:
+        return {**{f"ema_{name}": c.state_dict() for name, c in self.copies.items()}, "ema_updates": self.updates}
+
+
+def trained_weights(state: dict) -> tuple[dict, dict]:
+    """``(model weights, speaker encoder weights)`` to use from a checkpoint: the averaged ones when it has them."""
+    return state.get("ema_model") or state["model"], state.get("ema_speaker") or state["speaker"]
+
+
+def voice_contrast(shown, own, singers, temperature: float = 0.1):
+    """The speaker encoder's own lesson: the voice read from the reference clip (``shown (B, D)``) must be nearer
+    to the voice read from the clip being sung (``own``) than to any other singer's in the batch, both ways.
+    Clips of the same singer in the batch all count as right answers. Without it the encoder is trained only
+    through what the model does with its output, and nothing says two singers must not land on one point."""
+    same = singers[:, None] == singers[None, :]
+    scores = shown.float() @ own.float().T / temperature
+    minus = float("-inf")
+    forth = -scores.log_softmax(-1).masked_fill(~same, minus).logsumexp(-1).mean()
+    back = -scores.T.log_softmax(-1).masked_fill(~same.T, minus).logsumexp(-1).mean()
+    return 0.5 * (forth + back)
+
+
+def load_teacher(device):
+    """A frozen HuBERT (base, trained on LibriSpeech; Apache-2.0) to teach the codec's first codebook what is
+    being said: ``teach(waves (B, N), rate) -> (B, T, 768)`` features at 50 a second, or None when neither
+    ``transformers`` nor ``torchaudio`` can supply it. The codec then still trains, without this lesson. The
+    teacher is used in training only: nothing of it is saved or needed afterwards."""
+    import torch
+
+    from helix_lm.music.regularize import resample_to
+
+    try:
+        from transformers import HubertModel
+
+        model = HubertModel.from_pretrained("facebook/hubert-base-ls960").to(device).eval()
+
+        def features(wave):
+            return model(wave, output_hidden_states=True).hidden_states[9]
+
+    except Exception as first:
+        try:
+            import torchaudio
+
+            model = torchaudio.pipelines.HUBERT_BASE.get_model().to(device).eval()
+
+            def features(wave):
+                return model.extract_features(wave, num_layers=9)[0][-1]
+
+        except Exception as second:
+            log(f"codec: no teacher for the content codes ({type(first).__name__}, {type(second).__name__}); "
+                "pip install transformers gives one. Going on without")  # fmt: skip
+            return None
+    for parameter in model.parameters():
+        parameter.requires_grad_(False)
+
+    def teach(waves, rate: int):
+        with torch.no_grad(), torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
+            return features(resample_to(waves, round(waves.shape[-1] * 16000 / rate))).float()
+
+    return teach
+
+
 def adamw(parameters, lr: float, device, betas=(0.8, 0.99)):
     """AdamW, with its fused kernel on a GPU (one call for all parameters instead of one a tensor)."""
     import torch
@@ -2085,6 +2221,17 @@ def stage_codec(args) -> None:
         return
     device = train_device(args)
     config = CodecConfig.at_frame_rate(args.codec_rate, sample_rate=args.sample_rate)
+    ckpt = root / "codec" / "codec.pt"
+    state = load_checkpoint(ckpt, device, "codec")
+    teach = None
+    if args.teacher != "none" and (state is None or int(state["config"].get("semantic_dim", 0)) == 768):
+        teach = load_teacher(device)
+    if state is not None:
+        config = CodecConfig(**state["config"])  # the codec as it was started, whatever the flags say now
+    elif teach is not None:
+        config = CodecConfig.at_frame_rate(args.codec_rate, sample_rate=args.sample_rate, semantic_dim=768)
+    log("codec: the first codebook is taught what is said by a frozen HuBERT" if teach is not None
+        else "codec: no teacher; the first codebook learns its content codes alone")  # fmt: skip
     codec, disc = AudioCodec(config).to(device), MultiPeriodDiscriminator().to(device)
     files = find_audio([root / "prepared"])
     files = [f for f in files if f.name.endswith(".vocal.wav") or f.name.endswith(".instrumental.wav")]
@@ -2093,11 +2240,10 @@ def stage_codec(args) -> None:
         log("!! no prepared audio; run the prepare stage")
         return
     (root / "codec").mkdir(parents=True, exist_ok=True)  # every stage makes its own folder: no order dependence
-    ckpt = root / "codec" / "codec.pt"
     step = 0
     opt_g = adamw(codec.parameters(), 1e-4, device)
     opt_d = adamw(disc.parameters(), 1e-4, device)
-    state = load_checkpoint(ckpt, device, "codec")
+    full = full_rates((opt_g, opt_d))
     if state is not None:
         codec.load_state_dict(state["codec"])
         disc.load_state_dict(state["disc"])
@@ -2108,7 +2254,8 @@ def stage_codec(args) -> None:
     crop = int(1.5 * args.sample_rate)
     g = torch.Generator().manual_seed(step)
     sizer = BatchSizer(args.batch if args.batch > 0 else (96 if device.type == "cuda" else 4), "codec", device,
-                       fixed=args.batch > 0)  # fmt: skip
+                       fixed=args.batch > 0, gain=args.batch_gain)  # fmt: skip
+    long_crop = int(crop * 1.2) + 64  # room to play a clip up to a fifth faster and still fill the crop
     # the schedule counts clips, not steps, so a bigger batch does not delay the discriminator
     clips_seen = int(state.get("clips", step * 96)) if state else 0
     speech_files = [f for f in files if "emilia" in str(f)]
@@ -2127,9 +2274,9 @@ def stage_codec(args) -> None:
     high_files = [f for f in high_files if f.exists()]
     low_files = [f for f in sung_files if f not in set(high_files)] or sung_files
     log(f"codec: {len(high_files)} high-register files get {args.high_register_share:.0%} of each batch")
-    from helix_lm.audio.codec import codebook_usage_by_register
+    from helix_lm.audio.codec import codebook_usage_by_register, onset_loss, semantic_logits
     from helix_lm.audio.refiner import high_band_loss
-    from helix_lm.music.regularize import augment_batch
+    from helix_lm.music.regularize import align_frames, augment_batch, fit_length, shift_timbre
 
     def pick_file(gen) -> Path:
         draw = float(torch.rand((), generator=gen))
@@ -2150,7 +2297,7 @@ def stage_codec(args) -> None:
 
     def make_batch(gen, n: int) -> torch.Tensor:
         # the workers only read and cut: the rooms, EQ and noise are put on by the GPU, a whole batch at once
-        return torch.stack([crop_of(pick_file(gen), crop, gen) for _ in range(n)])[:, None]
+        return torch.stack([crop_of(pick_file(gen), long_crop, gen) for _ in range(n)])[:, None]
 
     def save() -> None:
         if not all_finite(codec, disc):
@@ -2180,8 +2327,14 @@ def stage_codec(args) -> None:
     while keep_going(budget, root):
         wave = prefetch.get().to(device, non_blocking=True)
         disc_on = clips_seen > CODEC_DISC_AFTER
+        set_rates((opt_g, opt_d), full, cosine_rate(step, budget.elapsed / max(budget.hours, 1e-9),
+                                                    args.warmup_steps, args.lr_floor))  # fmt: skip
         try:
-            wave = augment_batch(wave[:, 0], args.sample_rate, prob=args.augment_prob)[:, None]
+            wave = wave[:, 0]
+            if float(torch.rand(())) < args.transpose_share:  # a higher or lower singer out of a real one: the
+                wave = shift_timbre(wave, math.exp(-0.1 + 0.27 * float(torch.rand(()))))  # top register gets clips
+            wave = fit_length(wave, crop)
+            wave = augment_batch(wave, args.sample_rate, prob=args.augment_prob)[:, None]
             with watch.cast():
                 out = codec(wave)
                 terms = codec_losses(
@@ -2192,7 +2345,38 @@ def stage_codec(args) -> None:
                     time_weight=1.0 if clips_seen < CODEC_TIME_WEIGHT_AFTER else 0.1,
                 )
                 terms["high_band"] = 2.0 * high_band_loss(out["recon"].float(), wave.float(), args.sample_rate)
-                terms["total"] = terms["total"] + terms["high_band"]
+                terms["onset"] = args.onset_weight * onset_loss(out["recon"], wave)  # consonants and breaths
+                more = terms["high_band"] + terms["onset"]
+                if args.invariance_weight > 0:
+                    # the same words in another voice must read as the same content codes: the clip played
+                    # faster or slower (pitch and formants moved) is encoded again and read against the codes
+                    # of the clip itself. What is left in the first codebook is what was said, not who said it
+                    amount = 0.05 + 0.13 * float(torch.rand(()))
+                    factor = math.exp(amount if float(torch.rand(())) < 0.5 else -amount)
+                    other = codec.encoder(shift_timbre(wave[:, 0], factor)).transpose(1, 2).float()
+                    codes = out["codes"][:, 0]  # (the frames are picked in full precision: see semantic_logits)
+                    read = semantic_logits(codec, align_frames(other, codes.shape[-1], factor)).float()
+                    terms["invariance"] = args.invariance_weight * torch.nn.functional.cross_entropy(
+                        read.transpose(1, 2), codes
+                    )
+                    more = more + terms["invariance"]
+                if teach is not None and out.get("semantic") is not None:
+                    try:
+                        few = min(wave.shape[0], 256)  # the teacher hears a part of the batch: enough, and cheap
+                        heard = teach(wave[:few, 0], args.sample_rate)
+                        told = torch.nn.functional.interpolate(
+                            heard.transpose(1, 2), size=out["semantic"].shape[1], mode="linear"
+                        ).transpose(1, 2)
+                        match = torch.nn.functional.cosine_similarity(out["semantic"][:few].float(), told, dim=-1)
+                        terms["semantic"] = 5.0 * (1 - match).mean()
+                        more = more + terms["semantic"]
+                    except torch.cuda.OutOfMemoryError:
+                        raise
+                    except Exception as error:  # the lesson is a help, never a reason to stop the stage
+                        log(f"!! codec: the teacher failed ({type(error).__name__}: {str(error)[:100]}); going "
+                            "on without it")  # fmt: skip
+                        teach = None
+                terms["total"] = terms["total"] + more
             opt_g.zero_grad(set_to_none=True)
             terms["total"].backward()
             taken = watch.ok(torch.nn.utils.clip_grad_norm_(codec.parameters(), 10.0))
@@ -2223,7 +2407,8 @@ def stage_codec(args) -> None:
             log(
                 f"codec step {step}: mel {terms['mel'].item():.3f} high-band {terms['high_band'].item():.3f} "
                 f"commit {terms['commitment'].item():.4f} usage {codec.quantizer.semantic.usage():.0%} "
-                f"batch {wave.shape[0]}, GPU waited for data {prefetch.wait_share():.0%}"
+                + "".join(f"{k} {terms[k].item():.3f} " for k in ("onset", "invariance", "semantic") if k in terms)
+                + f"batch {wave.shape[0]}, GPU waited for data {prefetch.wait_share():.0%}"
                 + (f", {watch.skipped + watch_d.skipped} steps skipped" if watch.skipped + watch_d.skipped else "")
             )
         if step % CODEC_AUDIT_EVERY == 0 and audit_high is not None:
@@ -2312,6 +2497,7 @@ def stage_refiner(args) -> None:
     disc = MultiPeriodDiscriminator().to(device)
     opt = adamw(refiner.parameters(), 2e-4, device)
     opt_d = adamw(disc.parameters(), 2e-4, device)
+    full = full_rates((opt, opt_d))
     step = 0
     state = load_checkpoint(ckpt, device, "refiner")
     if state is not None:
@@ -2325,7 +2511,7 @@ def stage_refiner(args) -> None:
     log(f"refiner: {refiner.num_parameters() / 1e6:.1f}M parameters, {len(files)} clips, {args.refiner_hours:.0f} h")
     budget = Budget(args.refiner_hours, float(state.get("hours", 0.0)) if state else 0.0)
     sizer = BatchSizer(max(4, args.batch if args.batch > 0 else (48 if device.type == "cuda" else 4)), "refiner",
-                       device, fixed=args.batch > 0)  # fmt: skip
+                       device, fixed=args.batch > 0, gain=args.batch_gain)  # fmt: skip
     clips_seen = int(state.get("clips", step * 48)) if state else 0
     need = int(2.0 * args.sample_rate)
     hop_fine = config.hop
@@ -2377,6 +2563,8 @@ def stage_refiner(args) -> None:
     while keep_going(budget, root):
         wave = prefetch.get().to(device, non_blocking=True)
         disc_on = clips_seen > REFINER_DISC_AFTER
+        set_rates((opt, opt_d), full, cosine_rate(step, budget.elapsed / max(budget.hours, 1e-9),
+                                                  args.warmup_steps, args.lr_floor))  # fmt: skip
         try:
             with torch.no_grad():
                 wave = augment_batch(wave, args.sample_rate, prob=args.augment_prob)
@@ -2506,12 +2694,20 @@ def stage_train(args) -> None:
     **Editing** (the rest): a span is masked and filled in from the frames around it, in the clip's own voice.
 
     Until 2.6.0 only the second lesson was taught, without the content codes: the model never saw the case
-    conversion puts to it (all frames masked, content codes, a voice from elsewhere)."""
+    conversion puts to it (all frames masked, content codes, a voice from elsewhere).
+
+    From 2.6.2 the stage makes up for little data with what it asks of each step (docs/TRISTREAM.md section 16):
+    in most conversion lessons a few seconds of the reference are laid before the clip as a **voice prompt**;
+    the frames a step would produce are read back for their **content codes** and their **voice**; the speaker
+    encoder has a contrast lesson of its own; consonants and breaths weigh more; some batches are **transposed**
+    (target, reference and pitch track together) into new singers in other registers; the learning rate warms
+    up and falls with the hours; and an **average** of the weights is what is saved for use."""
     import zlib
 
     import torch
 
     from helix_lm.audio import SpeakerEncoder
+    from helix_lm.audio.codec import semantic_logits
     from helix_lm.audio.data import read_wave
     from helix_lm.audio.singing import TECHNIQUES
     from helix_lm.music.regularize import (
@@ -2519,7 +2715,9 @@ def stage_train(args) -> None:
         ClipTags,
         align_frames,
         augment_batch,
+        fit_length,
         mixture_weights,
+        shift_pitch_track,
         shift_timbre,
         speech_share_at,
     )
@@ -2532,7 +2730,9 @@ def stage_train(args) -> None:
     if codec is None:
         log("!! no codec (run the codec stage, or point --codec at a saved one)")
         return
-    sizer = BatchSizer(args.batch if args.batch > 0 else 64, "train", device, fixed=args.batch > 0)
+    codec.requires_grad_(False)  # losses are read through it; it is not trained here
+    sizer = BatchSizer(args.batch if args.batch > 0 else 64, "train", device, fixed=args.batch > 0,
+                       gain=args.batch_gain)  # fmt: skip
     if args.batch <= 0:
         log("auto batch size: starting at 64 clips, then the fastest size for this card is measured")
     records = []
@@ -2565,11 +2765,13 @@ def stage_train(args) -> None:
         sample_rate=args.sample_rate,
         semantic_codebook=codec.config.codebook_size,  # the content codes come from this codec
         frame_rate=codec.config.frame_rate,
+        prompt_seconds=args.prompt_seconds if args.prompt_share > 0 else 0.0,  # the converter reads this
     )
     model = TriStreamForSinging(config).to(device)
     speaker_encoder = SpeakerEncoder(frame_dim=codec.config.dim, embedding_dim=config.speaker_dim).to(device)
     params = list(model.parameters()) + list(speaker_encoder.parameters())
     optimizer = build_optimizer(torch.nn.ModuleList([model, speaker_encoder]), "muon", lr=args.lr, weight_decay=0.05)
+    full = full_rates((optimizer,))
     run = root / "runs" / args.size
     run.mkdir(parents=True, exist_ok=True)
     step = 0
@@ -2582,6 +2784,8 @@ def stage_train(args) -> None:
         step = state["step"]
         log(f"resumed at step {step}")
         warn_if_codec_moved(root, ckpt, "singing model")
+    average = Average({"model": model, "speaker": speaker_encoder}, args.ema_decay)
+    average.load(state)
     log(
         f"TriStream-2 {args.size}: {model.num_parameters() / 1e6:.0f}M parameters, {len(train_idx)} training clips, "
         f"{len(records) - len(train_idx)} validation clips (singer-disjoint)"
@@ -2598,7 +2802,9 @@ def stage_train(args) -> None:
     log(f"voices: {len(by_singer)} singers and speakers to learn from"
         + (f"; {lone} have one clip, which is then its own reference" if lone else ""))  # fmt: skip
     need = int(args.clip_seconds * args.sample_rate)
-    reference_samples = int(min(4.0, args.clip_seconds) * args.sample_rate)
+    hop = int(args.sample_rate / config.frame_rate)
+    reference_frames = int(min(args.prompt_seconds, args.clip_seconds) * config.frame_rate)
+    reference_samples = reference_frames * hop
     last_save = time.time()
 
     def cut(wave: torch.Tensor, length: int, gen) -> tuple[torch.Tensor, int]:
@@ -2607,21 +2813,24 @@ def stage_train(args) -> None:
         start = int(torch.randint(0, wave.shape[-1] - length + 1, (), generator=gen))
         return wave[start : start + length], start
 
+    def pitch_of(record: dict, start: int, frames: int) -> torch.Tensor:
+        """``frames`` of a clip's prepared pitch track from the frame that sample ``start`` falls in."""
+        f0 = torch.load(Path(record["dir"]) / f"{Path(record['path']).stem}.f0.pt")
+        first = int(start / args.sample_rate * config.frame_rate)
+        return fit_length(f0[first : first + frames], frames)
+
     def make_batch(gen, n: int):
         chosen = torch.multinomial(weights, n, replacement=True, generator=gen).tolist()
         batch_rows = [records[train_idx[i]] for i in chosen]
-        waves, f0s, accents, singers, techniques, references = [], [], [], [], [], []
+        waves, f0s, accents, singers, techniques, references, reference_f0s = [], [], [], [], [], [], []
         loss_weights = [
             1.0 if r["tags"].get("domain", "singing") != "speech" else args.speech_loss_weight for r in batch_rows
         ]
         for r in batch_rows:
             stem = Path(r["path"]).stem
             wave, start = cut(read_wave(Path(r["dir"]) / f"{stem}.vocal.wav", args.sample_rate), need, gen)
-            f0 = torch.load(Path(r["dir"]) / f"{stem}.f0.pt")
-            f0 = torch.nn.functional.pad(f0, (0, max(0, frames_per_clip - f0.shape[-1])))
-            f_start = int(start / args.sample_rate * config.frame_rate)
             waves.append(wave)
-            f0s.append(f0[f_start : f_start + frames_per_clip])
+            f0s.append(pitch_of(r, start, frames_per_clip))
             accents.append(ACCENTS.index(r["tags"]["accent"]) if r["tags"]["accent"] in ACCENTS else 0)
             singers.append(singer_ids[r["tags"]["singer"]])
             technique = r["tags"].get("technique", "plain")
@@ -2629,10 +2838,12 @@ def stage_train(args) -> None:
             mates = by_singer.get(r["tags"]["singer"]) or []  # the voice to sing in: another clip of this singer
             other = records[mates[int(torch.randint(0, len(mates), (), generator=gen))]] if mates else r
             other_wave = read_wave(Path(other["dir"]) / f"{Path(other['path']).stem}.vocal.wav", args.sample_rate)
-            references.append(cut(other_wave, reference_samples, gen)[0])
+            reference, at = cut(other_wave, reference_samples, gen)
+            references.append(reference)
+            reference_f0s.append(pitch_of(other, at, reference_frames))
         # read and cut only: the rooms, EQ and noise of what the model hears are put on by the GPU
-        return (torch.stack(waves), f0s, accents, singers, len(batch_rows), torch.tensor(loss_weights), techniques,
-                torch.stack(references))  # fmt: skip
+        return (torch.stack(waves), torch.stack(f0s), accents, singers, len(batch_rows), torch.tensor(loss_weights),
+                techniques, torch.stack(references), torch.stack(reference_f0s))  # fmt: skip
 
     def save() -> None:
         if not all_finite(model, speaker_encoder):
@@ -2641,68 +2852,128 @@ def stage_train(args) -> None:
             {
                 "model": model.state_dict(),
                 "speaker": speaker_encoder.state_dict(),
+                **average.state(),
                 "optimizer": optimizer.state_dict(),
                 "step": step,
                 "config": config.__dict__,
                 "hours": budget.elapsed,
-                "recipe": 2,
+                "recipe": 3,
             },
             ckpt,
         )
 
+    def frozen_voice(frames_: torch.Tensor) -> torch.Tensor:
+        """The speaker encoder's reading of ``frames_`` with its own weights held still: a loss through this
+        reading can only change the frames, never teach the encoder to call everything the same voice."""
+        held = {k: v.detach() for k, v in speaker_encoder.named_parameters()}
+        held.update({k: v.clone() for k, v in speaker_encoder.named_buffers()})
+        return torch.func.functional_call(speaker_encoder, held, (frames_,))
+
     prefetch = Prefetcher(make_batch, lambda: sizer.size, chunk=8, workers=loader_workers(args.loader_workers),
                           seed=step, device=device, mode=args.loader_mode)  # fmt: skip
     log(f"train: {prefetch.workers} {prefetch.kind} read the clips; what the model hears is made on {device}")
+    seconds = reference_frames / config.frame_rate
     log(f"train: {args.convert_share:.0%} of the batches teach conversion (all frames masked, the input in a "
-        f"voice shifted by up to {math.exp(args.timbre_shift) - 1:.0%}), the rest teach editing")  # fmt: skip
+        f"voice shifted by up to {math.exp(args.timbre_shift) - 1:.0%}; {args.prompt_share:.0%} of them with "
+        f"{seconds:.0f} s of the reference as a voice prompt), the rest teach editing")  # fmt: skip
+    log(f"train: {args.transpose_share:.0%} of the batches are transposed into other registers; what a step "
+        "would produce is read back for content and voice; an average of the weights is kept for use")  # fmt: skip
     last_share = -1.0
     watch = Watch("train", device)
-    converted = 0
+    counts = {"convert": 0, "prompt": 0, "transposed": 0}
+    functional = torch.nn.functional
     budget.start = time.time()  # the hours count training, not the set-up above
     while keep_going(budget, root):
-        share = speech_share_at(
-            budget.elapsed / max(budget.hours, 1e-6), args.speech_share_start, args.speech_share_end
-        )
+        progress = budget.elapsed / max(budget.hours, 1e-6)
+        share = speech_share_at(progress, args.speech_share_start, args.speech_share_end)
         if abs(share - last_share) >= 0.05:  # re-derive the sampler as the curriculum moves (in place: shared)
             weights.copy_(mixture_weights(train_tags, share))
             last_share = share
             log(f"curriculum: speech share now {share:.0%}")
-        wave, f0s, accents, singers, rows, loss_weights, techniques, references = prefetch.get()
+        set_rates((optimizer,), full, cosine_rate(step, progress, args.warmup_steps, args.lr_floor))
+        wave, f0, accents, singers, rows, loss_weights, techniques, references, reference_f0 = prefetch.get()
         wave = wave.to(device, non_blocking=True)
         references = references.to(device, non_blocking=True)
+        f0, reference_f0 = f0.to(device).float(), reference_f0.to(device).float()
         convert = float(torch.rand(())) < args.convert_share
+        prompted = convert and float(torch.rand(())) < args.prompt_share
         factor = 1.0
         if convert and args.timbre_shift > 0:
             amount = args.timbre_shift * (0.25 + 0.75 * float(torch.rand(())))
             factor = math.exp(amount if float(torch.rand(())) < 0.5 else -amount)
+        transpose = 1.0
+        if float(torch.rand(())) < args.transpose_share:  # from 1.4 semitones down to 2.8 up: more high clips
+            transpose = math.exp(-0.08 + 0.24 * float(torch.rand(())))
         try:
             with torch.no_grad():
+                if abs(transpose - 1.0) > 0.01:
+                    # a new singer in another register out of a real one: the clip, the reference and both
+                    # pitch tracks move together, so the voice shown is still the voice to sing in
+                    wave = fit_length(shift_timbre(wave, transpose), need)
+                    references = fit_length(shift_timbre(references, transpose), reference_samples)
+                    f0 = fit_length(shift_pitch_track(f0, transpose), frames_per_clip)
+                    reference_f0 = fit_length(shift_pitch_track(reference_f0, transpose), reference_frames)
                 heard, touched = augment_batch(wave, args.sample_rate, prob=args.augment_prob, return_chosen=True)
                 heard_frames = codec.listen(shift_timbre(heard, factor))
                 frames = codec.listen(wave)[:, :frames_per_clip]
                 t = frames.shape[1]
                 frames_in = align_frames(heard_frames, t, factor)
                 semantic = align_frames(codec.quantizer.semantic(heard_frames)[1], t, factor)
+                said = codec.quantizer.semantic(frames)[1]  # the content the output must carry
                 voice = codec.listen(references)
-            f0 = torch.stack([torch.nn.functional.pad(f, (0, max(0, t - f.shape[0])))[:t] for f in f0s]).to(device)
+                f0 = fit_length(f0, t)
+                level = wave[:, : t * hop].reshape(wave.shape[0], t, hop).pow(2).mean(-1).clamp(min=1e-10).log10() * 10
+                loud = level > level.amax(-1, keepdim=True) - 35.0
+                # consonants and breaths (sound without pitch) are few frames and the first to smear: they count more
+                frame_weights = 1.0 + args.consonant_weight * (loud & (f0 <= 0)).float()
             energy = frames.pow(2).mean(-1)
-            # the voice comes from another clip of the singer: the model learns to copy a voice it is shown
+            shown = speaker_encoder(voice)  # the voice of another clip of the singer: the one to sing in
+            singer = torch.tensor(singers, device=device)
+
+            def checks(estimate, flow_time, masked, said=said, shown=shown):
+                """The frames this step would produce, read back: do they carry the content codes of the
+                target, and does the speaker encoder hear the voice that was shown? Weighted by the square of
+                the flow time, because early in the path the estimate is still mostly noise."""
+                with torch.autocast(device.type, enabled=False):
+                    estimate = estimate.float()
+                    when = flow_time.float() ** 2
+                    per_frame = when[:, None] * masked.float()
+                    read = functional.cross_entropy(
+                        semantic_logits(codec, estimate).transpose(1, 2), said, reduction="none"
+                    )
+                    content = (read * per_frame).sum() / per_frame.sum().clamp(min=1e-6)
+                    nearness = (frozen_voice(estimate) * shown.detach().float()).sum(-1)
+                    likeness = ((1 - nearness) * when).sum() / when.sum().clamp(min=1e-6)
+                return {"content_check": args.content_weight * content, "voice_check": args.voice_weight * likeness}
+
             batch = {
                 "source": source_features(f0, energy), "noise": noise_features(frames_in), "frames": frames_in,
                 "target_frames": frames, "semantic": semantic,
                 "phonemes": torch.full((rows, 1), -1, dtype=torch.long, device=device),
-                "speaker": speaker_encoder(voice), "singer": torch.tensor(singers, device=device),
+                "speaker": shown, "singer": singer,
                 "accent": torch.tensor(accents, device=device),
                 "technique": torch.tensor(techniques, device=device),
                 "quality": torch.where(touched, 0.6, 1.0),  # what the intake says of a rough input, and of a clean one
-                "f0_hz": f0, "weights": loss_weights.to(device),
+                "f0_hz": f0, "weights": loss_weights.to(device), "frame_weights": frame_weights,
             }  # fmt: skip
+            if args.content_weight > 0 or args.voice_weight > 0:
+                batch["aux_losses"] = checks
             if convert:
                 batch["mask_all"] = True
+            if prompted:
+                lead = min(voice.shape[1], reference_f0.shape[1])
+                batch.update(prompt_frames=voice[:, :lead], prompt_f0=reference_f0[:, :lead],
+                             prompt_semantic=codec.quantizer.semantic(voice)[1][:, :lead])  # fmt: skip
             with watch.cast():
                 losses = model(batch)
+            total = losses["total"]
+            if args.contrast_weight > 0 and rows > 1:
+                own = speaker_encoder(frames)  # the clip's own voice, to tell singers apart
+                losses["voice_contrast"] = args.contrast_weight * voice_contrast(shown, own, singer)
+                total = total + losses["voice_contrast"]
+                losses["total"] = total
             optimizer.zero_grad(set_to_none=True)
-            losses["total"].backward()
+            total.backward()
             taken = watch.ok(torch.nn.utils.clip_grad_norm_(params, 1.0))
             if taken:
                 optimizer.step()
@@ -2710,7 +2981,8 @@ def stage_train(args) -> None:
             # the batch grew past the card: back to the last size that fit, and on
             optimizer.zero_grad(set_to_none=True)
             del wave, references
-            batch = losses = frames = frames_in = heard = heard_frames = semantic = voice = None
+            batch = losses = total = frames = frames_in = heard = heard_frames = semantic = voice = shown = None
+            said = checks = frame_weights = None
             torch.cuda.empty_cache()
             prefetch.drain()
             log(f"out of memory: batch now {sizer.out_of_memory()} clips of {args.clip_seconds:.0f} s")
@@ -2719,7 +2991,10 @@ def stage_train(args) -> None:
             optimizer.zero_grad(set_to_none=True)
             continue
         step += 1
-        converted += int(convert)
+        average.update(step)
+        counts["convert"] += int(convert)
+        counts["prompt"] += int(prompted)
+        counts["transposed"] += int(abs(transpose - 1.0) > 0.01)
         sizer.tick(rows)
         if step % 20 == 0:
             log(
@@ -2731,7 +3006,8 @@ def stage_train(args) -> None:
         if time.time() - last_save > SAVE_SECONDS:
             save()
             last_save = time.time()
-            log(f"checkpoint at step {step} ({budget.elapsed:.1f} h trained, {converted} conversion steps this run)")
+            log(f"checkpoint at step {step} ({budget.elapsed:.1f} h trained; this run: {counts['convert']} "
+                f"conversion steps, {counts['prompt']} with a prompt, {counts['transposed']} transposed)")  # fmt: skip
             hub_push(args, reason=f"train step {step}")
     prefetch.close()
     save()
@@ -2764,9 +3040,11 @@ def stage_eval(args) -> None:
     state = torch.load(ckpt, map_location=device)
     config = TriStreamConfig(**state["config"])
     model = TriStreamForSinging(config).to(device).eval()
-    model.load_state_dict(state["model"])
+    model_weights, speaker_weights = trained_weights(state)
+    model.load_state_dict(model_weights)
     speaker_encoder = SpeakerEncoder(frame_dim=codec.config.dim, embedding_dim=config.speaker_dim).to(device).eval()
-    speaker_encoder.load_state_dict(state["speaker"])
+    speaker_encoder.load_state_dict(speaker_weights)
+    log("eval: " + ("the averaged weights" if state.get("ema_model") else "the weights of the last step"))
     records = []
     for manifest in (root / "prepared").rglob("manifest.json"):
         data = json.loads(manifest.read_text())
@@ -2785,6 +3063,10 @@ def stage_eval(args) -> None:
         "passed": [],
     }  # fmt: skip
     gates = Gates(steps=config.flow_steps, min_similarity=None, frame_rate=config.frame_rate)
+    prompt_seconds = float(getattr(config, "prompt_seconds", 0.0) or 0.0)
+    by_singer: dict[str, list[dict]] = {}
+    for record, tag in sung:
+        by_singer.setdefault(tag.singer, []).append(record)
     for r in held:
         stem = Path(r["path"]).stem
         wave = read_wave(Path(r["dir"]) / f"{stem}.vocal.wav", args.sample_rate)[: int(10 * args.sample_rate)].to(
@@ -2802,6 +3084,17 @@ def stage_eval(args) -> None:
                 "semantic": codec.quantizer.semantic(frames)[1],
                 "quality": torch.ones(1, device=device),
             }
+            mates = [m for m in by_singer.get(r["tags"].get("singer", ""), []) if m is not r]
+            if mates and prompt_seconds > 0:  # the voice shown from another take of the singer, as in use
+                other = mates[len(results["passed"]) % len(mates)]
+                shown = read_wave(Path(other["dir"]) / f"{Path(other['path']).stem}.vocal.wav", args.sample_rate)
+                shown = shown[: int(prompt_seconds * args.sample_rate)].to(device)
+                if shown.numel() >= args.sample_rate // 2:
+                    lead = codec.listen(shown[None])
+                    lead_f0 = estimate_f0(shown[None].cpu(), args.sample_rate, config.frame_rate).to(device)
+                    n = min(lead.shape[1], lead_f0.shape[1])
+                    batch.update(speaker=speaker_encoder(lead), prompt_frames=lead[:, :n], prompt_f0=lead_f0[:, :n],
+                                 prompt_semantic=codec.quantizer.semantic(lead)[1][:, :n])  # fmt: skip
             audio, report = synthesize_with_gates(
                 model, codec, batch, args.sample_rate, f0[0], refiner=refiner, source_wave=wave, gates=gates
             )
@@ -2904,11 +3197,12 @@ def stage_swap(args) -> None:
         state = torch.load(ckpt, map_location=device)
         config = TriStreamConfig(**state["config"])
         model = TriStreamForSinging(config).to(device).eval()
-        model.load_state_dict(state["model"])
+        model_weights, speaker_weights = trained_weights(state)
+        model.load_state_dict(model_weights)
         speaker_encoder = (
             SpeakerEncoder(frame_dim=codec.config.dim, embedding_dim=config.speaker_dim).to(device).eval()
         )
-        speaker_encoder.load_state_dict(state["speaker"])
+        speaker_encoder.load_state_dict(speaker_weights)
         from helix_lm.music.failsafe import Gates
 
         converter = Converter(
@@ -2981,6 +3275,25 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--push-in-foreground", action="store_true", help="hub: training waits for each push (no background upload)"
     )
+    # 2.6.2: what each step is asked for, to make up for little data (docs/TRISTREAM.md section 16)
+    for flag, kind, default, text in (
+        ("--prompt-share", float, 0.7, "train: share of the conversion batches with a voice prompt (0 = never)"),
+        ("--prompt-seconds", float, 4.0, "train: length of the voice prompt"),
+        ("--transpose-share", float, 0.35, "codec, train: share of the batches played into another register"),
+        ("--content-weight", float, 0.1, "train: produced frames must read as the target's content codes"),
+        ("--voice-weight", float, 0.2, "train: produced frames must be heard as the voice shown"),
+        ("--contrast-weight", float, 0.1, "train: the speaker encoder's lesson to tell singers apart"),
+        ("--consonant-weight", float, 1.0, "train: how much more a loud frame without pitch counts"),
+        ("--onset-weight", float, 2.0, "codec: weight of the short-window loss that counts onsets most"),
+        ("--invariance-weight", float, 0.3, "codec: the same words in another voice read as the same codes"),
+        ("--ema-decay", float, 0.9999, "train: memory of the averaged weights"),
+        ("--warmup-steps", int, 1000, "steps of learning-rate warm-up in a stage"),
+        ("--lr-floor", float, 0.1, "share of the learning rate left when a stage's hours end (1 = constant)"),
+        ("--batch-gain", float, 1.3, "a batch doubling must give this many times the clips a second to be kept"),
+    ):
+        parser.add_argument(flag, type=kind, default=default, help=text)
+    parser.add_argument("--teacher", default="auto", choices=["auto", "none"],
+                        help="codec: a frozen HuBERT teaches the first codebook what is said")  # fmt: skip
     parser.add_argument("--skip", nargs="*", default=[])
     parser.add_argument(
         "--uploads-are-mixtures", action="store_true", help="prepare: the uploads are full songs (separate them)"

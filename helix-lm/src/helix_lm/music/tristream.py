@@ -94,6 +94,9 @@ class TriStreamConfig:
     pitch_blur_bins: float = 1.2  # pitch target: a Gaussian this wide over the 21-cent bins (0 = the old one-hot)
     formant_smoothness_weight: float = 0.02  # the envelope may not jump between frames of a held pitch
     transition_lookahead_blocks: int = 2  # extra look-ahead, gated by upcoming downbeats and section changes
+    # 2.6.2: where the flow is trained and how a voice is shown to the model
+    time_sampling: str = "logit_normal"  # flow times drawn near the middle of the path; or "uniform"
+    prompt_seconds: float = 0.0  # set by training: seconds of the reference laid before the clip as a voice prompt
     name: str = "tristream"
 
     @property
@@ -481,6 +484,48 @@ class TriStreamForSinging(nn.Module):
         return source_filter_sketch(f0, envelope, noise_bands, voicing), envelope, noise_bands
 
     # ----------------------------------------------------------------------------------- losses --
+    def _with_prompt(self, batch: dict, mask: torch.Tensor | None) -> tuple[dict, torch.Tensor | None, int]:
+        """
+        A voice prompt laid in front of the clip: ``batch["prompt_frames"] (B, P, frame_dim)`` are frames of the
+        voice to sing in, with ``prompt_f0 (B, P)`` and ``prompt_semantic (B, P)``. They are never masked, so the
+        model reads the voice from real frames of it and carries it into the masked clip that follows, which is
+        how the zero-shot systems with the best likeness do it (Voicebox, F5-TTS). Returns the lengthened batch,
+        the lengthened mask and ``P``; the callers cut the first ``P`` frames off what they return.
+        """
+        prompt = batch.get("prompt_frames")
+        if prompt is None:
+            return batch, mask, 0
+        out = {k: v for k, v in batch.items() if not k.startswith("prompt_")}
+        b, p = prompt.shape[:2]
+        t = batch["source"].shape[1]
+        f0 = batch.get("prompt_f0")
+        f0 = torch.zeros(b, p, device=prompt.device) if f0 is None else f0.to(prompt.device).float()
+        source = source_features(f0, prompt.pow(2).mean(-1), subframes=batch["source"].shape[-1] - 7)
+        out["source"] = torch.cat([source.to(batch["source"].dtype), batch["source"]], dim=1)
+        noise = noise_features(prompt, bands=batch["noise"].shape[-1] - 2)
+        out["noise"] = torch.cat([noise.to(batch["noise"].dtype), batch["noise"]], dim=1)
+        frames = batch.get("frames")
+        frames = prompt.new_zeros(b, t, prompt.shape[-1]) if frames is None else frames
+        out["frames"] = torch.cat([prompt.to(frames.dtype), frames], dim=1)
+        if batch.get("target_frames") is not None:
+            out["target_frames"] = torch.cat([prompt.to(frames.dtype), batch["target_frames"]], dim=1)
+        if batch.get("semantic") is not None:
+            codes = batch.get("prompt_semantic")
+            codes = batch["semantic"].new_zeros(b, p) if codes is None else codes.to(batch["semantic"].device)
+            out["semantic"] = torch.cat([codes, batch["semantic"]], dim=1)
+        if batch.get("f0_hz") is not None:
+            out["f0_hz"] = torch.cat([f0.to(batch["f0_hz"].dtype), batch["f0_hz"]], dim=1)
+        for key in ("sliders", "events", "phoneme_frames", "tract_ratio", "emotion", "technique", "register",
+                    "accent", "frame_weights"):  # fmt: skip
+            value = batch.get(key)
+            if torch.is_tensor(value) and value.dim() >= 2 and value.shape[1] == t:
+                first = value[:, :1]
+                lead = first if key == "tract_ratio" else torch.zeros_like(first)  # neutral controls on the prompt
+                out[key] = torch.cat([lead.expand(-1, p, *value.shape[2:]), value], dim=1)
+        if mask is not None:
+            mask = torch.cat([torch.zeros(b, p, dtype=torch.bool, device=mask.device), mask], dim=1)
+        return out, mask, p
+
     def forward(self, batch: dict, num_loops: int | None = None) -> dict:
         """
         Training step on a batch of aligned 25 Hz records:
@@ -492,9 +537,10 @@ class TriStreamForSinging(nn.Module):
         """
         c = self.config
         frames = batch["frames"]
-        target = batch.get("target_frames", frames)  # the input may be a roomy, noisy copy; the target stays dry
         b, t, _ = frames.shape
-        if batch.get("mask_all"):
+        if batch.get("mask") is not None:
+            mask = batch["mask"].bool()
+        elif batch.get("mask_all"):
             mask = torch.ones(b, t, dtype=torch.bool, device=frames.device)
         else:
             mask = torch.zeros(b, t, dtype=torch.bool, device=frames.device)
@@ -502,6 +548,10 @@ class TriStreamForSinging(nn.Module):
                 span = int(t * (c.mask_span[0] + (c.mask_span[1] - c.mask_span[0]) * torch.rand(()).item()))
                 start = int(torch.randint(0, max(1, t - span), ()).item())
                 mask[i, start : start + span] = True
+        batch, mask, lead = self._with_prompt(batch, mask)  # a voice prompt, when given, goes in front, unmasked
+        frames = batch["frames"]
+        target = batch.get("target_frames", frames)  # the input may be a roomy, noisy copy; the target stays dry
+        b, t, _ = frames.shape
         batch = dict(batch)
         if self.training and c.cfg_dropout > 0:
             batch["_drop_condition"] = torch.rand(b, device=frames.device) < c.cfg_dropout
@@ -517,7 +567,11 @@ class TriStreamForSinging(nn.Module):
 
         # rectified flow on the masked frames
         z = torch.randn_like(target)
-        tt = torch.rand(b, device=frames.device)
+        if getattr(c, "time_sampling", "uniform") == "logit_normal":
+            # most draws near the middle of the path, few at its ends (Esser et al. 2024): the ends are easy
+            tt = torch.sigmoid(torch.randn(b, device=frames.device))
+        else:
+            tt = torch.rand(b, device=frames.device)
         noisy = (1 - tt[:, None, None]) * z + tt[:, None, None] * target
         v = self.velocity(noisy, tt, hidden, sketch)
         flow = ((v - (target - z)) ** 2).mean(-1)
@@ -527,7 +581,16 @@ class TriStreamForSinging(nn.Module):
             torch.ones(b, device=frames.device) if sample_weight is None else sample_weight.to(frames.device).float()
         )
         weighted_mask = mask.float() * sample_weight[:, None]
+        if batch.get("frame_weights") is not None:  # frames that matter more: consonants and breaths (the caller's)
+            weighted_mask = weighted_mask * batch["frame_weights"].to(weighted_mask.dtype)
         losses = {"flow": (flow * weighted_mask).sum() / weighted_mask.sum().clamp(min=1e-6)}
+        # what the caller wants to check on the frames this step would produce (their content, their voice): the
+        # one-step estimate of the clean frames, the flow times and the mask, for the clip without its prompt
+        extra = {}
+        if batch.get("aux_losses") is not None:
+            estimate = noisy + (1 - tt[:, None, None]) * v
+            extra = dict(batch["aux_losses"](estimate[:, lead:], tt, mask[:, lead:]))
+            losses.update(extra)
 
         # predictors (pitch per frame from the fused state, durations per phoneme from the lyric states)
         if batch.get("f0_hz") is not None:
@@ -576,6 +639,7 @@ class TriStreamForSinging(nn.Module):
             + 0.1 * losses.get("accent_adv", 0)
             + c.formant_invariance_weight * losses.get("formant_invariance", 0)
             + c.formant_smoothness_weight * losses.get("formant_smoothness", 0)
+            + sum(extra.values())
         )
         losses["mask_fraction"] = mask.float().mean()
         return losses
@@ -606,10 +670,11 @@ class TriStreamForSinging(nn.Module):
         steps = steps or c.flow_steps
         b, t = batch["source"].shape[:2]
         device = batch["source"].device
-        frames_in = batch.get("frames")
         if mask is None:
             mask = torch.ones(b, t, dtype=torch.bool, device=device)
-        batch = dict(batch)
+        batch, mask, lead = self._with_prompt(dict(batch), mask)
+        b, t = batch["source"].shape[:2]
+        frames_in = batch.get("frames")
         lyric_states, lyric_pad = self.encode_lyrics(batch["phonemes"])
         bias = self.lyric_alignment(batch, lyric_states, lyric_pad)
         batch["_alignment_bias"] = bias
@@ -648,7 +713,7 @@ class TriStreamForSinging(nn.Module):
         self.last_steps = used
         if frames_in is not None:
             x = torch.where(mask[..., None], x, frames_in)
-        return x
+        return x[:, lead:]
 
     @torch.no_grad()
     def predict_pitch(self, batch: dict, num_loops: int | None = None) -> torch.Tensor:
