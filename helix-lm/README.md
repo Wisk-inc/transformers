@@ -264,6 +264,22 @@ and fallbacks (`docs/TRISTREAM.md` section 12):
   singing-only evaluation; round three (section 14): a sustain-aware alignment prior for melismas, a codebook
   register audit with high-register oversampling, rooms and EQ on every training input against dry targets,
   a per-frame formant curve with a pop detector, and a two-block look-ahead switched on before drops;
+* **2.8.0**: TriStream on the hard kinds of singing, and between voices that are far apart
+  ([docs/TRISTREAM.md](docs/TRISTREAM.md) section 18). The slips were looked for on real takes of belting,
+  vibrato, trills and fast runs, and at the end the whole program was run on the CPU with the published
+  weights. The pitch tracker reported every frame's pitch 9 ms late, let each frame choose alone, and read
+  a voice with one strong harmonic (a belt, a man on "u") an octave up for whole notes. It is now timed on
+  the stretch it compares, picks one line through the clip, and makes a short period pay for what it leaves
+  unexplained: a vibrato of 200 cents at 7.5 Hz was 58 cents wrong and is 3, and the frames far off over 112
+  test voices went from 33.5 % to 9.6 %. The gates turned away a faithful copy of 9 of 47 real takes and now
+  pass all 71. Conversion left out three inputs that training always gives. New: a published converter
+  (SoulX-Singer-SVC, Soul AI Lab, Apache-2.0) sings training takes in other training voices before training
+  (`--teacher-hours`). Its conversion path is written into this package and agrees with the original code to
+  91 dB; every rendition is judged and the worst are dropped; the pairs go to the private repo, so they are
+  made once. Also: the key a melody is moved to for the new voice (`--key`, `--reference-kind`), breath and
+  roughness taken from the new voice, the lead taken out of a stereo vocal stem (`--backing`), a spoken
+  reference taught with the singers' own spoken takes, hard clips drawn twice as often, and an evaluation
+  that reports belting, vibrato, trills and fast runs apart;
 * **2.7.0**: TriStream can take its sound and its words from published models and train nothing but the
   singing model ([docs/TRISTREAM.md](docs/TRISTREAM.md) section 17). With `--backend pretrained` the frames are
   a log-mel spectrogram, BigVGAN v2 (NVIDIA, MIT) writes the sound, and HuBERT base (Meta, Apache-2.0) gives
@@ -357,6 +373,7 @@ pip install "helix-lm[music]"
 helix tristream sizes && helix tristream demo
 helix music analyze song.wav && helix music plan song.wav --out plan.json
 helix music swap song.wav reference.wav --out out.wav
+helix music swap song.wav speech.wav --reference-kind spoken --key octave --backing keep --out out.wav
 python -m helix_lm.scripts.tristream_molab --root /workspace/tristream --stage all --hf-repo CorxLabs/Tristream-V2-SVS
 ```
 

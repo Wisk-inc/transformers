@@ -44,6 +44,7 @@ class Gates:
     guidance_step: float = 0.5
     max_f0_rmse_cents: float = 60.0  # over the frames within 300 cents of the pitch asked for
     max_f0_gross: float = 0.1  # the share of voiced frames that may be further off than that
+    max_f0_missing: float = 0.3  # the share of the frames asked to have a pitch that may have none
     min_similarity: float | None = 0.6  # cosine to the reference voice; None skips the check
     min_similarity_gain: float = 0.0  # how much closer to the reference than to the source the output must be
     use_transplant: bool = True
@@ -76,7 +77,9 @@ def pitch_errors(
 ) -> dict:
     """How far the pitch of ``wave`` is from the curve it was asked to follow: ``rmse_cents`` over the frames
     within ``gross_cents`` of it, and ``gross``, the share of frames further off (both over the frames voiced in
-    both; ``frames`` is their count).
+    both; ``frames`` is their count); and ``missing``, the share of the frames that were asked to have a pitch in
+    which the sound has none. Without the last one a sound that has lost its pitch altogether had no frame to be
+    wrong in, and passed (found in 2.8, when a model trained for 35 steps was scored: pitch 0 cents).
 
     One number for both was the gate until 2.7, and it could not pass real singing. A pitch tracker slips an
     octave on a frame or two of a breathy or creaky note, and one frame 1,200 cents off among 500 is an RMSE of
@@ -87,13 +90,15 @@ def pitch_errors(
     n = min(est.numel(), f0_hz.numel())
     est, ref = est[:n], f0_hz[:n]
     both = (est > 0) & (ref > 0)
+    asked = ref > 0
+    missing = float(((est <= 0) & asked).sum() / asked.sum()) if bool(asked.any()) else 0.0
     if both.sum() < 3:
-        return {"rmse_cents": 0.0, "gross": 0.0, "frames": int(both.sum())}
+        return {"rmse_cents": 0.0, "gross": 0.0, "frames": int(both.sum()), "missing": missing}
     cents = 1200 * torch.log2(est[both] / ref[both])
     far = cents.abs() > gross_cents
     near = cents[~far]
     rmse = float(near.pow(2).mean().sqrt()) if near.numel() else 0.0
-    return {"rmse_cents": rmse, "gross": float(far.float().mean()), "frames": int(both.sum())}
+    return {"rmse_cents": rmse, "gross": float(far.float().mean()), "frames": int(both.sum()), "missing": missing}
 
 
 def f0_error_cents(wave: torch.Tensor, f0_hz: torch.Tensor, sample_rate: int, frame_rate: float) -> float:
@@ -194,7 +199,9 @@ def synthesize_with_gates(
         )
         pitch = pitch_errors(w, f0_hz, sample_rate, gates.frame_rate)
         rep["f0_rmse_cents"], rep["f0_gross"] = pitch["rmse_cents"], pitch["gross"]
-        if pitch["rmse_cents"] > gates.max_f0_rmse_cents or pitch["gross"] > gates.max_f0_gross:
+        rep["f0_missing"] = pitch["missing"]
+        if (pitch["rmse_cents"] > gates.max_f0_rmse_cents or pitch["gross"] > gates.max_f0_gross
+                or pitch["missing"] > gates.max_f0_missing):  # fmt: skip
             rep["failed"].append("pitch")
         if float(w.abs().max()) >= 4.0 or float(w.pow(2).mean()) < 1e-10:
             rep["failed"].append("level")  # blown up or silent
@@ -223,6 +230,9 @@ def synthesize_with_gates(
             "ok": rep["ok"],
             "failed": list(rep["failed"]),
             "f0_rmse_cents": rep["f0_rmse_cents"],
+            "f0_gross": rep["f0_gross"],
+            "f0_missing": rep["f0_missing"],
+            "onsets": (rep.get("consonants") or {}).get("ratio"),
             "similarity": rep.get("similarity"),
             "similarity_source": rep.get("similarity_source"),
             "span": "all" if repair is None else int(repair.sum()),

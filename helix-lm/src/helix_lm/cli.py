@@ -302,7 +302,16 @@ def cmd_music(args: argparse.Namespace) -> None:
     reference = read_wave(args.inputs[1], args.sample_rate)
     singer_reference = read_wave(args.inputs[2], args.sample_rate) if len(args.inputs) > 2 else None
     converter = load_converter(args.root, args.size) if args.root else Converter()
-    mix, report = swap_voice(song, reference, args.sample_rate, converter=converter, singer_reference=singer_reference)
+    from .audio.data import read_channels
+
+    both = read_channels(args.inputs[0], args.sample_rate)  # a stereo song: the lead is in the middle of it
+    try:
+        key = float(args.key)  # a number of semitones, as asked
+    except ValueError:
+        key = args.key
+    mix, report = swap_voice(both[:2] if both.shape[0] >= 2 else song, reference, args.sample_rate,
+                             converter=converter, singer_reference=singer_reference, key=key,
+                             reference_kind=args.reference_kind, backing=args.backing)  # fmt: skip
     out = Path(args.out or "swap.wav")
     write_wave(out, mix, args.sample_rate)
     print(f"written {out}\n{report.summary()}")
@@ -640,6 +649,15 @@ def main(argv: list[str] | None = None) -> int:
     music.add_argument("--accent", default="unknown", help="prepare: the accent tag for the uploads")
     music.add_argument("--mixtures", action="store_true", help="prepare: the uploads are full songs")
     music.add_argument("--out", default="", help="plan: JSON; swap: wav; prepare: directory")
+    music.add_argument("--key", default="octave",
+                       help="swap: how the melody is moved into the new voice's range: octave (whole octaves, the "
+                            "tune stays in the song's key), free (any interval, the music moved with it), none, or "
+                            "a number of semitones")  # fmt: skip
+    music.add_argument("--reference-kind", default="auto", choices=["auto", "spoken", "sung"],
+                       help="swap: whether the reference is speech or singing (its range is read differently)")
+    music.add_argument("--backing", default="keep", choices=["keep", "drop", "convert"],
+                       help="swap, a stereo song: the voices spread around the lead are kept as they are, left out, "
+                            "or sung in the new voice too")  # fmt: skip
     music.set_defaults(func=cmd_music)
 
     tristream = sub.add_parser("tristream", help="TriStream-2: sizes, a toy demo, the 96 GB molab program, benchmarks")

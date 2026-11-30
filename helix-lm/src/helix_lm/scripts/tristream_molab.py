@@ -143,6 +143,19 @@ def one_more(args, taken: int, root: Path, least: int = 1) -> bool:
     return bool(getattr(args, "every_lesson", False)) and taken < least and not stop_asked(root)
 
 
+def stops(say):
+    """``say`` as the log of a long call that does not look at the stop flag itself (the benchmark): after each
+    of its lines a stop that was asked for ends the call. Without it a SIGTERM during the benchmark was
+    answered when the benchmark was over, minutes later, and the cell that sent it had given up and killed."""
+
+    def said(*parts) -> None:
+        say(*parts)
+        if STOP.is_set():
+            raise KeyboardInterrupt("stopped as asked")
+
+    return said
+
+
 def should_stop() -> bool:
     """For the long loops of the data and prepare stages: the session is about to end, or a stop was asked for."""
     return STOP.is_set() or session().wrap_up()
@@ -1003,7 +1016,9 @@ def model_card(root: Path, args) -> str:
             f"{len(pairs)} of the conversion lessons are pairs of one take in two voices, made from those recordings",
             "by [SoulX-Singer-SVC](https://huggingface.co/Soul-AILab/SoulX-Singer) (Soul AI Lab, Apache-2.0) and",
             "checked for pitch, words, voice and consonants before use. In most of them, and in every other",
-            "lesson, what the model is asked to produce is a recording.",
+            "lesson, what the model is asked to produce is a recording. While this repo is private the pairs are",
+            "kept in `teacher/`, so that a run going on from another machine does not make them again. They are",
+            "real voices singing what those people never sang: for training, not for sharing.",
         ]
         if pairs
         else []
@@ -1060,11 +1075,6 @@ def model_card(root: Path, args) -> str:
             ),
             *taught_by,
             "",
-            "## Use",
-            "",
-            "A voice is a person's. Convert into a voice only with the consent of whose voice it is, and say that a",
-            "recording was made this way when you share it.",
-            "",
             "## Evaluation",
             "",
             "```json",
@@ -1078,8 +1088,10 @@ def model_card(root: Path, args) -> str:
             f"helix music swap song.wav reference.wav --out out.wav --root <folder with codec/ and runs/{args.size}/>",
             "```",
             "",
-            "Clone only voices you own or have written permission for. Outputs pass through the fail-safe loop",
-            "(docs/TRISTREAM.md section 12) and carry a report naming what was done.",
+            "A voice is a person's. Convert into a voice only with the consent of whose voice it is, and say that",
+            "a recording was made this way when you share it. Outputs pass through the fail-safe loop",
+            "(docs/TRISTREAM.md section 12) and carry a report naming what was done. When the reference is speech,",
+            "say so (`--reference-kind spoken`): the key the melody is moved to depends on it.",
         ]
     )
 
@@ -2457,6 +2469,13 @@ def settle_backend(args) -> str:
             f"go to the singing model, which now has {args.train_hours:.1f} h")  # fmt: skip
     elif backend == "own":
         log("backend: own (this run trains its codec and refiner before the singing model)")
+        if teacher_on(args):
+            # a rendition's words are checked by how the pretrained content model's features move; a codec that
+            # only gives codes cannot check them (the codes know the singer), and unchecked pairs are not taught
+            log("teacher: its pairs are checked with the pretrained backend's content model. With --backend own "
+                f"none are made, and its {args.teacher_hours:.1f} h go to the singing model")  # fmt: skip
+            args.train_hours += args.teacher_hours
+            args.teacher_hours = 0.0
     return backend
 
 
@@ -3181,8 +3200,9 @@ def push_pairs(args, root: Path, finished_only: bool = False) -> bool:
                     with tarfile.open(packed, "w") as tar:
                         for row in part:
                             tar.add(str(folder / row["file"]), arcname=row["file"])
-                    api.upload_file(path_or_fileobj=str(packed), path_in_repo=f"teacher/{name}",
-                                    repo_id=args.hf_repo, commit_message=f"teacher: {name}")  # fmt: skip
+                    # the same call the checkpoints go by, one tar to a commit
+                    api.create_commit(args.hf_repo, commit_message=f"teacher: {name}", operations=[
+                        CommitOperationAdd(path_in_repo=f"teacher/{name}", path_or_fileobj=str(packed))])  # fmt: skip
                 finally:
                     packed.unlink(missing_ok=True)
                 sent[name] = len(part)
@@ -3360,6 +3380,10 @@ def stage_teacher(args) -> None:
                                                   generator=torch.Generator().manual_seed(at))  # fmt: skip
                     if not bool(torch.isfinite(made).all()):
                         raise RuntimeError("the teacher gave a sound that is not a number")
+                    # the converter does not hold its sound under full scale (a rendition came out 1.8 times as
+                    # loud as its take, and was turned away as clipped): it is brought there before it is judged
+                    # and written. Training sets the level of every clip itself
+                    made = made * (0.95 / made.abs().amax(-1, keepdim=True).clamp(min=1e-6)).clamp(max=1.0)
                     scores = distill.judge(codec, source, made, prompt, shift, sample_rate)
                     passed, merits = distill.passes(scores, limits), distill.merit(scores)
                     if getattr(args, "teacher_keep_all", False):  # the rehearsal: every lesson on pairs is run
@@ -4259,6 +4283,9 @@ def stage_eval(args) -> None:
         "buzz_db": [],
         "hnr_db": [], "sync_lag_ms": [], "robotic": [], "register_pops_per_minute": [], "rounds": [], "fallbacks": [],
         "onsets": [], "passed": [],
+        # the model's own singing, before the loop mended it or put something else in its place
+        "own_passed": [], "own_f0_rmse_cents": [], "own_f0_gross": [], "own_f0_missing": [], "own_onsets": [],
+        "handed_back": [],
     }  # fmt: skip
     gates = gates_for(config, min_similarity=None)
     prompt_seconds = float(getattr(config, "prompt_seconds", 0.0) or 0.0)
@@ -4327,26 +4354,42 @@ def stage_eval(args) -> None:
             kept = 1.0
         results["onsets"].append(kept)
         results["passed"].append(float(report.ok))
+        # What the loop hands over always passes: when the model's singing fails its gates, the take itself is
+        # handed back, and the numbers above are then the take's own (pitch 0 cents, voice 1.0). So the model
+        # is also scored on what it sang in its last try, and on how often it passed by itself
+        own = report.rounds[-1] if report.rounds else {}
+        results["own_passed"].append(float(any(r.get("ok") for r in report.rounds)))
+        results["own_f0_rmse_cents"].append(float(own.get("f0_rmse_cents", 0.0)))
+        results["own_f0_gross"].append(float(own.get("f0_gross", 0.0)))
+        results["own_f0_missing"].append(float(own.get("f0_missing", 0.0)))
+        results["own_onsets"].append(float(own["onsets"]) if own.get("onsets") is not None else kept)
+        results["handed_back"].append(float(final.get("fallback") == "source"))
     summary = {k: (sum(v) / len(v) if isinstance(v, list) and v else v) for k, v in results.items()}
     # the hard kinds apart: a mean over all clips hides the few that are belted, trilled or fast
     by_kind = {}
     for kind in dict.fromkeys(kinds):
         rows = [i for i, name in enumerate(kinds) if name == kind]
         by_kind[kind] = {"clips": len(rows)}
-        for name in ("f0_rmse_cents", "f0_gross", "onsets", "passed"):
+        for name in ("own_passed", "own_f0_rmse_cents", "own_f0_gross", "own_f0_missing", "own_onsets",
+                     "handed_back"):  # fmt: skip
             by_kind[kind][name] = sum(results[name][i] for i in rows) / len(rows)
     summary["by_kind"] = by_kind
     (root / "eval").mkdir(parents=True, exist_ok=True)
     (root / "eval" / "summary.json").write_text(json.dumps(summary, indent=1))
     log("eval:", {name: value for name, value in summary.items() if name != "by_kind"})
+    if summary.get("handed_back"):
+        log(f"eval: for {summary['handed_back']:.0%} of the clips the model's singing failed its gates and the take "
+            "was handed back unchanged; the pitch, voice and glitch numbers above are then the take's own. What "
+            "the model sang itself:")  # fmt: skip
     for kind, row in by_kind.items():
-        log(f"eval, {kind}: {row['clips']} clips, pitch {row['f0_rmse_cents']:.0f} cents with "
-            f"{row['f0_gross']:.1%} of frames far off, onsets kept {row['onsets']:.2f}, {row['passed']:.0%} passed "
-            "the gates")  # fmt: skip
+        log(f"eval, {kind}: {row['clips']} clips; the model's own singing passed the gates on "
+            f"{row['own_passed']:.0%}, pitch {row['own_f0_rmse_cents']:.0f} cents with {row['own_f0_gross']:.1%} of "
+            f"frames far off and {row['own_f0_missing']:.0%} without the pitch asked for, onsets kept "
+            f"{row['own_onsets']:.2f}; the take handed back on {row['handed_back']:.0%}")
     # the benchmark suite against the baselines, the change from the last run, results to the Hub; never stops
     # the run (a benchmark that cannot run is said, and the model is still pushed)
     try:
-        if getattr(args, "every_lesson", False):
+        if getattr(args, "every_lesson", False) or getattr(args, "no_bench", False):
             pass  # the rehearsal: the benchmark has its own tests, and minutes of made-up voices say nothing
         elif session().left_hours() < 1.0:
             log("[bench] not run: under an hour of this session is left; it runs at the next eval")
@@ -4354,7 +4397,7 @@ def stage_eval(args) -> None:
             from helix_lm.scripts.tristream_bench import run as bench
 
             bench(root, args.size, "standard" if (root / "raw" / "vocalset").exists() else "quick",
-                  args.hf_repo or None, token(), log=log)
+                  args.hf_repo or None, token(), log=stops(log))
     except Exception as error:
         log(f"[bench] not run ({type(error).__name__}: {str(error)[:160]})")
     mark(root, "eval")
@@ -4590,6 +4633,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--batch", type=int, default=0, help="clips per step; 0 = auto (largest that fits)")
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--eval-clips", type=int, default=50)
+    parser.add_argument("--no-bench", action="store_true", help="eval: leave the benchmark suite out")
     parser.add_argument("--song", default="")
     parser.add_argument("--reference", default="")
     parser.add_argument("--out", default="")

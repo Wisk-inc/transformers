@@ -395,17 +395,30 @@ def test_a_soprano_line_goes_down_an_octave_for_a_low_spoken_voice_and_nothing_i
     assert same["semitones"] == 0 and "stays where it is" in same["how"]
 
 
-def test_a_reference_that_is_not_named_gets_the_smaller_move_and_a_wide_one_is_sung():
-    melody = torch.linspace(259.0, 558.0, 200)
+def test_a_reference_that_is_not_named_is_read_as_spoken_unless_its_pitch_ranges_wide():
+    # measured on 85 real references and four melodies: planning both readings and taking the smaller move left
+    # a man's melody where it was for a woman who was heard speaking (21 of 56 spoken references not as told)
+    belt = torch.linspace(259.0, 558.0, 200)                        # a woman's belted line
     low_speech = torch.cat([torch.linspace(100.0, 86.0, 80), torch.linspace(97.0, 84.0, 80)])
-    spoken = plan_for_reference(melody, low_speech, "octave", "spoken")["semitones"]
-    sung = plan_for_reference(melody, low_speech, "octave", "sung")["semitones"]
-    untold = plan_for_reference(melody, low_speech, "octave", "auto")
+    spoken = plan_for_reference(belt, low_speech, "octave", "spoken")["semitones"]
+    sung = plan_for_reference(belt, low_speech, "octave", "sung")["semitones"]
+    untold = plan_for_reference(belt, low_speech, "octave", "auto")
     assert (spoken, sung) == (-12, -24)                             # read as sung, speech sits at the voice's bottom
-    assert untold["semitones"] == -12 and "not said" in untold["how"] and "-24" in untold["how"]
+    assert untold["semitones"] == -12 and untold["voice"]["kind"] == "spoken"
+    assert "not said" in untold["how"] and "read as spoken" in untold["how"] and "-24" in untold["how"]
+    run = torch.linspace(120.0, 250.0, 200)                         # a man's line, for a woman heard speaking
+    her_speech = torch.cat([torch.linspace(230.0, 195.0, 80), torch.linspace(220.0, 185.0, 80)])
+    told = plan_for_reference(run, her_speech, "octave", "spoken")["semitones"]
+    as_sung = plan_for_reference(run, her_speech, "octave", "sung")["semitones"]
+    assert (told, as_sung) == (12, 0)                               # the smaller move was 0: under her voice
+    assert plan_for_reference(run, her_speech, "octave", "auto")["semitones"] == 12
     wide = torch.linspace(130.0, 330.0, 200)                        # sixteen semitones: nobody speaks like that
-    assert plan_for_reference(melody, wide, "octave", "auto")["voice"]["kind"] == "sung"
-    assert "not said" not in plan_for_reference(melody, wide, "octave", "auto")["how"]
+    assert plan_for_reference(belt, wide, "octave", "auto")["voice"]["kind"] == "sung"
+    assert plan_for_reference(belt, wide, "octave", "auto")["semitones"] == -12
+    agree = plan_for_reference(torch.linspace(100.0, 180.0, 100), low_speech, "octave", "auto")
+    assert agree["semitones"] == 0 and "not said" not in agree["how"]   # both readings leave it: nothing to say
+    nothing = plan_for_reference(belt, torch.zeros(50), "octave", "auto")
+    assert nothing["semitones"] == 0 and not nothing["voice"]["known"]
 
 
 def test_an_accompaniment_can_follow_a_move_that_is_not_an_octave():
@@ -663,7 +676,7 @@ def test_the_rehearsal_makes_pairs_with_the_teacher_and_teaches_from_them(tmp_pa
     assert "every training stage ran, saved and resumed" in text
     assert "breath and roughness set to the new voice's" in text    # the conversion at the end, as in use
     assert "rehearsal: evaluation (two clips, the benchmark left out)" in text
-    assert "eval, belting: 2 clips, pitch" in text and "[bench]" not in text
+    assert "eval, belting: 2 clips; the model's own singing passed the gates on" in text and "[bench]" not in text
 
 
 def test_without_teacher_hours_the_stage_has_nothing_to_do_and_a_failing_teacher_stops_nothing(tmp_path, monkeypatch):
@@ -737,13 +750,11 @@ class FolderHub:
         else:
             shutil.copy2(what, target)
 
-    def upload_file(self, path_or_fileobj, path_in_repo, repo_id, commit_message=None):
-        self._put(path_in_repo, path_or_fileobj)
-        self.uploads.append(path_in_repo)
-
     def create_commit(self, repo_id, operations, commit_message=None):
         for operation in operations:
             self._put(operation.path_in_repo, operation.path_or_fileobj)
+            if operation.path_in_repo.endswith(".tar"):
+                self.uploads.append(operation.path_in_repo)
 
     def files(self):
         return {str(p.relative_to(self.folder)) for p in self.folder.rglob("*") if p.is_file()}
@@ -906,3 +917,80 @@ def test_a_renditions_notes_are_judged_where_they_line_up_with_the_take():
     both = distill.melody_kept(torch.stack([asked, asked]), torch.stack([early, asked]), RATE)
     assert both["lag_ms"].tolist() == pytest.approx([-10.67, 0.0], abs=0.1)    # each row at its own lag
     assert int(0.022 * 25.0) == 0                                   # frames of 40 ms: nothing is slid
+
+
+def test_the_command_line_swap_takes_a_stereo_song_a_key_and_what_the_reference_is(tmp_path, capsys, monkeypatch):
+    soundfile = pytest.importorskip("soundfile")
+    import helix_lm.music.conversion as conversion
+    from helix_lm.cli import main
+
+    lead = voice(vibrato(440.0, 30.0, 5.0, 1.2))
+    band = 0.02 * torch.randn(2, lead.numel())
+    song = torch.stack([lead + 0.5 * voice(held(554.0, 1.2), seed=1), lead + 0.5 * voice(held(622.0, 1.2), seed=2)])
+    soundfile.write(str(tmp_path / "song.wav"), (song + band).T.numpy(), SR)
+    soundfile.write(str(tmp_path / "voice.wav"), voice(held(120.0, 1.0), seed=6).numpy(), SR)
+    seen = {}
+
+    def separate(wave, sample_rate, stereo=False):
+        seen["stereo"] = stereo and wave.dim() == 2
+        return {"vocals": wave, "other": torch.zeros_like(wave)}
+
+    monkeypatch.setattr(conversion, "try_pretrained", lambda: separate)
+    out = tmp_path / "out.wav"
+    base = ["music", "swap", str(tmp_path / "song.wav"), str(tmp_path / "voice.wav"), "--sample-rate", str(SR),
+            "--out", str(out)]  # fmt: skip
+    assert main([*base, "--reference-kind", "spoken", "--backing", "drop"]) == 0 and out.exists()
+    said = capsys.readouterr().out
+    assert seen["stereo"] and "moved -12 semitones" in said and "left out" in said      # both channels were read
+    assert main([*base, "--key", "-5"]) == 0 and "moved -5 semitones" in capsys.readouterr().out
+    assert main([*base, "--key", "none"]) == 0 and "as is" in capsys.readouterr().out
+
+
+def test_the_teacher_converts_under_the_casts_a_gpu_makes():
+    # on a GPU the conversion runs in half precision, and nothing here has run on one. The same kind of casts
+    # on the CPU: every part that cannot take them (the transforms, the vocoder's way back to sound) has to be
+    # in full precision already, and the sound has to stay what it was
+    teacher = Teacher.tiny(0)
+    t = torch.arange(2 * SR) / SR
+    source = (0.3 * torch.sin(2 * math.pi * 220 * t))[None].repeat(2, 1)
+    prompt = (0.3 * torch.sin(2 * math.pi * 150 * t[:SR]))[None].repeat(2, 1)
+    take_f0, voice_f0 = distill.teacher_pitch(source), distill.teacher_pitch(prompt)
+    noise = torch.randn(2, take_f0.shape[1], teacher.config.num_mels, generator=torch.Generator().manual_seed(0))
+    with torch.no_grad():
+        plain, _ = teacher.convert(source, prompt, take_f0, voice_f0, shift=0, steps=4, noise=noise)
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            cast, _ = teacher.convert(source, prompt, take_f0, voice_f0, shift=0, steps=4, noise=noise)
+    assert cast.dtype == torch.float32 and cast.shape == plain.shape and bool(torch.isfinite(cast).all())
+    assert float((plain - cast).abs().max()) < 0.05 * float(plain.abs().max())
+
+
+def test_a_stop_asked_for_during_the_benchmark_ends_it_at_its_next_line():
+    # found when a run was stopped here: the benchmark does not look at the stop flag, and the stop was answered
+    # only when the benchmark was over. Its log now ends it
+    lines = []
+    say = molab.stops(lambda *parts: lines.append(" ".join(map(str, parts))))
+    say("[bench] a task", 12, "rows")
+    assert lines == ["[bench] a task 12 rows"]
+    molab.STOP.set()
+    try:
+        with pytest.raises(KeyboardInterrupt, match="stopped as asked"):
+            say("[bench] the next task")
+    finally:
+        molab.STOP.clear()
+    assert lines[-1] == "[bench] the next task"                     # the line is said first: it is on record
+
+
+def test_with_the_codec_of_this_package_no_pairs_are_made_and_the_hours_go_to_training(monkeypatch):
+    # a rendition's words are checked with the pretrained content model's features. The codec trained in the
+    # run gives codes only, and codes know the singer: its pairs would go unchecked, so none are made
+    said = []
+    monkeypatch.setattr(molab, "log", lambda *parts: said.append(" ".join(map(str, parts))))
+    args = molab.argparse.Namespace(backend="own", root="/nowhere", codec_hours=4.0, refiner_hours=1.0,
+                                    train_hours=5.0, teacher_hours=1.5)  # fmt: skip
+    assert molab.settle_backend(args) == "own"
+    assert (args.teacher_hours, args.train_hours, args.codec_hours) == (0.0, 6.5, 4.0)
+    assert not molab.teacher_on(args) and "none are made" in said[-1]
+    kept = molab.argparse.Namespace(backend="pretrained", root="/nowhere", codec_hours=4.0, refiner_hours=1.0,
+                                    train_hours=5.0, teacher_hours=1.5)  # fmt: skip
+    assert molab.settle_backend(kept) == "pretrained"
+    assert (kept.teacher_hours, kept.train_hours, kept.codec_hours) == (1.5, 10.0, 0.0)

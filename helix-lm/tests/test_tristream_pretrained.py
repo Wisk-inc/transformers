@@ -658,7 +658,15 @@ def test_the_pitch_gate_counts_the_slips_of_the_tracker_apart_from_the_fine_erro
     wrong = pitch_errors(wave, asked * 2, SR, 93.75)                # an octave off everywhere: the wrong notes
     assert wrong["gross"] == 1.0 and wrong["gross"] > Gates().max_f0_gross
     assert f0_error_cents(wave, slipped, SR, 93.75) == pytest.approx(some["rmse_cents"])
-    assert pitch_errors(torch.zeros(SR), asked, SR, 93.75) == {"rmse_cents": 0.0, "gross": 0.0, "frames": 0}
+    assert exact["missing"] < 0.05 and wrong["missing"] < 0.05        # every frame asked for has a pitch
+    silent = pitch_errors(torch.zeros(SR), asked, SR, 93.75)
+    assert silent == {"rmse_cents": 0.0, "gross": 0.0, "frames": 0, "missing": 1.0}
+    assert silent["missing"] > Gates().max_f0_missing               # 2.8: a sound without its pitch does not pass
+    hiss = pitch_errors(0.1 * torch.randn(2 * SR, generator=torch.Generator().manual_seed(0)), asked, SR, 93.75)
+    assert hiss["missing"] > Gates().max_f0_missing                 # nor does noise where a note was asked for
+    half = asked.clone()
+    half[: half.numel() // 2] = 0.0                                 # no pitch asked for in the first half
+    assert pitch_errors(wave, half, SR, 93.75)["missing"] < 0.05    # frames that are asked nothing miss nothing
 
 
 def test_an_output_is_not_held_to_more_than_the_take_it_comes_from():

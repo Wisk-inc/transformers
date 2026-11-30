@@ -5,9 +5,9 @@
 # private repo, then checks the machine before anything long starts: the GPU does the work (a bf16 step, the
 # transforms, the batch augmentation, the pitch tracker), the pretrained parts are fetched and run, the disk has
 # room, the token reads the speech data and writes to the repo, the download sites answer, and every stage
-# runs for a few seconds on made-up voices, saves, resumes and converts a clip. If a check fails it stops there
-# and says what to do; nothing is trained. Then: data, prepare, the content units, the teacher's pairs, the
-# singing model, eval, push.
+# runs for a few seconds on made-up voices, saves, resumes, converts a clip and scores it. If a check fails it
+# stops there and says what to do; nothing is trained. Then: data, prepare, the content units, the teacher's
+# pairs, the singing model, eval, push.
 #
 # With BACKEND = "pretrained" no codec is trained: the sound comes from BigVGAN v2 (NVIDIA, MIT) and the words
 # from HuBERT base (Meta, Apache-2.0), and every training hour goes to the singing model.
@@ -15,7 +15,8 @@
 # With TEACHER = True a published converter (SoulX-Singer-SVC, Soul AI Lab, Apache-2.0; 3.1 GB, fetched once)
 # first sings takes of the training singers in other training voices. Each pair is checked for pitch, words,
 # voice and consonants, the worst quarter is dropped, and the singing model learns conversion from the rest as
-# well as from recordings. If the converter cannot be fetched the run goes on without it.
+# well as from recordings. The pairs go to the private repo as they are made, so a later session on another
+# machine does not make them again. If the converter cannot be fetched the run goes on without it.
 #
 # While it trains: a checkpoint every 20 minutes and a backup of an earlier one, both pushed to the Hub in the
 # background and checked there; the averaged model is scored on singers it is not taught, the best is kept as
@@ -36,6 +37,7 @@ BACKEND = "pretrained"                      # "pretrained": published vocoder an
                                             # half of the hours). A run that has started keeps the one it began with
 TEACHER = True                              # True: about a twentieth of the hours (half an hour to two) go to making
                                             # pairs of one take in two voices with a published converter first
+                                            # (with BACKEND = "pretrained"; with "own" those hours go to training)
 HELIX = "2.8.0"
 
 import os

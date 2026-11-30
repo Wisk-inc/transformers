@@ -194,7 +194,8 @@ class Converter:
             pitch = pitch_errors(wave, f0, sample_rate, self.codec.config.frame_rate)
             n = min(wave.numel(), source.numel())
             kept = consonant_sharpness(wave[:n].cpu(), source[:n].float().cpu(), sample_rate)["ratio"]
-            return -2.0 * pitch["gross"] - pitch["rmse_cents"] / 200.0 + 0.3 * min(1.0, float(kept))
+            lost = 2.0 * pitch["gross"] + pitch["missing"]  # other notes, and notes that are not there
+            return -lost - pitch["rmse_cents"] / 200.0 + 0.3 * min(1.0, float(kept))
         except Exception:
             return 0.0
 
@@ -344,11 +345,12 @@ class Converter:
 def held_mask(f0_hz: torch.Tensor, frame_rate: float, seconds: float = 0.4, cents: float = 80.0) -> torch.Tensor:
     """Where a melody ``f0_hz (T,)`` holds a note: frames in a voiced run of ``seconds`` and more whose pitch,
     with its vibrato averaged out (the middle value over 150 ms), stays within ``cents`` of the run's middle."""
-    f0 = f0_hz.flatten().float()
+    device = f0_hz.device
+    f0 = f0_hz.flatten().float().cpu()  # a loop over the frames: on a GPU every step of it would be a wait
     voiced = f0 > 0
     out = torch.zeros_like(voiced)
     if int(voiced.sum()) < 3:
-        return out
+        return out.to(device)
     k = max(1, int(0.15 * frame_rate)) | 1
     log = 1200.0 * torch.log2(f0.clamp(min=1.0))
     padded = torch.nn.functional.pad(log[None, None], (k // 2, k // 2), mode="replicate")[0, 0]
@@ -367,7 +369,7 @@ def held_mask(f0_hz: torch.Tensor, frame_rate: float, seconds: float = 0.4, cent
             if i - start >= need:
                 out[start:i] = True
             start = None
-    return out
+    return out.to(device)
 
 
 def chunk_for(config) -> float:

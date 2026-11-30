@@ -142,29 +142,34 @@ def plan_for_reference(
 ) -> dict:
     """
     :func:`plan_key` for a reference whose pitch is ``reference_hz (T,)``. ``kind`` says what the reference is:
-    ``"spoken"``, ``"sung"``, or ``"auto"`` when that is not known. Not known, a reference whose pitch covers
-    more than :data:`SUNG_SPREAD` semitones is read as sung; any other is planned for both readings: where they
-    agree that is the plan, and where they differ the one that moves the melody less is taken (a move that was
-    not needed puts the tune in the wrong octave, and the listener hears that first), with a word on what the
-    other reading would have done. The plan carries the ``voice`` it was made for.
+    ``"spoken"``, ``"sung"``, or ``"auto"`` when that is not known. The plan carries the ``voice`` it was made
+    for.
+
+    Not known, a reference whose pitch covers more than :data:`SUNG_SPREAD` semitones is read as sung and any
+    other as spoken, and when the other reading would have moved the melody differently the report says so.
+    Speech and song cannot be told apart safely from the pitch (held notes and its spread were both tried: VocalSet's
+    singers read their words on nearly one note), so this is a guess, and it was chosen by counting. On 85 real
+    references (14 spoken, 71 sung) and four melodies, two of women and two of men, moved by whole octaves, the
+    plan was the one made when the kind is told for 49 of 56 spoken and 269 of 284 sung. The rule this replaced
+    planned both readings and took the smaller move: 35 of 56 and 279 of 284. It left a man's melody where it
+    was for a woman who was heard speaking, under her voice, and a reference is spoken more often than not.
     """
+    guessed = False
     if kind == "auto":
         voiced = reference_hz.flatten().float().cpu()
         voiced = _midi(voiced[voiced > 0])
-        if voiced.numel() >= 5 and float(voiced.quantile(0.95) - voiced.quantile(0.05)) > SUNG_SPREAD:
-            kind = "sung"
-    if kind != "auto":
-        voice = voice_range(reference_hz, kind)
-        return {**plan_key(melody_hz, voice, mode), "voice": voice}
-    plans = [{**plan_key(melody_hz, voice, mode), "voice": voice}
-             for voice in (voice_range(reference_hz, "spoken"), voice_range(reference_hz, "sung"))]  # fmt: skip
-    spoken, sung = plans
-    if spoken["semitones"] == sung["semitones"]:
-        return spoken
-    taken, other = sorted(plans, key=lambda plan: (abs(plan["semitones"]), plan["after"]["cost"]))
-    how = (f"{taken['how']}. It was not said whether the reference is spoken or sung; read as "
-           f"{other['voice']['kind']} the melody would have moved {other['semitones']:+.0f} semitones")  # fmt: skip
-    return {**taken, "how": how}
+        spread = float(voiced.quantile(0.95) - voiced.quantile(0.05)) if voiced.numel() >= 5 else 0.0
+        kind, guessed = ("sung" if spread > SUNG_SPREAD else "spoken"), True
+    voice = voice_range(reference_hz, kind)
+    plan = {**plan_key(melody_hz, voice, mode), "voice": voice}
+    if guessed and voice["known"]:
+        other = "spoken" if kind == "sung" else "sung"
+        else_ = plan_key(melody_hz, voice_range(reference_hz, other), mode)["semitones"]
+        if else_ != plan["semitones"]:
+            plan["how"] += (f". It was not said whether the reference is spoken or sung. Its pitch covers "
+                            f"{spread:.0f} semitones, so it was read as {kind}; read as {other} the melody would "
+                            f"have moved {else_:+.0f} semitones")  # fmt: skip
+    return plan
 
 
 def moved(f0_hz: torch.Tensor, semitones: float) -> torch.Tensor:

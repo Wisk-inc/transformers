@@ -1056,3 +1056,365 @@ new signals teach; it says nothing about how good a full model gets.
 
 Not tested: anything on a GPU. And nothing here says how good a trained model is. A vocoder trained at scale
 removes one way for the run to fail; it does not add singing data. The honest limits of section 16.8 stand.
+
+## 18. The hard kinds of singing, and voices far apart (2.8)
+
+2.7 ended on a warning: the model may still slip on belting, rapid runs and heavy vibrato. That was a guess.
+For 2.8 the slips were looked for on real takes before anything was changed: 47 takes from VocalSet of the
+kinds that are hard (belting, vibrato, trills, trillo, fast runs loud and soft, messa di voce, straight tones),
+each sent through the pitch tracker, the vocoder, the content units and the gates as a perfect model would
+send it. Two requests came on the way: a published converter as a teacher, and a conversion between voices
+that are far apart, a soprano's song in a low man's voice shown by four seconds of speech, with harmonies
+stacked under the lead. At the end the whole program was run on the CPU with the published weights
+themselves, and that run found more (18.7).
+
+### 18.1 What was found
+
+| where | what was wrong | how it showed |
+|---|---|---|
+| pitch tracker | the frame was centred, and not the stretch it compares | the pitch reported was 9 ms old: a vibrato of 200 cents at 7.5 Hz read 58 cents wrong, a run a frame late |
+| pitch tracker | a period was taken as soon as its dip was deep enough | a voice with one strong harmonic read an octave or a twelfth up for whole notes: a man's scale on "u" in a fifth of its frames |
+| pitch tracker | nothing above 1100 Hz; each frame chose alone | every frame of a held 1400 Hz wrong; octave slips on breathy notes and under a second voice |
+| gates | the buzz detector read folded pitch as frame-rate buzz | a faithful copy of 6 of 47 real takes refused; 14 takes of men not measured at all |
+| gates | a note counted as held when two neighbouring frames agreed, under a window eight frames long | fast runs and trills read as flicker |
+| gates | an output was excused only when the reference failed outright | a copy 0.5 dB on the wrong side of a line refused (4 takes) |
+| gates | the pitch gate compared the frames in which both the sound and the melody have a pitch | a sound that has lost its pitch altogether had no frame to be wrong in, and passed |
+| model inputs | technique, accent and quality are given with every training clip, and were left out by conversion, by evaluation and by the score that picks `best.pt` | the model ran with two of its inputs missing whenever it was used |
+| lesson in another voice | a rendition was kept when enough of its content codes were the clip's own | the codes know the singer (18.4): the renditions kept were the ones whose voice had not changed |
+| range | a melody out of the reference's range was squeezed towards its middle; the range was read from the reference's own pitch | another tune; and a spoken reference gave a range a fifth wide at the bottom of the voice |
+| noise stream | it measures the breath of the vocal it is given | an airy singer converted into any voice came out airy |
+| training data | VocalSet's spoken takes (each singer reads the words of the songs) were prepared and drawn as singing | speech taught as song; the one recording of a voice speaking beside the same voice singing was not used for that |
+| evaluation | it took the first fifty held-out clips in the order of the files | one singer's arpeggios; a slip on a belt or a fast run never reached the numbers |
+| evaluation | it scored what the fail-safe loop hands over, and the loop hands back the take when the model fails its gates | a model trained for 35 steps read as perfect: pitch 0 cents, every clip passed |
+| rehearsal | a stage whose one step was skipped read as a stage that cannot train; the evaluation was not rehearsed | a healthy machine failed the check one time in many; an error in the last stage would have shown after the last hour |
+
+### 18.2 The pitch tracker
+
+YIN compares a stretch of the sound with the stretch one period later. The frame was centred on its 40 ms of
+samples, but what is compared lies in the first `20 ms + period` of them, so the value belonged to a moment
+before the frame's middle: about 9 ms for a soprano. The tracker (`helix_lm/audio/yin.py`) now works in three
+steps:
+
+1. YIN as before, with frames timed for a middle pitch, keeping the five deepest dips of every frame;
+2. one dip is picked for each frame along the whole clip at once (below);
+3. the period is measured again around the chosen one, on about three periods centred on the frame's own time.
+
+**Which dip.** A sound that repeats every T also repeats every 2T, so a dip is never alone, and YIN's rule is to
+take the shortest period whose dip is deep enough. That rule fails on a voice with one strong harmonic. A man
+singing "u" has the vowel's resonance on his second harmonic; a belt has it there by design. Half the period
+then explains nearly all of the sound, its dip is under the threshold, and the note is read an octave up. On
+VocalSet this is not rare: a man's scale on "u" (`m4_scales_straight_u`) was read an octave up in 124 of 580
+voiced frames, a trill on "o" at each of its upper notes, where the fundamental is 30 dB under the second
+harmonic. What tells the two periods apart is what the shorter one leaves unexplained: the other harmonics are
+still there, 15 to 20 dB down, and its dip is that much shallower than the dip at the true period. A period
+that is merely twice too long fits no better than the right one. So the path's cost for a dip is
+
+* what it lacks in depth;
+* six times whatever it is shallower by than the deepest dip of the frame, past a small allowance (0.02, more
+  in a breathy frame, where dips differ by chance);
+* a little for being longer than the frame's shortest candidate, so that between two periods that fit alike
+  the shorter one is taken, and a leap up an octave is followed at once;
+* 0.4 when nothing sounds at its own frequency (40 dB under the frame's loudest partial). The common period
+  of two voices a third apart is such a dip: neither voice sings there.
+
+Moving is free up to three semitones a frame and costs by the octave after that. This is a Viterbi path. It
+is found without a loop over the frames, by two running min-plus products, so it costs a few dozen tensor
+operations whatever the clip's length. Dips above the old ceiling (1100 Hz, up to 2100 Hz now) count only
+when they are nearly perfect.
+
+On voices whose pitch is known exactly (harmonic voices at 93.75 frames a second; the fine error is over
+frames within three semitones, "far" is the share of frames further off):
+
+| case | 2.7 | 2.8 |
+|---|---|---|
+| vibrato of 200 cents at 7.5 Hz, on 440 Hz | 57.7 cents | 3.4 cents |
+| vibrato of 300 cents at 8 Hz, on 700 Hz | 96.1 cents | 2.7 cents |
+| a run, a note every 45 ms, from 330 Hz | 49.9 cents | 3.5 cents |
+| a held 1400 Hz | every frame far | 2.3 cents, none far |
+| a belt at 300 Hz, odd harmonics at 0.3 of the even ones | 77.6 % far | none far |
+| the same at 0.2 | every frame far | none far |
+| a man on "u" at 220 Hz (fundamental 15 dB under the second harmonic) | 99.6 % far | none far |
+| the same with the fundamental 23 dB down | every frame far | none far |
+| a low voice with its third harmonic strongest (the others 16 dB and more down) | every frame far | none far |
+| a breathy 180 Hz | 40.4 % far | none far |
+| octave leaps every 120 ms | 6.7 % far | none far |
+| a third above the lead, 6 dB under it | 79.7 % far | none far |
+| a fifth above the lead, 6 dB under it (lead at 262 Hz) | 79.7 % far | 0.4 % far |
+| mean share of frames far off, 112 cases | 33.5 % | 9.6 % |
+
+Against a tracker from outside: SoulX-Singer ships the pitch its own neural tracker (RMVPE) gave for a sung
+example. On that clip the new tracker is 7.3 cents away with voicing agreeing in 98.7 % of frames. The old
+one was 18.7 cents away on the same time grid, and 5.9 cents on a grid half a frame later: the timing error,
+seen from outside.
+
+What it still gets wrong, and what it gave up:
+
+* a second voice as loud as the lead (3 dB under it: 78 % far for a third). Which voice is the lead is then
+  no longer in the signal;
+* a fifth above a lead at 392 Hz from 6 dB under (29.5 % far);
+* a voice an octave **below** the lead. One voice with a strong second harmonic and two voices an octave
+  apart are the same sound. 2.7 read the upper one until the lower was 6 dB under it; 2.8 reads the lower
+  one from 10 dB under (at 16 dB under, the lead). That is the price of reading belts and men's voices
+  right, and it was taken because those are what the model is trained on;
+* a harmonic so strong that the rest is 1 % of the sound (odd harmonics at 0.12 of the even ones on 300 Hz;
+  a third harmonic 22 dB over everything else): read at the harmonic, which is also what is heard;
+* it costs three to four times what the old tracker did (0.65 s against 0.18 s for eight clips of 12 s on
+  four CPU cores).
+
+A manifest written by the old tracker has its clips' pitch measured again by the prepare stage.
+
+### 18.3 The gates, again
+
+**Buzz.** The detector took the envelope's spectrum at the frame rate. At 93.75 frames a second that is a
+baritone's pitch, and the envelope was sampled at 1 kHz, so the harmonics of any voice folded onto it. It now
+lays the frames on top of each other: a mark a model leaves in every frame (a dip at the edge, a step where
+two meet) stays, and everything else averages out. The measure is that pattern against the pattern of the same
+frames each slid by a different amount, in dB, for the level and for the sample-to-sample jump. Frames whose
+pitch is locked to the frame rate (within 6 % of a whole or half multiple) are left out. On the 71 real takes:
+the takes read at most 4.5 dB and their copies through the vocoder at most 3.6 dB, against a limit of 8; a
+level pattern of 2 dB planted in every frame is caught on 61 of the 66 takes that can be measured, one of 3 dB
+on 64, one of 1 dB on 32.
+
+**Coherence.** A note is held when its pitch stays within a quarter tone for as long as the analysis window
+reaches (85 ms, eight frames), not when its two neighbours agree.
+
+**No worse than the take.** An output is excused by a detector when it is no worse than the reference by that
+detector's own measure, whether or not the reference itself fails. (A trillo may have twice the take's clicks:
+its re-articulations read as clicks, and a copy has one more or one fewer.)
+
+**A pitch that is not there.** The pitch gate measured the error over the frames in which the output and the
+melody both have a pitch. An output that is noise where a note was asked for has no such frame, so its error
+was 0 cents and it passed. The gate now also counts the share of the frames asked to have a pitch in which
+the output has none, and fails over 30 % (`Gates.max_f0_missing`); the best of three tries counts it too.
+
+A perfect model now passes the gates on 71 of 71 real takes. In 2.7 it passed 62.
+
+### 18.4 A teacher: the same take in two voices
+
+The singing model learns to convert from recordings in which the voice it hears and the voice it is asked for
+are the same singer. It never sees a take in one voice next to the same take in another, because no open set
+has that. A converter that already works can make it.
+
+**The converter.** SoulX-Singer-SVC (`Soul-AILab/SoulX-Singer`, `model-svc.pt`, Apache-2.0): the encoder of
+Whisper base for the words, 361 pitch steps of 20 cents, a flow transformer of 22 layers that draws a mel
+spectrogram in 32 steps after the voice prompt's own, and a Vocos vocoder, at 24 kHz. That is the rate of
+this run's vocoder, so its output has no dead band above 12 kHz that the rest of the training audio would
+not have. Its own code pins PyTorch 2.2.0 and `transformers` 4.41.2 and would replace the machine's PyTorch.
+So its conversion path is written into this package (`helix_lm/audio/teacher.py`) against the released
+files, and was run against the original code in an environment with the original's pinned versions, on the
+same inputs and the same noise:
+
+| part | largest difference |
+|---|---|
+| the sound brought to 16 kHz | 0.0000002 |
+| Whisper's features | 0.00003 |
+| Whisper's encoder | 0.0004, of values up to 20 |
+| the prompt's spectrogram | 0 |
+| the pitch steps | equal |
+| one pass of the transformer | 0.000006 |
+| the vocoder | 0.000004 |
+| a whole conversion, 32 steps, guidance 3 | 0.00007 (90.9 dB under the sound) |
+
+**The stage** (`--teacher-hours`, between the units and training; `TEACHER = True` in the cell gives it a
+twentieth of the hours, between half an hour and two). `helix_lm/music/distill.py` plans who sings whom: takes
+of the hard kinds first, each take once before any twice; 35 % of the voices shown by speech; half of the
+sung voices at least five semitones from the take's own register; never a singer with themselves, and never
+a singer the model is scored or benchmarked on. The melody is moved for each voice as a conversion in use
+moves it (18.5). Every rendition is judged:
+
+* its **pitch** against the take's melody moved by the same interval: at most 10 % of voiced frames more than
+  three semitones off, and 50 cents on the rest (the fail-safe loop's own limits), at the lag where the two
+  melodies line up (below);
+* its **words**: how the content model's features move, against the same slid by a second (below);
+* its **voice**: nearer to the voice shown than to the take's, by the long-run shape of the spectrum;
+* its **onsets**, its level, clipping.
+
+What misses a limit is dropped, and of all the pairs the worst quarter by merit (`--teacher-drop`). The stage
+has hours of its own and is never a reason for the run to stop: if the converter cannot be fetched or fails,
+the stage says so and training goes on with the pairs it has, or without.
+
+**From one machine to the next.** A run is several sessions, each on a new machine. The renditions go to the
+Hub as they are made, 2,000 to a tar, with their list and the hours the stage has spent, and the next machine
+pulls them: the stage's hours are spent once. They go to a private repo only. A rendition is a real person's
+voice singing what that person never sang; it is there to train on. With `--public` they stay on the machine
+and are made again on the next.
+
+**Two lessons from a pair.** Forward: the real take is heard, the other voice is shown, and the rendition is
+asked for. Reverse: the rendition is heard, another clip of the take's own singer is shown, and the real take
+is asked for. The reverse lesson asks for a recording, so the converter's mistakes are in the input, where
+they do no more harm than a rough microphone. 40 % of the conversion batches are pairs (`--distill-share`),
+which is 24 % of all batches, and a pair that may be used forward is, half of the time. So the converter's
+rendition is the target in about 8 % of the batches, and a recording in all the others.
+
+**What the real converter did here**, on four CPU cores (44 s for 5 s of sound at 32 steps). Four pairs
+chosen by hand, then eight that the stage planned itself in the run of 18.7:
+
+| take, and the voice shown | moved | far off | fine error | voiced as the take | onsets kept |
+|---|---|---|---|---|---|
+| a woman's belt, a man singing | -12 | 0 % | 40 cents | 96 % | 0.62 |
+| a man's fast run, a woman singing | +6 | 0 % | 27 cents | 97 % | 0.82 |
+| a woman's vibrato, a man speaking | -12 | 12 % | 18 cents | 99 % | 0.75 |
+| a trill, another woman speaking | 0 | 0 % | 28 cents | 99 % | 0.87 |
+
+It follows a belt, a run, a vibrato and a trill. The third is over the limit for frames far off and would be
+dropped.
+
+**Its notes are right and a little early or late.** In the run of 18.7 half of the first eight renditions
+failed on pitch, both fast runs among them, at 62 and 66 cents. Measured in steps of 2.7 ms, their melodies
+were the take's: 8 to 16 ms early in five of the eight, 8 and 13 ms late in two, on time in one, while the
+onsets stayed within 5 ms in six. The converter works in frames of 20 ms. Frame against frame, a fast run
+was out of tune by its timing, and the takes the pairs are made for were the ones turned away. The judge now
+compares the notes at the one lag, within 21 ms either way, at which the two melodies agree best
+(`distill.melody_kept`). A rendition that is flat or sharp gains nothing from a lag. The two runs then read
+34 and 25 cents, and seven of the eight renditions are within every limit. The eighth has its note's first
+two harmonics 23 to 34 dB under the third for a tenth of its frames: a note heard a twelfth up, and rightly
+dropped. For training the lag does no harm: the pitch a lesson is given is measured on the sound it asks
+for.
+
+**The content codes know the singer.** On those pairs 3 to 8 % of the frames kept their content code, where
+the same take played 12 % faster keeps 40 to 70 %. With fewer units it is the same (32 units: 20 to 52 %
+against 68 to 88 %). The codes of a sung vowel say who sings it and how high. Two things follow. The words of
+a rendition cannot be checked by its codes, so they are checked by how the content features move: with each
+clip's mean taken off, take and rendition point the same way frame by frame (0.29 to 0.50) and not when one
+is slid by a second (0.00 to 0.16). And the lesson in another voice of 2.7, which kept a rendition when
+enough of its codes were the clip's own, kept the wrong ones. It uses the same measure now. This is also the
+case for the pairs: they are the only lesson in which the codes come from one real voice and the target is in
+another.
+
+**No judge here knows a singer by their speech.** 14 singers of VocalSet both sang and read their words. From
+a sung take, the long-run spectrum puts the singer's own spoken take first in 20 % of 55 takes (chance: 7 %),
+and gets the sex right in 96 %. A published speaker model (ECAPA-TDNN, `speechbrain/spkrec-ecapa-voxceleb`,
+Apache-2.0, written into `helix_lm/audio/voiceprint.py` and equal to SpeechBrain's own to one part in half a
+million) does the same 20 %, and 82 % for the sex; between two stretches of speech it is right every time. So
+the voice check catches a rendition that stayed in the old voice across a man and a woman, and little more,
+and a pair whose voice was shown by speech teaches in the reverse direction only, where nothing depends on it.
+
+### 18.5 A conversion between voices far apart
+
+**The key** (`helix_lm/music/key.py`). A voice shown by speech sings from three semitones under the middle
+pitch of the speech to sixteen over; a voice shown by singing sings where it sang, never taken narrower than
+an octave and a half. The melody is moved by the interval that leaves the least of it outside that range, a
+note under the range counting three times a note over it. `--key octave` (the default for a song) moves by
+whole octaves, so the tune stays in the key of the accompaniment; `--key free` by any interval, the
+accompaniment moved with it by a phase vocoder; a number is taken as asked; `none` moves nothing. Nothing is
+squeezed: what is still out of reach is sung as written, and the report says how much of it. On 14 real spoken
+voices and a woman's belted arpeggio (259 to 558 Hz): every woman's voice sings it where it is, every man's an
+octave down.
+
+Whether a reference is speech or song cannot be read from it safely. Its pitch range was tried, and held
+notes (VocalSet's singers read their words on nearly one note), and how the spectrum moves: the best of them
+is wrong on one clip in twenty. So `--reference-kind spoken|sung` says it. Left at `auto`, a reference whose
+pitch covers more than nine and a half semitones is read as sung and any other as spoken, and the report says
+so when the other reading would have moved the melody differently. That rule was chosen by counting, on 85
+real references (14 spoken, 71 sung) and four melodies, two of women and two of men, moved by whole octaves:
+the plan was the one made when the kind is told for 49 of 56 spoken and 269 of 284 sung. The rule first
+written for 2.8 planned both readings and took the smaller move: 35 of 56 and 279 of 284. It left a man's
+melody where it was for a woman who was heard speaking, under her voice. A reference is spoken more often
+than not, so the miss was moved to where it is rarer. Say what the reference is, when it is known.
+
+**A held note in a voice shown by speech.** A few seconds of speech have no note in them, and the model has
+to hold one in that voice. The lesson for it needs the same person speaking and singing, and VocalSet has
+that: each singer reads the words of the songs. Those takes now count as speech wherever they are used, and
+for a quarter of a singer's sung clips (`--spoken-prompt`) the voice shown is that singer's own spoken take.
+It is a small lesson, from the singers the set has, and the only one of its kind that is a recording on both
+sides.
+
+**Breath from the new voice.** The noise stream's four measurements are moved, on voiced frames, by the
+distance between the middle values of the reference and of the whole vocal: how breathy or rough the result
+is comes from the voice asked for, and the vocal keeps the say in what changes from frame to frame. Unvoiced
+frames, where the consonants are, stay as measured. Training does the same in the pair lessons.
+
+**The lead out of a stack.** A stereo song has its vocal stem split (`helix_lm/music/lead.py`): what both
+channels agree on is the lead, and what is spread around it (harmonies, doubles) is given back apart, to be
+laid under the new lead as it is (`--backing keep`), left out (`drop`), or sung in the new voice side by side
+(`convert`). On a lead with a voice hard left and another hard right, 6 dB under it: the lead keeps all but
+2 dB of itself, and the sides are 13 dB and 42 dB down. Harmonies left in the middle stay with the lead; for
+those the tracker holds its line (18.2), and 15 % of the conversion batches in training hear a second voice
+under the lead (the clip itself a third to a fifth away, or another clip) and are still asked for the lead
+alone.
+
+**The best of three tries** is now also judged on its held notes alone (where a voice shown by a few seconds
+of speech drifts back to a voice like any other, and a mean over the chunk hides it), on its pitch, and on
+its onsets.
+
+### 18.6 Training and scoring for the hard kinds
+
+A frame counts more where the pitch moves fast (a semitone a frame counts half again) and where it sits high
+(from 500 Hz, an octave above counts half again), as loud frames without pitch already did. Clips of the hard
+kinds are drawn twice as often as other sung clips, inside the share that singing has. Half of the technique
+labels are left out, since a conversion in use has none: "plain" has to cover a belt.
+
+The evaluation takes its clips in turn from every kind of singing and every held-out singer, and reports
+belting, vibrato, trills, fast runs and swells apart (`by_kind` in `eval/summary.json`, a line each in the
+log). A mean over all clips hid the few that are hard.
+
+It also reports the model's own singing. The fail-safe loop never hands over a sound that fails its gates:
+at the last rung it hands back the take unchanged. That is right for a conversion and wrong as a score, since
+the numbers are then the take's own. Each kind's line now says on how many clips the model passed the gates
+by itself, the pitch error, the frames far off and the onsets kept of what it sang in its last try, and on
+how many clips the take was handed back. So whether a trained model slips on a belt is a number in its own
+run.
+
+### 18.7 The run with the published weights, and what was not tested
+
+Everything above was first tested on small stand-ins. Then the whole program was run on the CPU with the
+published parts themselves (BigVGAN v2, HuBERT base, SoulX-Singer-SVC and Whisper base): 71 sung takes of the
+hard kinds from 20 VocalSet singers, seven of those singers' own spoken takes, seven more spoken takes as a
+speech set, a model of two million weights. The check and its rehearsal, the prepare stage, 493 content units
+from 19,734 feature vectors, the teacher's stage (eight pairs at 32 steps in seven and a half minutes), four
+minutes of training on recordings and pairs, the evaluation by kind and a song with a stack of voices
+converted to a voice shown by four seconds of speech. It found what stand-ins could not:
+
+* **The rehearsal made no pairs.** The converter took longer to load than the rehearsal's seconds, so the
+  stage ended with nothing and the lessons on pairs were not rehearsed. A stage of the rehearsal now takes its
+  steps, and the teacher makes its few pairs, whatever the seconds are. The same rule ends a failure that
+  came up once in a test run: a stage's only step was skipped for a loss that is not a number, and the stage
+  read as one that cannot train.
+* **The judge turned fast runs away** (18.4): right notes, 8 to 16 ms off.
+* **The tracker read a man's "u" an octave up** (18.2), and one rendition a twelfth up.
+* **A good rendition was dropped as clipped.** The converter does not hold its sound under full scale: one
+  rendition came out 1.8 times as loud as its take. A rendition is brought under full scale before it is
+  judged and written.
+* **A pair named its files by where they were** on the machine that made it, and the pairs stayed on that
+  machine: on the next one every lesson on pairs would have failed to find its take, after the stage had
+  spent its hours a second time. Pairs carry names now, and go to the Hub.
+
+* **The evaluation scored the take.** After 35 steps the model sings noise, and the evaluation read pitch
+  0 cents, voice 1.0, every clip passed: the fail-safe loop had handed back the take on all six clips, and
+  the take was what was measured (18.6). Behind it was the pitch gate's hole (18.3).
+* **A stop was answered late.** The run was stopped here during the benchmark, which does not look at the
+  stop flag: it went on for minutes. A stop now ends the benchmark at its next line.
+
+With all but the last two in, the stage made eight pairs again, six within every limit (the seventh is the
+clipped one, the eighth the one heard a twelfth up), and kept five: three taught in both directions and two,
+whose voice was shown by speech, in one. Judged again with their level under full scale, seven are within
+every limit and six are kept. The corrected tracker changed three of the plans on the way: a woman's fast run
+for a man's voice was left where it was before and goes an octave down now, because his voice is no longer
+read an octave too high. Training ran its lessons: in 35 steps, 22 on conversion, 10 of them on the pairs
+with 8 clips asked for the converter's rendition, one with a second voice under the lead, one clip heard in
+another voice, and the singers' own spoken takes shown for a quarter of their sung clips. The score on
+held-out singers moved from 1.8769 to 1.8733. The evaluation took six clips from five kinds and said of each
+that the model's own singing passed its gates on none of them and that the take was handed back, which is
+the truth about a model of 35 steps. The song (a woman's belted line in the middle, a second woman's take
+spread to the sides, chords under them, and a man's four seconds of speech as the voice) came back in 29
+seconds with this in its report: separated; the lead taken from the middle, 6 % of the vocals' power spread
+around it and kept as it is; the melody moved an octave down for a voice that, read from speech, sings 81 to
+244 Hz, 16 % of it still above that by up to three semitones; breath and roughness set to the new voice's.
+
+That shows every part runs on real sound and says what it did. It says nothing about what a trained model
+is worth.
+
+Not tested:
+
+* anything on a GPU. The teacher runs in half precision there; the same kind of casts were made on the CPU
+  on a small model, and the sound stayed what it was;
+* how fast the teacher is on a B300. On four CPU cores it made 65 pairs an hour, so the number of pairs a
+  run gets is not known, and neither is the disk they take (the stage stops making pairs under 5 GB free);
+* the pairs' way to the Hub and back against the Hub itself. It was tested against a folder standing in for
+  the repo, and it sends each tar by the call the checkpoints go by;
+* whether the pairs make a better model. They are the one lesson with a real voice on one side and another
+  voice on the other, and the converter that makes them follows a belt, a run, a vibrato and a trill. That
+  is a reason to expect it, and no measurement of it;
+* a voice shown by speech in a rendition: no judge here can check it (18.4);
+* how good a trained model is. The honest limits of section 16.8 stand, and the evaluation now says where a
+  trained model slips, kind by kind.

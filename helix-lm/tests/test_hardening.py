@@ -237,6 +237,10 @@ def test_failsafe_loop_escalates_and_falls_back():
     assert torch.isfinite(wave2).all() and report2.rounds[1]["guidance"] > report2.rounds[0]["guidance"]
     assert any("sketch" in a or "transplant" in a for a in report2.applied), report2.applied
     assert any("source vocal" in a for a in report2.applied), "nothing that fails its gates ships as it is"
+    # what the model sang itself stays in the report when the take is handed back. An evaluation that reads only
+    # the final numbers scores the take as the model's singing (2.8: pitch 0 cents, 100 % passed, untrained)
+    assert report2.final.get("fallback") == "source" and not any(r["ok"] for r in report2.rounds)
+    assert {"f0_rmse_cents", "f0_gross", "f0_missing", "onsets", "failed"} <= set(report2.rounds[-1])
     # through the converter
     converter = Converter(model, codec, speaker, refiner=refiner, gates=gates)
     out, how = converter.convert(voice, f0, speaker(frames), sr, reference=reference)
