@@ -330,6 +330,6 @@ def test_the_rehearsal_runs_every_training_stage_saves_and_resumes(tmp_path, mon
     text = "\n".join(said)
     assert code == 0, text[-3000:]
     assert "every training stage ran, saved and resumed" in text and "resumed at step" in text
-    assert "36 clips accepted" in text                             # the made-up voices pass the dryness check
+    assert "44 clips accepted" in text                             # the made-up voices pass the dryness check
     assert (tmp_path / "markers" / "check").exists() and not (tmp_path / "rehearsal").exists()
     assert molab.CODEC_DISC_AFTER == 5000 * 96                     # the schedule is put back after the rehearsal

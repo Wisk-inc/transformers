@@ -152,7 +152,8 @@ def plan_for_reference(
     references (14 spoken, 71 sung) and four melodies, two of women and two of men, moved by whole octaves, the
     plan was the one made when the kind is told for 49 of 56 spoken and 269 of 284 sung. The rule this replaced
     planned both readings and took the smaller move: 35 of 56 and 279 of 284. It left a man's melody where it
-    was for a woman who was heard speaking, under her voice, and a reference is spoken more often than not.
+    was for a woman who was heard speaking, under her voice; and a voice shown by a few seconds of speech is
+    the use this was built for.
     """
     guessed = False
     if kind == "auto":

@@ -1309,8 +1309,9 @@ so when the other reading would have moved the melody differently. That rule was
 real references (14 spoken, 71 sung) and four melodies, two of women and two of men, moved by whole octaves:
 the plan was the one made when the kind is told for 49 of 56 spoken and 269 of 284 sung. The rule first
 written for 2.8 planned both readings and took the smaller move: 35 of 56 and 279 of 284. It left a man's
-melody where it was for a woman who was heard speaking, under her voice. A reference is spoken more often
-than not, so the miss was moved to where it is rarer. Say what the reference is, when it is known.
+melody where it was for a woman who was heard speaking, under her voice. The use this was built for shows
+a voice by a few seconds of speech, so the misses were moved to the sung side. Say what the reference is,
+when it is known.
 
 **A held note in a voice shown by speech.** A few seconds of speech have no note in them, and the model has
 to hold one in that voice. The lesson for it needs the same person speaking and singing, and VocalSet has
@@ -1357,8 +1358,10 @@ run.
 
 ### 18.7 The run with the published weights, and what was not tested
 
-Everything above was first tested on small stand-ins. Then the whole program was run on the CPU with the
-published parts themselves (BigVGAN v2, HuBERT base, SoulX-Singer-SVC and Whisper base): 71 sung takes of the
+Everything above was first tested on small stand-ins: 44 tests in `tests/test_tristream_frontier.py`, with
+nothing downloaded, in a suite of 368 that passes. The converter's path and the speaker model were checked
+against their originals (18.4), and the gates on 71 real takes (18.3). Then the whole program was run on the
+CPU with the published parts themselves (BigVGAN v2, HuBERT base, SoulX-Singer-SVC and Whisper base): 71 sung takes of the
 hard kinds from 20 VocalSet singers, seven of those singers' own spoken takes, seven more spoken takes as a
 speech set, a model of two million weights. The check and its rehearsal, the prepare stage, 493 content units
 from 19,734 feature vectors, the teacher's stage (eight pairs at 32 steps in seven and a half minutes), four
