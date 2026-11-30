@@ -39,7 +39,9 @@ def run(root: str | Path, size: str = "ts-765m", suite: str = "quick", hf_repo: 
     elif hf_repo and token:
         previous = pull_latest(hf_repo, token, root / "bench-previous")
     # outputs of older checkpoints are never scored again: only the current checkpoint's are kept on disk
-    keep = "tristream-" + checkpoint_tag(root / "codec" / "codec.pt", root / "runs" / size / "latest.pt")
+    from ..music.conversion import model_file
+
+    keep = "tristream-" + checkpoint_tag(root / "codec" / "codec.pt", model_file(root, size))  # as systems.py names it
     for stale in (out / "cache").glob("tristream-*") if (out / "cache").exists() else []:
         if stale.name != keep:
             shutil.rmtree(stale, ignore_errors=True)

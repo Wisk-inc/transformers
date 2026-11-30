@@ -30,7 +30,7 @@ import torch.nn.functional as F
 
 from ..audio.refiner import render_sketch, transient_transplant
 from ..audio.singing import estimate_f0
-from .artifacts import artifact_report, summarize_report
+from .artifacts import artifact_report, own_report, summarize_report
 from .effects import detect_glitches, limit, repair_glitches
 from .humanize import fine_from_frames
 
@@ -42,7 +42,8 @@ class Gates:
     max_steps: int = 64
     guidance: float = 1.5
     guidance_step: float = 0.5
-    max_f0_rmse_cents: float = 60.0
+    max_f0_rmse_cents: float = 60.0  # over the frames within 300 cents of the pitch asked for
+    max_f0_gross: float = 0.1  # the share of voiced frames that may be further off than that
     min_similarity: float | None = 0.6  # cosine to the reference voice; None skips the check
     min_similarity_gain: float = 0.0  # how much closer to the reference than to the source the output must be
     use_transplant: bool = True
@@ -70,15 +71,34 @@ class FailsafeReport:
         return "\n".join(lines)
 
 
-def f0_error_cents(wave: torch.Tensor, f0_hz: torch.Tensor, sample_rate: int, frame_rate: float) -> float:
+def pitch_errors(
+    wave: torch.Tensor, f0_hz: torch.Tensor, sample_rate: int, frame_rate: float, gross_cents: float = 300.0
+) -> dict:
+    """How far the pitch of ``wave`` is from the curve it was asked to follow: ``rmse_cents`` over the frames
+    within ``gross_cents`` of it, and ``gross``, the share of frames further off (both over the frames voiced in
+    both; ``frames`` is their count).
+
+    One number for both was the gate until 2.7, and it could not pass real singing. A pitch tracker slips an
+    octave on a frame or two of a breathy or creaky note, and one frame 1,200 cents off among 500 is an RMSE of
+    54 cents by itself. On 24 real VocalSet takes sent through the vocoder and back (what a perfect model would
+    produce), the plain RMSE was over the 60-cent gate on 12, with a median error of 2 to 7 cents on every one
+    of them; counted apart, the fine error was 5 to 22 cents and the slips 0 to 3 % of the frames."""
     est = estimate_f0(wave[None], sample_rate, frame_rate=frame_rate)[0]
     n = min(est.numel(), f0_hz.numel())
     est, ref = est[:n], f0_hz[:n]
     both = (est > 0) & (ref > 0)
     if both.sum() < 3:
-        return 0.0
+        return {"rmse_cents": 0.0, "gross": 0.0, "frames": int(both.sum())}
     cents = 1200 * torch.log2(est[both] / ref[both])
-    return float(cents.pow(2).mean().sqrt())
+    far = cents.abs() > gross_cents
+    near = cents[~far]
+    rmse = float(near.pow(2).mean().sqrt()) if near.numel() else 0.0
+    return {"rmse_cents": rmse, "gross": float(far.float().mean()), "frames": int(both.sum())}
+
+
+def f0_error_cents(wave: torch.Tensor, f0_hz: torch.Tensor, sample_rate: int, frame_rate: float) -> float:
+    """The fine pitch error of :func:`pitch_errors` (the frames within 300 cents)."""
+    return pitch_errors(wave, f0_hz, sample_rate, frame_rate)["rmse_cents"]
 
 
 def voice_similarity(codec, speaker_encoder, wave: torch.Tensor, reference: torch.Tensor) -> float:
@@ -146,6 +166,12 @@ def synthesize_with_gates(
     repair = None
     frames = None
     wave = None
+    # what the vocal being converted shows by the detectors that judge a sound on its own, measured once: an
+    # output is not held to more than the real take it comes from (artifacts.as_bad)
+    source_report = None
+    if source_wave is not None:
+        source_report = own_report(source_wave.to(device).float(), sample_rate, f0_hz, gates.frame_rate, fine,
+                                   gates.fine_rate)  # fmt: skip
 
     def render(frames_now: torch.Tensor) -> torch.Tensor:
         w = codec.decode_frames(frames_now)[0, 0]
@@ -164,9 +190,11 @@ def synthesize_with_gates(
             frame_rate=gates.frame_rate,
             f0_fine=fine,
             fine_rate=gates.fine_rate,
+            ref_report=source_report,
         )
-        rep["f0_rmse_cents"] = f0_error_cents(w, f0_hz, sample_rate, gates.frame_rate)
-        if rep["f0_rmse_cents"] > gates.max_f0_rmse_cents:
+        pitch = pitch_errors(w, f0_hz, sample_rate, gates.frame_rate)
+        rep["f0_rmse_cents"], rep["f0_gross"] = pitch["rmse_cents"], pitch["gross"]
+        if pitch["rmse_cents"] > gates.max_f0_rmse_cents or pitch["gross"] > gates.max_f0_gross:
             rep["failed"].append("pitch")
         if float(w.abs().max()) >= 4.0 or float(w.pow(2).mean()) < 1e-10:
             rep["failed"].append("level")  # blown up or silent

@@ -69,7 +69,7 @@ def checkpoint_tag(*paths: Path) -> str:
     """A short name for the exact checkpoint files: their sizes and times of change."""
     import hashlib
 
-    parts = [f"{p.stat().st_size}:{p.stat().st_mtime_ns}" for p in paths if p.exists()]
+    parts = [f"{p.stat().st_size}:{p.stat().st_mtime_ns}" for p in paths if p is not None and p.exists()]
     return hashlib.sha1("|".join(parts).encode()).hexdigest()[:10]
 
 

@@ -40,11 +40,31 @@ def amplitude_envelope(wave: torch.Tensor, sample_rate: int, hop_ms: float = 1.0
     return wave[..., :n].reshape(-1, hop).pow(2).mean(-1).sqrt()
 
 
-def frame_rate_buzz(wave: torch.Tensor, sample_rate: int, frame_rate: float = 25.0, limit_db: float = 8.0) -> dict:
-    """Peak of the envelope's modulation spectrum at the frame rate (and its double) above the floor, in dB."""
+def frame_rate_buzz(
+    wave: torch.Tensor,
+    sample_rate: int,
+    frame_rate: float = 25.0,
+    limit_db: float = 8.0,
+    f0_hz: torch.Tensor | None = None,
+) -> dict:
+    """Peak of the envelope's modulation spectrum at the frame rate (and its double) above the floor, in dB.
+
+    The envelope of a voice beats at its pitch and at multiples of it. At 25 frames a second no sung pitch
+    comes near the frame rate; at 93.75 a baritone does (94 Hz, and 188 Hz at the double), and his own pitch
+    then reads as buzz: 8 of 24 real VocalSet takes, all of them men, failed this detector as recordings. With
+    ``f0_hz`` given, a take whose pitch (or a multiple of it up to four) sits within 4 % of either frequency
+    for more than a twentieth of its voiced frames is not measured, because the two cannot be told apart."""
     env = amplitude_envelope(wave, sample_rate, 1.0)  # 1 kHz
     if env.numel() < 400:
         return {"buzz_db": 0.0, "ok": True}
+    if f0_hz is not None:
+        voiced = f0_hz[f0_hz > 0].float()
+        near = torch.zeros_like(voiced, dtype=torch.bool)
+        for target in (frame_rate, 2 * frame_rate):
+            for multiple in (1, 2, 3, 4):
+                near |= (voiced * multiple - target).abs() < 0.04 * target
+        if voiced.numel() and float(near.float().mean()) > 0.05:
+            return {"buzz_db": 0.0, "ok": True, "measured": False}
     k = 101
     trend = F.avg_pool1d(F.pad(env[None, None], (k // 2, k // 2), mode="replicate"), k, stride=1)[0, 0]
     detrended = (env - trend) * torch.hann_window(env.numel(), device=env.device)
@@ -404,6 +424,55 @@ def pre_echo_score(pred: torch.Tensor, ref: torch.Tensor, sample_rate: int, limi
     return {"pre_echo_db": excess, "onsets": int(where.numel()), "ok": excess < limit_db}
 
 
+#: the detectors that judge a sound on its own, with no recording to hold it against
+ON_ITS_OWN = ("glitches", "buzz", "coherence", "sync", "robotic")
+
+
+def own_report(
+    wave: torch.Tensor,
+    sample_rate: int,
+    f0_hz: torch.Tensor | None = None,
+    frame_rate: float = 25.0,
+    f0_fine: torch.Tensor | None = None,
+    fine_rate: float = 100.0,
+) -> dict:
+    """The detectors that need no reference (:data:`ON_ITS_OWN`), run on ``wave``."""
+    report: dict = {
+        "glitches": detect_glitches(wave, sample_rate),
+        "buzz": frame_rate_buzz(wave, sample_rate, frame_rate, f0_hz=f0_hz),
+    }
+    if f0_hz is not None:
+        report["coherence"] = harmonic_coherence(wave, f0_hz, sample_rate, frame_rate)
+        report["sync"] = sync_lag(f0_hz, wave, sample_rate, frame_rate)
+    if f0_fine is not None:
+        report["robotic"] = robotic_score(f0_fine, fine_rate)
+    elif f0_hz is not None:
+        report["robotic"] = robotic_score(f0_hz, frame_rate)
+    return report
+
+
+def as_bad(name: str, mine: dict, theirs: dict | None) -> bool:
+    """True when the reference recording fails detector ``name`` too, and the output is no worse than it by
+    that detector's own measure (with a little room). A lip trill is not coherent, a straight tone has no
+    vibrato, a hard consonant can read as a click: a real take of the same performance shows it, and an
+    output that shows the same is that performance, not a fault."""
+    if not theirs or theirs.get("ok", True):
+        return False
+    if name == "glitches":
+        count = lambda r: r["clicks"].numel() + r["dropouts"].numel()  # noqa: E731
+        return (count(mine) <= count(theirs) and mine["clipped_fraction"] <= max(theirs["clipped_fraction"], 1e-4)
+                and abs(mine["dc_offset"]) <= max(abs(theirs["dc_offset"]), 0.02))  # fmt: skip
+    if name == "buzz":
+        return mine["buzz_db"] <= theirs["buzz_db"] + 3.0
+    if name == "coherence":
+        return mine["hnr_db"] >= theirs["hnr_db"] - 3.0 and mine["flicker_db"] <= theirs["flicker_db"] + 1.0
+    if name == "sync":
+        return abs(mine["lag_ms"]) <= abs(theirs["lag_ms"]) + 10.0
+    if name == "robotic":
+        return mine["score"] <= theirs["score"] + 0.05
+    return False
+
+
 def artifact_report(
     pred: torch.Tensor,
     sample_rate: int,
@@ -412,25 +481,33 @@ def artifact_report(
     frame_rate: float = 25.0,
     f0_fine: torch.Tensor | None = None,
     fine_rate: float = 100.0,
+    ref_report: dict | None = None,
 ) -> dict:
-    """Every detector that applies, a ``failed`` list and an overall ``ok``."""
-    report: dict = {
-        "glitches": detect_glitches(pred, sample_rate),
-        "buzz": frame_rate_buzz(pred, sample_rate, frame_rate),
-    }
-    if f0_hz is not None:
-        report["coherence"] = harmonic_coherence(pred, f0_hz, sample_rate, frame_rate)
-        report["sync"] = sync_lag(f0_hz, pred, sample_rate, frame_rate)
-    if f0_fine is not None:
-        report["robotic"] = robotic_score(f0_fine, fine_rate)
-    elif f0_hz is not None:
-        report["robotic"] = robotic_score(f0_hz, frame_rate)
+    """Every detector that applies, a ``failed`` list and an overall ``ok``.
+
+    With a reference recording (``ref``: in a conversion, the vocal that is being converted), a detector of
+    :data:`ON_ITS_OWN` that the reference fails as badly is not held against the output (:func:`as_bad`); the
+    names of those are in ``excused``. Measured on 24 real VocalSet takes in 2.7: the takes themselves failed
+    one of these detectors in about one of eight cases (lip trills, straight tones, hard onsets), and so did a
+    faithful copy of them. Until then such a take could never pass, however well it was sung. ``ref_report``
+    is ``own_report`` of the reference, for a caller that listens many times to outputs of one reference."""
+    report = own_report(pred, sample_rate, f0_hz, frame_rate, f0_fine, fine_rate)
+    excused = []
     if ref is not None:
         report["hf"] = hf_character(pred, ref, sample_rate)
         report["consonants"] = consonant_sharpness(pred, ref, sample_rate)
         report["pre_echo"] = pre_echo_score(pred, ref, sample_rate)
         if sample_rate >= 44100:
             report["air"] = air_report(pred, ref, sample_rate)
+        theirs = ref_report
+        if theirs is None:
+            theirs = own_report(ref, sample_rate, f0_hz, frame_rate, f0_fine, fine_rate)
+        for name in ON_ITS_OWN:
+            mine = report.get(name)
+            if isinstance(mine, dict) and not mine.get("ok", True) and as_bad(name, mine, theirs.get(name)):
+                report[name] = {**mine, "ok": True, "excused": True}
+                excused.append(name)
+    report["excused"] = excused
     failed = [name for name, value in report.items() if isinstance(value, dict) and not value.get("ok", True)]
     report["failed"] = failed
     report["ok"] = not failed

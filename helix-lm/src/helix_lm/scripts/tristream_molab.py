@@ -1,7 +1,8 @@
 # Copyright 2026 Nathan. Licensed under the Apache License, Version 2.0.
 """
 TriStream-2 on one large GPU (written for an RTX PRO 6000 Blackwell, checked for a B300 in 2.6.1): the whole
-program as one script for a notebook.
+program as one script for a notebook. From 2.7 it can take its frames, content codes and sound from published
+models (``--backend pretrained``: BigVGAN v2 and HuBERT base), and then trains nothing but the singing model.
 
 In a notebook cell:
 
@@ -28,10 +29,12 @@ What the stages do and how long they take on this GPU (estimates; the log prints
 |         | ``--include-research`` and only for evaluation                                        |             |
 | prepare | separation (HT-Demucs, MIT) for mixtures, F0, beats/key/sections, breath, dryness,     | ~1 day      |
 |         | tags, singer-disjoint split, codec frames                                              | per 5k h    |
-| codec   | the 25 Hz split-RVQ codec on the audio pool (or ``--codec-hours 0`` to skip and use a  | ~12 days    |
-|         | pretrained open codec where its licence allows)                                       |             |
-| train   | TriStream-2 765M with Muon, bf16, speech first then singing, singer-disjoint validation| ~7-10 days  |
-|         | per 15B frames; checkpoints every 20 min with a backup, pushed and checked on the Hub  |             |
+| codec   | own backend: the 25 Hz split-RVQ codec on the audio pool, then the ``refiner`` stage.  | ~12 days,   |
+|         | Pretrained backend: nothing is trained; the content units are fitted (k-means over     | or minutes  |
+|         | HuBERT features of the prepared audio) and saved with the vocoder as the codec file    |             |
+| train   | TriStream-2 765M with Muon, bf16, speech first then singing; the averaged model is     | ~7-10 days  |
+|         | scored on held-out singers and the best kept (``best.pt``); checkpoints every 20 min   | per 15B     |
+|         | with a backup, pushed and checked on the Hub                                           | frames      |
 | eval    | F0 RMSE/FFE, speaker similarity, breath/technique agreement, glitch rate, bleed, the   | hours       |
 |         | critic's score of plans; SingMOS-Pro when installed                                   |             |
 | swap    | the demo: a song + a reference voice -> the song in that voice, with the report        | minutes     |
@@ -921,6 +924,26 @@ def model_card(root: Path, args) -> str:
     import helix_lm
 
     restricted = [f for f in NONCOMMERCIAL_FOLDERS if f in data.get("sources", [])]
+    pretrained = checkpoint_meta(root / "codec" / "codec.pt").get("backend") == "pretrained"
+    made_of = (
+        [
+            "## What is inside",
+            "",
+            "Frames are a 100-band log-mel spectrogram at 93.75 a second. `checkpoints/codec/codec.pt` holds the",
+            "parts that were not trained here, with the content units fitted on this run's audio:",
+            "",
+            "* the vocoder: [BigVGAN v2](https://huggingface.co/nvidia/bigvgan_v2_24khz_100band_256x), 24 kHz,",
+            "  100 bands (Copyright (c) 2024 NVIDIA CORPORATION, MIT licence);",
+            "* the content model: nine layers of [HuBERT base](https://huggingface.co/facebook/hubert-base-ls960)",
+            "  (Meta, Apache-2.0).",
+            "",
+            f"`checkpoints/runs/{args.size}/best.pt` is the averaged model that scored best on singers it was not",
+            "taught; `latest.pt` is the state training goes on from.",
+            "",
+        ]
+        if pretrained
+        else []
+    )
     return "\n".join(
         [
             "---",
@@ -957,6 +980,7 @@ def model_card(root: Path, args) -> str:
             "|---|---|---|---|",
             *(checkpoints or ["| none yet | | | |"]),
             "",
+            *made_of,
             "## Data",
             "",
             f"Prepared: {data.get('hours', 0):.1f} h accepted over {data.get('accepted', 0)} clips",
@@ -3009,10 +3033,12 @@ def stage_train(args) -> None:
         "level_peak": 0.95 if pretrained else 0.0,  # the vocoder was taught on clips at full level
         "dropout": args.dropout,
         "prompt_seconds": args.prompt_seconds if args.prompt_share > 0 else 0.0,  # the converter reads this
+        "clip_seconds": args.clip_seconds,  # and this: it never asks the model for a longer stretch at once
     }
     if state is not None:  # a run in progress keeps the recipe it was started with, whatever the flags say now
         before, plain = state.get("config", {}), TriStreamConfig()
         recipe = {name: before.get(name, getattr(plain, name)) for name in recipe}
+        recipe["clip_seconds"] = max(float(recipe["clip_seconds"] or 0.0), args.clip_seconds)
     config = TriStreamConfig.named(
         args.size,
         frame_dim=codec.config.dim,
@@ -3406,14 +3432,19 @@ def stage_train(args) -> None:
                     try:
                         few = min(rows, max(2, args.cycle_rows))
                         codes, agreement = in_another_voice(few, made, energy)
-                        use = agreement >= args.cycle_agree  # a rendition that lost the words teaches nothing
+                        # a rendition that lost the words teaches nothing. How many codes a good one keeps
+                        # depends on how fine the units are, so the measure is the usual lesson: the same clip
+                        # merely played faster or slower keeps this many
+                        usual = (semantic[:few] == said[:few]).float().mean(-1)
+                        use = agreement >= args.cycle_agree * usual
                         semantic = semantic.clone()
                         semantic[:few] = torch.where(use[:, None], codes, semantic[:few])
                         cycled = int(use.sum())
                         if not counts["heard"]:
                             log(f"train: the first lesson in another voice: {cycled} of {few} renditions kept "
-                                f"their words (codes kept {float(agreement.mean()):.0%} on average, "
-                                f"{args.cycle_agree:.0%} needed)")  # fmt: skip
+                                f"their words (codes kept {float(agreement.mean()):.0%} on average; the clip "
+                                f"played at another speed keeps {float(usual.mean()):.0%}, and "
+                                f"{args.cycle_agree:.0%} of that is needed)")  # fmt: skip
                         counts["heard"] += 1
                     except torch.cuda.OutOfMemoryError:
                         cycle_failures += 1
@@ -3672,10 +3703,21 @@ def stage_eta(args) -> None:
     rows = [
         ("data (download + extract)", download_h, f"about {download_gb:.0f} GB at 50 MB/s"),
         ("prepare (measurements on the GPU)", prepare_h, f"{args.emilia_hours:.0f} h speech + the singing sets"),
-        ("codec", args.codec_hours, "the heaviest stage: the waveform codec at 24 kHz with its discriminator"),
-        ("refiner", args.refiner_hours, "phase-true harmonics, 10 ms noise, residual"),
+    ]
+    if args.backend == "own":
+        rows += [
+            ("codec", args.codec_hours, "the heaviest stage: the waveform codec at 24 kHz with its discriminator"),
+            ("refiner", args.refiner_hours, "phase-true harmonics, 10 ms noise, residual"),
+            ("train TriStream-2", args.train_hours, f"{args.size}, auto batch, Muon"),
+        ]
+    else:  # pretrained (auto takes it when its weights can be fetched): the codec's and refiner's hours go here
+        hours = args.train_hours + args.codec_hours + args.refiner_hours
+        rows += [
+            ("content units (no codec is trained)", 0.1, "k-means over HuBERT features; BigVGAN v2 writes the sound"),
+            ("train TriStream-2", hours, f"{args.size}, auto batch, Muon; ends early if the score stops improving"),
+        ]
+    rows += [
         ("air", args.air_hours, "only with 48 kHz uploads"),
-        ("train TriStream-2", args.train_hours, f"{args.size}, auto batch, Muon"),
         ("eval + push", 1.0, "held-out singers through the fail-safe loop"),
     ]
     total = sum(h for _, h, _ in rows)
@@ -3807,7 +3849,8 @@ def main(argv: list[str] | None = None) -> int:
         ("--cycle-after", float, 0.3, "train: share of the hours after which that lesson starts"),
         ("--cycle-rows", int, 16, "train: clips of such a batch sung in another voice by the averaged model"),
         ("--cycle-steps", int, 6, "train: flow steps of that rendition"),
-        ("--cycle-agree", float, 0.3, "train: share of content codes a rendition must keep to be used"),
+        ("--cycle-agree", float, 0.5, "train: content codes a rendition must keep, as a share of what the "
+                                      "same clip at another speed keeps"),
         ("--val-clips", int, 48, "train: clips of held-out singers the averaged model is scored on (0 = none)"),
         ("--patience-hours", float, 6.0, "train: end the stage when the score has been past its best this long"),
         ("--patience-margin", float, 0.02, "train: how much worse than the best the score must be for that"),

@@ -902,3 +902,144 @@ not solved. Only recordings in those styles fix that: the `uploads` folder is th
 of this size trained for forty hours from nothing should not be expected to pass systems trained on
 thousands of hours. These changes raise the odds of a good first model; they do not promise one.
 
+
+## 17. Pretrained parts in place of a codec trained in the run (2.7)
+
+Until 2.6 a run trained three things from nothing: a codec, a refiner and the singing model. The codec took
+about half of the GPU hours, and how a consonant, a breath or a belted note came out depended on what those
+hours and ten hours of singing could teach a waveform codec with a discriminator. That was the weakest link,
+and the one most likely to fail quietly: a codec that is a little metallic makes everything after it a little
+metallic.
+
+2.7 adds a second backend that trains no codec at all (`--backend pretrained`; `BACKEND` in the cell). The
+first one is still there (`--backend own`), and a run that has started keeps the one it began with. As in
+section 16, everything here runs and is tested for being correct; **none of it has been measured on a trained
+model**.
+
+### 17.1 The pretrained backend
+
+`helix_lm.audio.pretrained.MelCodec` answers the calls the codec answered, with parts trained elsewhere:
+
+* **Frames** are a log-mel spectrogram: 100 bands, 93.75 frames a second at 24 kHz, brought to zero mean and
+  unit spread with the mean and spread of the run's own audio. A frame is 10.7 ms where the codec's was
+  40 ms. Flow models over mel frames are what the zero-shot systems with the best likeness use (Voicebox,
+  F5-TTS, Seed-VC).
+* **Sound** comes from BigVGAN v2 (`audio/vocoder.py`; NVIDIA, MIT): the 24 kHz, 100-band generator, written
+  out for inference with the weight normalization multiplied out, 112M weights. On twelve real VocalSet takes
+  on the CPU, copy-synthesis (sound to mel to sound) kept the pitch within 4.5 cents at the median (6.4 at
+  worst) and the voicing on every frame.
+* **Content codes** come from HuBERT base (`audio/content.py`; Meta, Apache-2.0): nine of its twelve layers,
+  written out for inference with the names of the released file, so nothing of `transformers` or `torchaudio`
+  is needed. Against the reference implementation on real singing the features differ by 3 parts in a
+  million. A k-means with a spread-out start cuts them into 2,048 units, fitted on the run's own audio (half
+  sung, half spoken) by the codec stage, which now takes minutes.
+* **A reader** (`FrameReader`, 5M weights) is trained beside the singing model on real frames. It reads the
+  unit and the pitch back from frames, so the checks of section 16 work on mel frames too, and a third check
+  joins them (17.4).
+
+The codec file of such a run (`codec/codec.pt`, about 0.75 GB) holds the vocoder, the content model's nine
+layers and the units. A model can be used later without fetching anything. No refiner is trained: there is
+nothing for it to put back.
+
+The codec's and the refiner's hours go to the singing model. With `GPU_HOURS = 40` that is about 36 hours of
+training in place of 16.
+
+### 17.2 One place that makes the model's inputs
+
+Training, evaluation and conversion each built the model's inputs themselves, and twice they drifted apart.
+`helix_lm.music.inputs` now makes them for all three:
+
+* **Pitch on the codec's own frames.** The pitch is tracked on the GPU, in the training loop, at the codec's
+  frame rate. Before, a track prepared at 25 frames a second was read as if it were at the codec's rate,
+  which was only right at 25. An octave slip of a frame or two is put back (`mend_octaves`); a real leap stays.
+* **A melody from elsewhere** (25 frames a second, after its range was moved) is brought to the codec's frames
+  without the in-between pitches a plain interpolation sings at every onset (`resample_pitch`). In a voice
+  swap the pitch is tracked again at the codec's rate, and the moves made to the melody are laid on it.
+* **One level.** The vocoder was taught on clips at full level, and a model taught on clips at their own level
+  learns which corpus a clip is from by how loud it is. With the pretrained backend every training clip is
+  brought to a peak of its own between 0.3 and 0.95. At conversion the vocal is brought to one level for the
+  whole track, and the result is given back at the vocal's own level.
+
+### 17.3 Two leaks closed
+
+* **The noise stream.** It read 32 projections of the whole input frame. Most of the input's spectrum, and
+  with it the input singer's voice, went around the content codes into the model. In a conversion that is a
+  leak from the voice to be replaced. In an edit it let the model copy the span it was asked to fill in. It
+  now reads four measurements of the sound (`measured_noise`): how far a frame is from periodic, the share of
+  its power above 4 kHz, the flatness of its spectrum and the level of its top band. That is where a breath,
+  an /s/ or a /t/ sits and how strong it is, and next to nothing about whose voice it is.
+* **Guidance.** A share of the rows had the speaker vector dropped, so that guidance could compare "with the
+  voice" and "without". The voice prompt stayed in both, and the prompt is where most of the likeness comes
+  from: guidance could not sharpen it. Those rows now lose the prompt too (`_hide_prompt`), and conversion
+  uses a guidance of 2.
+
+A model of 2.6 keeps its old inputs: the model's configuration says which recipe it was taught with
+(`noise_input`, `guide_prompt`, `level_peak`, `trunk_block`), and the code reads it from there.
+
+### 17.4 What the freed hours are spent on
+
+With no codec to train, the GPU hours are many times what the singing data needs: the model passes over the
+same few hours of singing thousands of times. The danger moves from "too few steps" to "too many". So:
+
+* **A score on singers that are never taught**, every twenty minutes: the averaged model on fixed held-out
+  clips with fixed noise, sung and spoken apart. The best one by the sung score is kept as `best.pt`, and
+  evaluation, the benchmark and conversion use it. If the score stays more than 2 % past its best for six
+  hours of training, the stage ends early and says how many hours it did not use (`--patience-hours 0` trains
+  to the end). The model is then the one from before it started to learn its clips by heart.
+* **Dropout** of 0.1 in the model's encoders (`--dropout`).
+* **More speech** (300 hours where 150 were fetched), because voices and words come from speech, and a fifth
+  of every batch stays spoken to the end.
+* **The words in another voice** (`--cycle-share`). From 30 % of the hours on, in a quarter of the conversion
+  batches, the averaged model sings some of the clips in the voice of another singer of the batch. That is
+  turned into sound and heard by the content model, and those content codes are what the model is given. Its
+  target is still the real clip. The speed change of the usual lesson only makes the same singer smaller or
+  larger; this is a different voice altogether, so what the units still carry of the singer stops helping. A
+  rendition that lost the words (under 30 % of the codes kept) is not used.
+* **The pitch is checked** (`--pitch-weight`). The frames a step would produce are read by the reader and
+  must be at the pitch that was asked for, next to the checks of content and voice. All three now start at
+  zero and grow over the first 2,000 steps, while the readers learn.
+* **A prompt of its own length** each time, from half to all of the four seconds: a reference in use is as
+  long as it is.
+* **The trunk's block** follows the frame rate (32 frames at 93.75 a second), so it covers the same third of a
+  second it covered at 25.
+
+### 17.5 The check before the run
+
+The preflight fetches the pretrained parts and runs them once on the card (frames, units in bf16, the reader,
+sound). The rehearsal runs the backend the run will use, makes its first steps one of each lesson (a
+conversion with a prompt, transposed, heard in another voice; an edit), scores, saves, resumes, and then
+converts a made-up clip with what it just trained, through the same code a finished model is used with.
+
+### 17.6 The gates, held against real singing
+
+A vocoder that reproduces real singing made a test possible that could not be run before: send real takes
+through the vocoder and back, which is what a perfect model would produce, and put the result to the
+fail-safe loop's gates. A perfect model must pass. On 24 real VocalSet takes it did not:
+
+* **The pitch gate failed 12 of 24.** It was one number, the RMSE in cents against the pitch asked for, with a
+  limit of 60. A pitch tracker slips an octave for a frame or two on a breathy or creaky note, and one frame
+  1,200 cents off among 500 is 54 cents of RMSE by itself. The median error on every one of those takes was
+  2 to 7 cents. The gate now counts the two apart (`pitch_errors`): the RMSE over the frames within 300 cents
+  (5 to 22 cents on these takes; limit 60) and the share of frames further off (0 to 3.7 %; limit 10 %). A
+  model that is out of tune fails the first, one that sings other notes fails the second, and a tracker's
+  slips fail neither.
+* **The buzz detector failed 8 of 24, all of them men.** It looks for a beat in the level at the frame rate. At
+  25 frames a second no sung pitch is near that. At 93.75 a baritone's own pitch is, and it read as buzz. A
+  take whose pitch sits on the frame rate is no longer measured for it.
+* **Lip trills, straight tones and hard onsets** fail the coherence, robotic and click detectors as
+  recordings. In a conversion the loop now measures the vocal that is being converted once, and a detector
+  the vocal itself fails as badly is not held against the output (`artifacts.as_bad`).
+
+Every one of these would have ended the same way: a good output judged bad, more steps and more guidance
+spent on it, and at last the unconverted vocal handed back in its place. After the three changes all 24 pass.
+The gates are still calibrated on 24 takes of one corpus; rough voices and other styles may show more.
+
+### 17.7 What was tested, and what was not
+
+Tested here, on the CPU: 44 new tests on small stand-in networks (nothing is downloaded); the published
+weights against the reference implementation and on real singing; the gates on real takes sent through the
+vocoder; the rehearsal with both backends and bf16 forced; the whole program from prepare through evaluation
+and the benchmark with real VocalSet takes.
+
+Not tested: anything on a GPU. And nothing here says how good a trained model is. A vocoder trained at scale
+removes one way for the run to fail; it does not add singing data. The honest limits of section 16.8 stand.

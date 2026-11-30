@@ -102,6 +102,7 @@ class TriStreamConfig:
     guide_prompt: bool = False  # guidance hides the voice prompt too, not only the speaker vector
     trunk_block: int = 8  # frames in one block of the trunk; 8 at 25 frames a second, 32 at 93.75
     level_peak: float = 0.0  # clips are brought to a peak near this before they are read; 0 = left as they are
+    clip_seconds: float = 0.0  # the longest clip training showed it; 0 = not recorded (12 s, the default, until 2.7)
     name: str = "tristream"
 
     @property
@@ -922,6 +923,27 @@ def measured_noise(
     return out
 
 
+def stretch_known(values: torch.Tensor, known: torch.Tensor, size: int, default: float = 1.0) -> torch.Tensor:
+    """A positive curve ``(..., T)`` at ``size`` points, read only where it is ``known``: every other point takes
+    the nearest known value first (``default`` when none is known), then the curve is interpolated in the log
+    domain. For a pitch track or a ratio between two of them, whose unvoiced frames hold no value at all."""
+    t = values.shape[-1]
+    shape = values.shape[:-1]
+    track, known = values.reshape(-1, t).float(), known.reshape(-1, t)
+    index = torch.arange(t, device=track.device).expand_as(track)
+    before = torch.where(known, index, torch.full_like(index, -1)).cummax(-1).values
+    after = torch.where(known, index, torch.full_like(index, t)).flip(-1).cummin(-1).values.flip(-1)
+    left = track.gather(-1, before.clamp(min=0))
+    right = track.gather(-1, after.clamp(max=t - 1))
+    nearer_left = (index - before <= after - index) | (after >= t)
+    filled = torch.where((before >= 0) & nearer_left, left, right)
+    filled = torch.where((before < 0) & (after >= t), torch.full_like(filled, default), filled)
+    log = torch.log(filled.clamp(min=1e-6))
+    if size != t:
+        log = F.interpolate(log[:, None], size=size, mode="linear", align_corners=False)[:, 0]
+    return torch.exp(log).reshape(*shape, size)
+
+
 def resample_pitch(f0_hz: torch.Tensor, size: int) -> torch.Tensor:
     """A pitch track ``(..., T)`` at ``size`` frames. Whether a frame is voiced is taken from the nearest old
     frame, and the pitch is interpolated through the unvoiced gaps: a plain linear interpolation runs from 0 Hz
@@ -929,21 +951,10 @@ def resample_pitch(f0_hz: torch.Tensor, size: int) -> torch.Tensor:
     t = f0_hz.shape[-1]
     if t == size:
         return f0_hz
-    shape = f0_hz.shape[:-1]
-    track = f0_hz.reshape(-1, t).float()
-    voiced = track > 0
-    index = torch.arange(t, device=track.device).expand_as(track)
-    before = torch.where(voiced, index, torch.full_like(index, -1)).cummax(-1).values
-    after = torch.where(voiced, index, torch.full_like(index, t)).flip(-1).cummin(-1).values.flip(-1)
-    left = track.gather(-1, before.clamp(min=0))
-    right = track.gather(-1, after.clamp(max=t - 1))
-    filled = torch.where(before < 0, right, torch.where(after >= t, left, torch.where(
-        index - before <= after - index, left, right)))  # fmt: skip
-    filled = torch.where(voiced, track, filled)
-    log = torch.log(filled.clamp(min=1.0))
-    fine = torch.exp(F.interpolate(log[:, None], size=size, mode="linear", align_corners=False)[:, 0])
-    keep = F.interpolate(voiced.float()[:, None], size=size, mode="nearest")[:, 0] > 0.5
-    return torch.where(keep, fine, torch.zeros_like(fine)).reshape(*shape, size)
+    voiced = f0_hz > 0
+    fine = stretch_known(f0_hz, voiced, size)
+    keep = F.interpolate(voiced.reshape(-1, 1, t).float(), size=size, mode="nearest")[:, 0] > 0.5
+    return torch.where(keep.reshape(fine.shape), fine, torch.zeros_like(fine))
 
 
 def describe_tristream_sizes() -> str:

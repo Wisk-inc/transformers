@@ -1,16 +1,21 @@
 # TriStream-V2-SVS: one cell, plain Python. Runs in Jupyter, in molab, or as "python tristream_molab_cell.py" on
 # a rented GPU (written for one B300 with 24 CPU cores). Paste your Hugging Face token below and run it.
 #
-# What it does, in order: stops any earlier run, installs helix-lm 2.6.2, pulls the latest checkpoints from the
+# What it does, in order: stops any earlier run, installs helix-lm 2.7.0, pulls the latest checkpoints from the
 # private repo, then checks the machine before anything long starts: the GPU does the work (a bf16 step, the
-# transforms, the batch augmentation, the pitch tracker), the disk has room, the token reads the speech data and
-# writes to the repo, the download sites answer, and every training stage runs for a few seconds on made-up
-# voices, saves and resumes. If a check fails it stops there and says what to do; nothing is trained.
-# Then: data, prepare, codec, refiner, the singing model, eval, push.
+# transforms, the batch augmentation, the pitch tracker), the pretrained parts are fetched and run, the disk has
+# room, the token reads the speech data and writes to the repo, the download sites answer, and every stage
+# runs for a few seconds on made-up voices, saves, resumes and converts a clip. If a check fails it stops there
+# and says what to do; nothing is trained. Then: data, prepare, the content units, the singing model, eval, push.
+#
+# With BACKEND = "pretrained" no codec is trained: the sound comes from BigVGAN v2 (NVIDIA, MIT) and the words
+# from HuBERT base (Meta, Apache-2.0), and every training hour goes to the singing model.
 #
 # While it trains: a checkpoint every 20 minutes and a backup of an earlier one, both pushed to the Hub in the
-# background and checked there; a step whose loss is not a number is skipped; a stop of this cell (or a SIGTERM
-# from the machine) saves and pushes first. Run the cell again at any time and it goes on from where it stopped.
+# background and checked there; the averaged model is scored on singers it is not taught, the best is kept as
+# best.pt, and the stage ends early if the score stays past its best for six hours; a step whose loss is not a
+# number is skipped; a stop of this cell (or a SIGTERM from the machine) saves and pushes first. Run the cell
+# again at any time and it goes on from where it stopped.
 # ruff: noqa: E402  (the settings come first, so they are the first thing seen in the notebook)
 
 HF_TOKEN = "PASTE_YOUR_ORG_TOKEN_HERE"      # a Hugging Face write token for the CorxLabs organisation
@@ -20,7 +25,10 @@ SIZE = "ts-765m"                            # "ts-300m" for a smaller, faster mo
 ROOT = "auto"                               # "auto": the folder that already holds this run, else /workspace/tristream
 NONCOMMERCIAL = False                       # True also trains on two choir sets licensed for non-commercial use
                                             # only (CC BY-NC); the model is then not for commercial use
-HELIX = "2.6.2"
+BACKEND = "pretrained"                      # "pretrained": published vocoder and content model, all hours to the
+                                            # singing model. "own": this package's codec, trained here first (about
+                                            # half of the hours). A run that has started keeps the one it began with
+HELIX = "2.7.0"
 
 import os
 import signal
@@ -108,8 +116,7 @@ for attempt in range(3):                    # PyPI first, then the source tree; 
         time.sleep(15 * (attempt + 1))
 if installed() != HELIX:
     raise SystemExit(f"helix-lm {HELIX} could not be installed (found {installed() or 'none'}); the error is above.")
-# transformers is for the codec's teacher (a frozen HuBERT that tells its first codebook what is being said)
-for module in ("torch", "soundfile", "demucs", "huggingface_hub", "hf_xet", "transformers"):   # added if missing
+for module in ("torch", "soundfile", "demucs", "huggingface_hub", "hf_xet"):   # added if missing
     if not have(module):
         run(PIP + [module])
 missing = [m for m in ("torch", "soundfile", "huggingface_hub") if not have(m)]
@@ -141,24 +148,31 @@ root.mkdir(parents=True, exist_ok=True)
 print(f"working folder {root}", flush=True)
 
 
-# 4. the hours: split between the codec, the refiner and the singing model; a stage resumes with what is left
-def plan(gpu_hours: float) -> list:
+# 4. the hours: split between the codec, the refiner and the singing model; a stage resumes with what is left.
+#    With the pretrained backend the program gives the codec's and the refiner's hours to the singing model.
+def plan(gpu_hours: float, backend: str) -> list:
+    pretrained = backend != "own"
     if gpu_hours <= 0:
         hours = {"--emilia-hours": "300", "--codec-hours": "240", "--refiner-hours": "48", "--train-hours": "200",
                  "--push-every-hours": "2"}
     else:
-        left = max(1.0, gpu_hours - (1.0 if gpu_hours < 60 else 1.5) - 1.0)   # the check, data, prepare; then eval
-        hours = {"--emilia-hours": "100" if gpu_hours < 24 else ("150" if gpu_hours < 60 else "300"),
-                 "--codec-hours": f"{0.47 * left:.1f}", "--refiner-hours": f"{0.10 * left:.1f}",
-                 "--train-hours": f"{0.43 * left:.1f}", "--push-every-hours": "1" if gpu_hours < 48 else "2"}
-    return [x for kv in hours.items() for x in kv]
+        # speech to learn voices and words from: more of it when no hours go to a codec
+        speech = "100" if gpu_hours < 24 else ("300" if pretrained or gpu_hours >= 60 else "150")
+        left = max(1.0, gpu_hours - (1.5 if speech == "300" else 1.0) - 1.0)   # the check, data, prepare; then eval
+        hours = {"--emilia-hours": speech, "--codec-hours": f"{0.47 * left:.1f}",
+                 "--refiner-hours": f"{0.10 * left:.1f}", "--train-hours": f"{0.43 * left:.1f}",
+                 "--push-every-hours": "1" if gpu_hours < 48 else "2"}
+    # a longer stay with the singing model keeps a fifth of each batch spoken to the end: the words come from speech
+    more = ["--backend", backend] + (["--speech-share-end", "0.2"] if pretrained else [])
+    return [x for kv in hours.items() for x in kv] + more
 
 
 code = run([sys.executable, "-m", PROGRAM, "--root", root, "--stage", "all", "--hf-repo", HF_REPO, "--size", SIZE]
-           + plan(GPU_HOURS) + (["--train-on-noncommercial"] if NONCOMMERCIAL else []))
+           + plan(GPU_HOURS, BACKEND) + (["--train-on-noncommercial"] if NONCOMMERCIAL else []))
 print(f"\nthe program ended with code {code}.", flush=True)
 if code == 2:
     print("A check before the run failed: the lines marked !! above say what and what to do. Nothing was trained.")
 else:
     print(f"checkpoints and benchmark results: https://huggingface.co/{HF_REPO}/tree/main", flush=True)
+    print("The model to use is checkpoints/runs/<size>/best.pt (with checkpoints/codec/codec.pt beside it).")
     print("Run this cell again at any time: it goes on from the last checkpoint.")

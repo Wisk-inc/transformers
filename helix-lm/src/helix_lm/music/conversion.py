@@ -25,7 +25,7 @@ from .effects import detect_glitches, limit, match_reverb, place_in_mix, repair_
 from .harmony import fit_to_range
 from .inputs import at_level, clip_inputs, gates_for, hop_of, level_of, pitch_track, prompt_inputs
 from .separation import BandSplitSeparator, bleed_report, harmonic_gate, try_pretrained
-from .tristream import resample_pitch
+from .tristream import resample_pitch, stretch_known
 
 
 @dataclass
@@ -63,7 +63,9 @@ class Converter:
         self.refiner, self.gates = refiner, gates
         self.last_report = None
         self.last_reference = None
-        self.chunk_seconds = 30.0  # long tracks are converted in chunks on one global grid
+        # long tracks are converted in chunks on one global grid. A chunk must not be longer than the clips the
+        # model was trained on (see chunk_for): load_converter sets this from the model's configuration
+        self.chunk_seconds = 30.0
         self.candidates = 1  # tries per conversion; the best by voice and words is kept (see best_of)
         self.guidance = 1.0  # above 1 sharpens the voice; load_converter sets it for a model taught for it
         self._prompt: tuple | None = None  # the voice prompt of the last reference, kept across chunks
@@ -124,10 +126,11 @@ class Converter:
         return prompt
 
     def best_of(self, batch: dict, steps: int, speaker: torch.Tensor) -> torch.Tensor:
-        """``self.candidates`` tries from different noise, judged in the frame domain before anything is decoded:
-        how near the speaker encoder hears each to the voice asked for, plus half the share of frames whose
-        content codes are the input's. The best is kept. Flow sampling is a draw; taking the best of a few by
-        the model's own judges costs only time at conversion, and none in training."""
+        """``self.candidates`` tries from different noise, each judged by how near the speaker encoder hears
+        it to the voice asked for, plus half the share of frames whose content codes are the input's (the codec
+        of this package reads them from the frames; the pretrained backend turns the frames into sound and
+        hears it). The best is kept. Flow sampling is a draw; taking the best of a few by the model's own
+        judges costs only time at conversion, and none in training."""
         best, best_score = None, float("-inf")
         for seed in range(max(1, self.candidates)):
             frames = self.model.sample(batch, steps=steps, guidance=self.guidance,
@@ -260,6 +263,16 @@ class Converter:
         return fit_to(wave, vocal.shape[-1]), how
 
 
+def chunk_for(config) -> float:
+    """Seconds of a long track converted at once by a model with this configuration: the length of its
+    training clips. The model's encoders add a learned vector for each position in the sequence, and a position
+    past the longest training clip (with its prompt) was never taught. Until 2.7 a long track was converted
+    30 s at a time by models trained on 12 s clips: from the thirteenth second of every chunk on, the model
+    read positions it had never seen."""
+    seconds = float(getattr(config, "clip_seconds", 0.0) or 0.0)
+    return min(30.0, seconds if seconds > 0 else 12.0)
+
+
 def fit_to(wave: torch.Tensor, length: int) -> torch.Tensor:
     """``wave`` cut or filled with silence at its end to ``length`` samples: a codec gives whole frames, and
     what is laid back into a mix must be as long as what was taken out."""
@@ -320,6 +333,7 @@ def load_converter(root: str | Path, size: str = "ts-765m", device: str | torch.
     speaker.load_state_dict(state.get("ema_speaker") or state["speaker"])
     load_reader(codec, state)
     converter = Converter(model, codec, speaker)
+    converter.chunk_seconds = chunk_for(config)
     converter.candidates = 3
     converter.guidance = 2.0 if getattr(config, "guide_prompt", False) else 1.0  # a model taught for guidance
     return converter
@@ -460,9 +474,8 @@ def swap_voice(
         # a codec with finer frames gets the pitch tracked at its own rate (every turn of a run, every cycle
         # of a vibrato), with the moves made above (octaves for the range, the retune) laid on it as a ratio
         fine = estimate_f0(vocal[None], sample_rate, frame_rate=rate)[0]
-        moved = torch.where((f0 > 0) & (tracked > 0), f0 / tracked.clamp(min=1.0), torch.ones_like(f0))
-        ratio = torch.exp(torch.nn.functional.interpolate(moved.log()[None, None], size=fine.numel(), mode="linear"))
-        f0 = fine * ratio[0, 0]
+        both = (f0 > 0) & (tracked > 0)  # where the move is known; it is carried through the gaps between
+        f0 = fine * stretch_known(f0 / tracked.clamp(min=1.0), both, fine.numel())
     speaker = converter.embed(reference, sample_rate)
     last_reference = getattr(converter, "last_reference", None)
     if last_reference and not last_reference.get("ok", True):

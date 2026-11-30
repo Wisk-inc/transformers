@@ -264,6 +264,18 @@ and fallbacks (`docs/TRISTREAM.md` section 12):
   singing-only evaluation; round three (section 14): a sustain-aware alignment prior for melismas, a codebook
   register audit with high-register oversampling, rooms and EQ on every training input against dry targets,
   a per-frame formant curve with a pop detector, and a two-block look-ahead switched on before drops;
+* **2.7.0**: TriStream can take its sound and its words from published models and train nothing but the
+  singing model ([docs/TRISTREAM.md](docs/TRISTREAM.md) section 17). With `--backend pretrained` the frames are
+  a log-mel spectrogram, BigVGAN v2 (NVIDIA, MIT) writes the sound, and HuBERT base (Meta, Apache-2.0) gives
+  the content units; both are written out in this package for inference, checked against the originals on
+  real singing, and saved whole with the run. No codec and no refiner are trained, so about twice the hours
+  go to the model. Those hours are guarded: the averaged model is scored on singers it is not taught, the
+  best is kept as `best.pt`, and the stage ends early when the score stays past its best. Also new, for
+  either backend: one module makes the model's inputs for training, evaluation and conversion; the pitch is
+  tracked on the GPU on the codec's own frames; the noise stream reads four measurements of the sound and no
+  longer most of the input's spectrum; guidance hides the voice prompt, not only the speaker vector; produced
+  frames are read back for their pitch; and some conversion batches hear their words in another voice, sung
+  by the averaged model itself. The codec of 2.6 is still there (`--backend own`);
 * **2.6.2**: TriStream makes up for little data with what it asks of each training step
   ([docs/TRISTREAM.md](docs/TRISTREAM.md) section 16). For voice likeness: a few seconds of the reference
   go before the clip as a voice prompt, the speaker encoder gets a contrast lesson of its own, and what a

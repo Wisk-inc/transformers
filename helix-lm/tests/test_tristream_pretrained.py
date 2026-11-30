@@ -400,7 +400,7 @@ def test_the_trunk_block_follows_the_frame_rate():
     assert TriStreamConfig().trunk_block == 8 and TriStreamConfig().anansi().block_size == 8
     assert TriStreamConfig(trunk_block=32).anansi().block_size == 32
     old = {k: v for k, v in TriStreamConfig().__dict__.items()
-           if k not in ("noise_input", "guide_prompt", "trunk_block", "level_peak")}  # fmt: skip
+           if k not in ("noise_input", "guide_prompt", "trunk_block", "level_peak", "clip_seconds")}  # fmt: skip
     config = TriStreamConfig(**old)                                 # a checkpoint of 2.6 has none of the new fields
     assert (config.noise_input, config.guide_prompt) == ("frames", False)
     assert (config.trunk_block, config.level_peak) == (8, 0.0)
@@ -625,3 +625,91 @@ def test_the_stage_ends_early_when_the_score_stays_past_its_best(tmp_path, monke
                      "--patience-margin", "-1", "--patience-after", "0")  # fmt: skip
     assert "More steps are not helping: the stage ends" in text and "best.pt is the model" in text
     assert "every training stage ran, saved and resumed" in text    # an early end is an ordinary end
+
+
+def test_a_move_of_the_melody_is_carried_through_the_gaps_onto_a_finer_track():
+    from helix_lm.music.tristream import stretch_known
+
+    ratio = torch.tensor([0.0, 0.0, 0.5, 0.5, 0.0, 0.0, 0.5, 0.0])  # an octave down wherever the track is voiced
+    fine = stretch_known(ratio, ratio > 0, 30)
+    assert fine.shape == (30,) and torch.allclose(fine, torch.full((30,), 0.5), atol=1e-5)   # also at the edges
+    assert torch.allclose(stretch_known(torch.zeros(6), torch.zeros(6, dtype=torch.bool), 9), torch.ones(9))
+    rising = stretch_known(torch.tensor([1.0, 0.0, 0.0, 2.0]), torch.tensor([True, False, False, True]), 4)
+    assert rising.tolist() == pytest.approx([1.0, 1.0, 2.0, 2.0])   # a gap takes the nearer side, not a blend
+
+
+# ------------------------------------------------------------------------------------- the gates --
+def test_the_pitch_gate_counts_the_slips_of_the_tracker_apart_from_the_fine_error():
+    from helix_lm.music.failsafe import Gates, f0_error_cents, pitch_errors
+
+    wave = tone(2.0, 220.0)
+    asked = torch.full((int(2.0 * 93.75),), 220.0)
+    exact = pitch_errors(wave, asked, SR, 93.75)
+    assert exact["rmse_cents"] < 10 and exact["gross"] == 0.0 and exact["frames"] > 150
+    slipped = asked.clone()
+    slipped[40:44] = 110.0                                           # the curve an octave off on four frames
+    some = pitch_errors(wave, slipped, SR, 93.75)
+    assert some["rmse_cents"] < 10 and some["gross"] == pytest.approx(4 / some["frames"], rel=0.05)
+    assert some["gross"] < Gates().max_f0_gross                     # a few slips do not fail a take
+    plain = float((1200 * torch.log2(asked / slipped)).pow(2).mean().sqrt())
+    assert plain > Gates().max_f0_rmse_cents                        # the one number of 2.6 would have failed it
+    flat = pitch_errors(wave, asked * 2 ** (100 / 1200), SR, 93.75)   # a semitone flat everywhere: out of tune
+    assert flat["rmse_cents"] == pytest.approx(100.0, abs=10) and flat["rmse_cents"] > Gates().max_f0_rmse_cents
+    wrong = pitch_errors(wave, asked * 2, SR, 93.75)                # an octave off everywhere: the wrong notes
+    assert wrong["gross"] == 1.0 and wrong["gross"] > Gates().max_f0_gross
+    assert f0_error_cents(wave, slipped, SR, 93.75) == pytest.approx(some["rmse_cents"])
+    assert pitch_errors(torch.zeros(SR), asked, SR, 93.75) == {"rmse_cents": 0.0, "gross": 0.0, "frames": 0}
+
+
+def test_an_output_is_not_held_to_more_than_the_take_it_comes_from():
+    from helix_lm.music.artifacts import artifact_report, as_bad, own_report
+
+    torch.manual_seed(0)
+    f0 = torch.full((187,), 220.0)
+    rough = 0.2 * torch.randn(2 * SR)                               # no harmonics at all: fails "coherence"
+    clean = tone(2.0, 220.0)
+    kw = {"f0_hz": f0, "frame_rate": 93.75}
+    assert not own_report(rough, SR, **kw)["coherence"]["ok"] and own_report(clean, SR, **kw)["coherence"]["ok"]
+    same = artifact_report(rough, SR, ref=rough, **kw)              # the take is rough, and so is its copy
+    assert "coherence" in same["excused"] and "coherence" not in same["failed"]
+    worse = artifact_report(rough, SR, ref=clean, **kw)             # the take is clean and the output is not
+    assert "coherence" in worse["failed"] and worse["excused"] == []
+    alone = artifact_report(rough, SR, **kw)                        # nothing to hold it against: judged as before
+    assert "coherence" in alone["failed"] and alone["excused"] == []
+    given = artifact_report(rough, SR, ref=rough, ref_report=own_report(rough, SR, **kw), **kw)
+    assert given["excused"] == same["excused"]                      # the reference's report, measured once
+    assert not as_bad("coherence", {"hnr_db": 1.0, "flicker_db": 2.0, "ok": False}, None)
+    assert not as_bad("coherence", {"hnr_db": 1.0, "flicker_db": 2.0}, {"hnr_db": 9.0, "flicker_db": 2.0, "ok": False})
+    assert as_bad("buzz", {"buzz_db": 10.0}, {"buzz_db": 9.0, "ok": False})
+
+
+def test_a_singer_at_the_frame_rate_is_not_called_buzz_and_a_real_buzz_still_is():
+    from helix_lm.music.artifacts import frame_rate_buzz
+
+    t = torch.arange(3 * SR) / SR
+    baritone = tone(3.0, 93.75)
+    as_before = frame_rate_buzz(baritone, SR, 93.75)
+    assert not as_before["ok"]                                      # his own pitch, read as buzz
+    told = frame_rate_buzz(baritone, SR, 93.75, f0_hz=torch.full((280,), 93.75))
+    assert told["ok"] and told["measured"] is False
+    buzzing = tone(3.0, 220.0) * (1.0 + 0.5 * torch.sin(2 * math.pi * 93.75 * t))   # a frame-rate beat on a soprano
+    assert not frame_rate_buzz(buzzing, SR, 93.75, f0_hz=torch.full((280,), 220.0))["ok"]
+    assert frame_rate_buzz(tone(3.0, 220.0), SR, 93.75, f0_hz=torch.full((280,), 220.0))["ok"]
+
+
+def test_a_long_track_is_never_cut_into_chunks_longer_than_the_training_clips(tmp_path):
+    from helix_lm.music.conversion import chunk_for, load_converter
+
+    assert chunk_for(SimpleNamespace(clip_seconds=8.0)) == 8.0
+    assert chunk_for(SimpleNamespace(clip_seconds=0.0)) == 12.0     # a checkpoint of 2.6: the default of its day
+    assert chunk_for(SimpleNamespace()) == 12.0 and chunk_for(SimpleNamespace(clip_seconds=90.0)) == 30.0
+    assert Converter().chunk_seconds == 30.0                        # no model: nothing to be longer than
+    codec = MelCodec.tiny(64)
+    config = TriStreamConfig.named("ts-tiny", frame_dim=100, semantic_codebook=64, frame_rate=93.75, clip_seconds=5.0)
+    model = TriStreamForSinging(config)
+    speaker = SpeakerEncoder(frame_dim=100, embedding_dim=config.speaker_dim)
+    molab.save_checkpoint({**codec.state(), "step": 1, "hours": 0.0}, tmp_path / "codec" / "codec.pt")
+    molab.save_checkpoint({"model": model.state_dict(), "speaker": speaker.state_dict(), "step": 3, "hours": 0.1,
+                           "config": config.__dict__}, tmp_path / "runs" / "ts-tiny" / "latest.pt")  # fmt: skip
+    converter = load_converter(tmp_path, "ts-tiny", "cpu")
+    assert converter.model is not None and converter.chunk_seconds == 5.0 and converter.guidance == 1.0
