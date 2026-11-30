@@ -42,8 +42,13 @@ FREE, JUMP, JUMP_MOST = 0.25, 0.8, 0.6  # a move of up to FREE octaves between t
                            # JUMP for each octave, and never more than JUMP_MOST
 SWITCH = 0.03              # the cost of going between voiced and unvoiced
 SHALLOW = 0.6              # the shallowest dip that can be chosen when the frame has a deep one elsewhere
-MISSING, ABSENT = 0.4, 0.02  # what a candidate costs when nothing sounds at its own frequency (under ABSENT of the
-                           # frame's loudest partial): the common period of two voices is such a candidate
+MISSING, ABSENT = 0.4, 0.01  # what a candidate costs when nothing sounds at its own frequency (under ABSENT of the
+                           # frame's loudest partial, 40 dB): the common period of two voices is such a candidate.
+                           # A trained voice can have its fundamental 30 dB under its second harmonic (a man's
+                           # "o" on D4 in VocalSet), so the line is well under that
+BEHIND, ALIKE, NOISY = 6.0, 0.02, 0.15  # a dip shallower than the deepest of the frame by more than ALIKE (and
+                           # NOISY of that deepest dip: in a breathy frame the dips differ by chance) costs BEHIND
+                           # times the rest: a shorter period that leaves part of the sound unexplained is a harmonic
 PERIODS = 3.0              # the second measurement compares this many periods
 BIG = 1e3
 
@@ -226,7 +231,16 @@ def yin_f0(wave: torch.Tensor, sample_rate: int, frame_rate: float, f_min: float
         deepest = torch.where(there, dip, nothing).amin(-1, keepdim=True)
         shortest = torch.where(there, octave, nothing).amin(-1, keepdim=True)
         missing = _presence(wave, place.float() + min_lag, hop, centre, sample_rate) < ABSENT
-        local = dip + (PREFER * (octave - shortest)).clamp(max=0.15) + MISSING * missing
+        # Two periods can both look right: T, and T/2 or T/3 when one harmonic carries most of the sound (a belt
+        # on its second harmonic, a low voice with a formant on its third). A period that is a mere multiple of
+        # the true one fits no better than it; a period that is too short leaves the other harmonics
+        # unexplained, and its dip is that much shallower. So a short period is preferred only while its dip is
+        # as deep as the deepest of the candidates that sound, and pays for every bit it is behind
+        sounding = there & ~missing
+        level = torch.where(sounding, dip, nothing).amin(-1, keepdim=True)
+        level = torch.where(torch.isfinite(level), level, deepest)
+        behind = (dip - level * (1.0 + NOISY) - ALIKE).clamp(min=0)
+        local = dip + BEHIND * behind + (PREFER * (octave - shortest)).clamp(max=0.15) + MISSING * missing
         local = torch.where(there, local, nothing)
         local = local - local.amin(-1, keepdim=True) + deepest                   # the best one costs the frame's depth
         local = torch.where(there, local, torch.full_like(local, BIG))

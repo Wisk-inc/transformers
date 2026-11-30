@@ -45,9 +45,30 @@ from .regularize import align_frames, shift_timbre
 HARD_WORDS = ("belt", "vibrato", "trill", "fast", "messa", "run")
 
 
+#: what the hard kinds are reported under, and the words in a technique's name that put a take there
+KINDS = (
+    ("belting", ("belt",)),
+    ("vibrato", ("vibrato",)),
+    ("trills", ("trill",)),
+    ("fast runs", ("fast", "run")),
+    ("swells", ("messa",)),
+)
+
+
 def is_hard(technique: str) -> bool:
     name = (technique or "").lower()
     return any(word in name for word in HARD_WORDS)
+
+
+def kind_of(technique: str) -> str:
+    """The hard kind a take's technique belongs to (``"belting"``, ``"vibrato"``, ``"trills"``, ``"fast runs"``,
+    ``"swells"``), or ``"other"``: what an evaluation is reported by, since a mean over all clips hides the few
+    that are hard."""
+    name = (technique or "").lower()
+    for kind, words in KINDS:
+        if any(word in name for word in words):
+            return kind
+    return "other"
 
 
 def centre_of(low_hz: float, high_hz: float) -> float:
@@ -185,13 +206,55 @@ def _words(codec, source: torch.Tensor, made: torch.Tensor, frames: torch.Tensor
 
 
 @torch.no_grad()
+def melody_kept(asked: torch.Tensor, sung: torch.Tensor, frame_rate: float, reach_seconds: float = 0.022) -> dict:
+    """
+    A rendition's melody ``sung (B, T)`` against the melody asked for ``asked (B, T)``, both in Hz with 0 where
+    there is no pitch: ``gross`` (the share of frames more than three semitones off), ``fine_cents`` (the RMS
+    error of the others), ``voicing`` (the share of frames in which both have a pitch or both have none) and
+    ``lag_ms``.
+
+    The notes are compared where the two melodies agree best, the rendition slid as a whole by up to
+    ``reach_seconds`` either way. The converter that makes the pairs works in frames of 20 ms, and on real takes
+    its renditions had the right notes 8 to 16 ms early or late against the take (measured at 2.7 ms steps on
+    eight pairs: a fast run read 62 to 66 cents wrong frame against frame, and 19 to 29 at its own lag). Frame
+    against frame, a fast run was "out of tune" by its timing, and the takes the pairs are made for were the
+    ones turned away. It is one lag for the whole clip, so a rendition that is flat or sharp gains nothing.
+    """
+    reach = int(reach_seconds * frame_rate)
+    best = None
+    for lag in range(-reach, reach + 1):
+        moved = torch.roll(asked, lag, dims=1)
+        if lag > 0:
+            moved[:, :lag] = 0.0
+        elif lag < 0:
+            moved[:, lag:] = 0.0
+        both = (moved > 0) & (sung > 0)
+        cents = 1200.0 * torch.log2(sung.clamp(min=1.0) / moved.clamp(min=1.0))
+        far = both & (cents.abs() > 300.0)
+        near = both & ~far
+        gross = far.sum(1) / both.sum(1).clamp(min=1)
+        fine = ((cents.pow(2) * near).sum(1) / near.sum(1).clamp(min=1)).sqrt()
+        voicing = ((moved > 0) == (sung > 0)).float().mean(1)
+        cost = fine + 1200.0 * gross - (0.01 if lag == 0 else 0.0)  # no lag, when a lag does no better
+        mine = {"gross": gross, "fine_cents": fine, "voicing": voicing,
+                "lag_ms": torch.full_like(fine, 1000.0 * lag / frame_rate), "cost": cost}  # fmt: skip
+        if best is None:
+            best = mine
+        else:
+            better = cost < best["cost"]
+            best = {name: torch.where(better, mine[name], best[name]) for name in mine}
+    del best["cost"]
+    return best
+
+
 def judge(codec, source: torch.Tensor, made: torch.Tensor, prompt: torch.Tensor, shift: torch.Tensor,
           sample_rate: int = 24000, factor: float = 1.12, voices=None) -> dict:  # fmt: skip
     """
     A rendition against the take it was made from: ``source (B, N)``, ``made (B, N)``, the voice shown
     ``prompt (B, M)`` and the semitones ``shift (B,)`` the melody was moved by. Every value is ``(B,)``:
 
-    * ``gross``, ``fine_cents``, ``voicing``: the rendition's pitch against the take's melody moved by ``shift``;
+    * ``gross``, ``fine_cents``, ``voicing``, ``lag_ms``: the rendition's pitch against the take's melody moved
+      by ``shift``, at the lag where the two agree best (:func:`melody_kept`);
     * ``words`` and ``words_floor``: how much of the take's words it keeps, and the least that counts
       (:func:`_words`);
     * ``voice``: how much nearer the rendition is to the new voice than to the old, from -1 (it is the old
@@ -209,16 +272,7 @@ def judge(codec, source: torch.Tensor, made: torch.Tensor, prompt: torch.Tensor,
     f0 = pitch_track(source, sample_rate, rate, t)[0]
     sung = pitch_track(made, sample_rate, rate, t)[0]
     asked = torch.where(f0 > 0, f0 * 2.0 ** (shift.float()[:, None] / 12.0), f0)
-    both = (asked > 0) & (sung > 0)
-    cents = 1200.0 * torch.log2(sung.clamp(min=1.0) / asked.clamp(min=1.0))
-    far = both & (cents.abs() > 300.0)
-    near = both & ~far
-    count = both.sum(1).clamp(min=1)
-    out = {
-        "gross": far.sum(1) / count,
-        "fine_cents": ((cents.pow(2) * near).sum(1) / near.sum(1).clamp(min=1)).sqrt(),
-        "voicing": ((asked > 0) == (sung > 0)).float().mean(1),
-    }
+    out = melody_kept(asked, sung, rate)
     out["words"], out["words_floor"] = _words(codec, source, made, frames, factor)
     if voices is not None:
         old, new, mine = (F.normalize(voices(x).float(), dim=-1) for x in (source, prompt, made))
@@ -323,12 +377,15 @@ class StandInTeacher:
 
 __all__ = [
     "HARD_WORDS",
+    "KINDS",
     "Limits",
     "StandInTeacher",
     "centre_of",
     "choose",
     "is_hard",
     "judge",
+    "kind_of",
+    "melody_kept",
     "merit",
     "passes",
     "plan_pairs",

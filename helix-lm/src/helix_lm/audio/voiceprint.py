@@ -9,13 +9,25 @@ the training stage it knows nothing at all. The pairs a teacher makes (:mod:`hel
 be checked for their voice before that stage starts.
 
 So this is a judge from outside: ECAPA-TDNN (Desplanques et al., 2020) as SpeechBrain published it,
-``speechbrain/spkrec-ecapa-voxceleb`` (Apache-2.0), trained on 7,205 speakers to tell voices apart. It was
-trained on speech. It tells singers apart less sharply than speakers, and what it gives here is always a
-comparison (is this nearer to the voice asked for than to the voice it came from), never a number on its own.
+``speechbrain/spkrec-ecapa-voxceleb`` (Apache-2.0), trained on 7,205 speakers to tell voices apart. The
+network and its features are written against the released file, so its weights load by name and nothing of
+SpeechBrain is needed. Run on the same clips as SpeechBrain's own code, the embeddings agree to one part in
+half a million (``docs/TRISTREAM.md`` section 18).
 
-The network and its features are written against the released file, so its weights load by name and nothing
-of SpeechBrain is needed. Run on the same clips as SpeechBrain's own code, the embeddings agree to five digits
-(``docs/TRISTREAM.md`` section 18).
+What it can and cannot do was measured before it was given any work, on 14 singers of VocalSet who each sang
+and also read their words:
+
+* speech against speech, two stretches of one spoken take: it finds the speaker every time (their own take
+  at 0.61, the others at 0.13);
+* singing against speech: from a sung take it puts the singer's own spoken take first in 20 % of 55 takes,
+  where chance is 7 %. It gets the sex right in 82 %;
+* singing against singing: two takes of one singer are at 0.42, takes of two singers at 0.33.
+
+It was trained on speech, and a sung vowel is mostly the vowel and the technique to it. So it is used where
+both sides are speech, or as one comparison among several (is this nearer to the voice asked for than to
+the voice it came from), and never to say that a sung rendition is a given person. The long-run spectrum
+(:func:`helix_lm.music.distill.timbre`) does as well on the singers and needs no weights, and is what the
+teacher's pairs are judged by.
 """
 
 from __future__ import annotations

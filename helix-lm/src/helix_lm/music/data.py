@@ -176,8 +176,10 @@ class ClipRecord:
     reason: str = ""
 
 
-#: the pitch tracker a manifest's ``<stem>.f0.pt`` files were made with; manifests from before 2.4 have none
-PITCH_TRACKER = "yin"
+#: the pitch tracker a manifest's ``<stem>.f0.pt`` files were made with; manifests from before 2.4 have none.
+#: ``"yin"`` is the tracker up to 2.7, which read a voice with one strong harmonic (a man on "u", a belt) an
+#: octave or a twelfth too high for whole notes: the ranges it wrote are measured again
+PITCH_TRACKER = "yin-2.8"
 
 
 def _write_json(path: Path, data) -> None:

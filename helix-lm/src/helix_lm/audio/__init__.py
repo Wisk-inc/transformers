@@ -12,6 +12,9 @@ Audio for Anansi: raw waveforms in, raw waveforms out, with the detail kept.
 * :mod:`vocoder`, :mod:`content`, :mod:`pretrained` -- the pretrained backend (2.7): mel frames, a published
   vocoder (BigVGAN v2) for the sound and a published speech model's units (HuBERT) for the content, behind the
   same calls as the codec, so a run can spend its hours on the model and none on a codec;
+* :mod:`teacher`, :mod:`voiceprint` -- two more published models, used around the run and never inside the
+  model (2.8): a singing voice converter that makes pairs of one take in two voices to learn from
+  (SoulX-Singer-SVC), and a speaker model that judges whose voice a sound is (ECAPA-TDNN);
 * :mod:`singing` -- pitch, note and lyric streams for singing voice synthesis;
 * :mod:`omni` -- the multimodal wrapper: text tokens and audio frames interleaved in one Anansi sequence,
   audio emitted as codec tokens with Moshi's acoustic delay and a depth transformer for the residual codebooks;
@@ -28,6 +31,8 @@ from .omni import OmniConfig, OmniForCausalLM, apply_delay, undo_delay
 from .pretrained import MelCodec, MelCodecConfig, codec_from_state
 from .singing import SingingConditioner, hz_to_bins
 from .speaker import SpeakerEncoder
+from .teacher import Teacher, TeacherConfig
+from .voiceprint import Voiceprint
 
 __all__ = [
     "AudioCodec",
@@ -41,6 +46,9 @@ __all__ = [
     "ResidualVQ",
     "SingingConditioner",
     "SpeakerEncoder",
+    "Teacher",
+    "TeacherConfig",
+    "Voiceprint",
     "WaveDecoder",
     "WaveEncoder",
     "apply_delay",

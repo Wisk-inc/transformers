@@ -91,6 +91,7 @@ REFINER_DISC_AFTER = 2000 * 48          # refiner: the discriminator joins after
 SAVE_SECONDS = 1200.0                   # every stage: seconds between checkpoints
 BACKUP_HOURS = 2.0                      # a stage's backup.pt is this many training hours behind latest.pt, or more
 BAD_STEPS_LIMIT = 20                    # this many steps in a row with a loss that is not a number stop the stage
+PAIRS_PER_SHARD = 2000                  # the teacher's renditions to one tar on the Hub: about 1.2 GB of 12 s clips
 
 #: set by SIGTERM or the first Ctrl-C: every loop stops at its next step, saves, and the run pushes and ends
 STOP = threading.Event()
@@ -132,6 +133,14 @@ def keep_going(budget, root: Path) -> bool:
     """A training loop goes on while its hours last, no stop was asked for (a signal or the stop file) and the
     session is not about to end."""
     return not budget.over() and not stop_asked(root) and not session().wrap_up()
+
+
+def one_more(args, taken: int, root: Path, least: int = 1) -> bool:
+    """True while a stage of the rehearsal has not taken ``least`` steps yet. The rehearsal gives a stage a few
+    seconds, which can be one step, and the guard skips a step whose loss is not a number (a discriminator in
+    bf16 gives one now and then on its very first step). A skipped step is not a stage that cannot train, so the
+    loop goes on until the steps were taken; the guard itself stops it after BAD_STEPS_LIMIT bad ones in a row."""
+    return bool(getattr(args, "every_lesson", False)) and taken < least and not stop_asked(root)
 
 
 def should_stop() -> bool:
@@ -829,11 +838,43 @@ def extract_archives(folder: Path, delete: bool = False) -> int:
 
 
 # -------------------------------------------------------------------------------------------- hub --
+def spread_over(items: list, key, count: int) -> list:
+    """``count`` of ``items``, taken in turn from the groups ``key`` makes of them (in the order the groups first
+    appear): every group is in what is picked before any group is there twice."""
+    groups: dict = {}
+    for item in items:
+        groups.setdefault(key(item), []).append(item)
+    picked, depth = [], 0
+    while len(picked) < count and any(depth < len(group) for group in groups.values()):
+        for group in groups.values():
+            if depth < len(group) and len(picked) < count:
+                picked.append(group[depth])
+        depth += 1
+    return picked
+
+
+def spoken_take(path) -> bool:
+    """True for a take in which a singer reads the words of a song and does not sing them. VocalSet has them
+    for its singers (``.../excerpts/spoken/f1_row_spoken.wav``)."""
+    path = Path(str(path))
+    return path.parent.name.lower() == "spoken" or path.stem.lower().endswith("_spoken")
+
+
 def prepared_records(root: Path) -> list[dict]:
+    """Every clip the prepare stage accepted, with the folder its files are in: what the stages after it train
+    on, pair and score. A singer's spoken take counts as speech here, whatever set it came in (VocalSet's were
+    prepared as singing): it is drawn with the speech, it is never a take for the teacher to sing, and it is the
+    one recording of a voice speaking that has the same voice singing next to it."""
     records = []
-    for manifest in (root / "prepared").rglob("manifest.json"):
+    for manifest in sorted((root / "prepared").rglob("manifest.json")):
         data = json.loads(manifest.read_text())
-        records += [{**clip, "dir": str(manifest.parent)} for clip in data["clips"] if clip.get("accepted")]
+        for clip in data["clips"]:
+            if not clip.get("accepted"):
+                continue
+            record = {**clip, "dir": str(manifest.parent)}
+            if spoken_take(clip.get("path", "")) and (clip.get("tags") or {}).get("domain") != "speech":
+                record["tags"] = {**clip["tags"], "domain": "speech"}
+            records.append(record)
     return records
 
 
@@ -898,7 +939,9 @@ def hub_pull(args) -> None:
         shutil.move(str(got), str(local))
         local.with_suffix(".json").write_text(json.dumps(remote_meta))
         pulled += 1
-    for name in ("codec", "refiner", "air", "train", "eval"):
+    pull_pairs(args, root, files,
+               lambda name: hf_hub_download(args.hf_repo, name, token=token(), local_dir=str(cache)))  # fmt: skip
+    for name in ("codec", "refiner", "air", "teacher", "train", "eval"):
         if f"markers/{name}" in files and not (root / "markers" / name).exists():
             got = Path(hf_hub_download(args.hf_repo, f"markers/{name}", token=token(), local_dir=str(cache)))
             (root / "markers").mkdir(parents=True, exist_ok=True)
@@ -953,6 +996,18 @@ def model_card(root: Path, args) -> str:
         if pretrained
         else []
     )
+    pairs = kept_pairs(root)
+    taught_by = (
+        [
+            "",
+            f"{len(pairs)} of the conversion lessons are pairs of one take in two voices, made from those recordings",
+            "by [SoulX-Singer-SVC](https://huggingface.co/Soul-AILab/SoulX-Singer) (Soul AI Lab, Apache-2.0) and",
+            "checked for pitch, words, voice and consonants before use. In most of them, and in every other",
+            "lesson, what the model is asked to produce is a recording.",
+        ]
+        if pairs
+        else []
+    )
     return "\n".join(
         [
             "---",
@@ -1003,6 +1058,12 @@ def model_card(root: Path, args) -> str:
                 else "Sets licensed for non-commercial use were left out of training; research sets are fetched "
                 "only with `--include-research`, and then only for evaluation."
             ),
+            *taught_by,
+            "",
+            "## Use",
+            "",
+            "A voice is a person's. Convert into a voice only with the consent of whose voice it is, and say that a",
+            "recording was made this way when you share it.",
             "",
             "## Evaluation",
             "",
@@ -1197,7 +1258,10 @@ def disk_needed_gb(args) -> float:
     """Disk the run fills: each speech archive twice while it is unpacked, the prepared audio (16-bit at 24 kHz
     is 0.17 GB an hour), VocalSet, and the checkpoints with their backups."""
     shards = emilia_shards(args.emilia_hours)
-    return 2.2 * shards + 0.18 * (shards * EMILIA_SHARD_HOURS + 12) + 6 + 40 + 3  # 3: the pretrained weights
+    # the teacher's weights (3.1 GB), the pairs it makes (about 10 GB from VocalSet's takes) and a tar of them on
+    # its way to the Hub; the stage itself stops making pairs when the disk runs low
+    teacher = 16 if teacher_on(args) else 0
+    return 2.2 * shards + 0.18 * (shards * EMILIA_SHARD_HOURS + 12) + 6 + 40 + 3 + teacher  # 3: the pretrained weights
 
 
 def card_test(device) -> None:
@@ -1272,9 +1336,10 @@ def first_bytes(url: str, count: int = 1 << 20) -> tuple[int, float]:
 
 def rehearse(args) -> None:
     """Every training stage for a few seconds on made-up voices in a scratch folder: the model at its real size,
-    the discriminators on from the first step, a save, and a resume from that save. An error that only this
-    card or this install shows (a tensor on the wrong device, a type under bf16, an optimizer state that will not
-    load) shows now, in about three minutes, not after the downloads and the prepare stage."""
+    the discriminators on from the first step, a save, and a resume from that save; then a conversion and the
+    evaluation with what was trained. An error that only this card or this install shows (a tensor on the wrong
+    device, a type under bf16, an optimizer state that will not load) shows now, in about three minutes, not
+    after the downloads and the prepare stage, and not in the evaluation after the last hour of training."""
     import copy
 
     import torch
@@ -1298,6 +1363,10 @@ def rehearse(args) -> None:
             path = scratch / "raw" / "vocalset" / "FULL" / f"s{singer}" / "belt" / f"s{singer}_take_{take}.wav"
             path.parent.mkdir(parents=True, exist_ok=True)
             write_wave(path, voice(3.0 + take, 110.0 * 1.28**singer, 10 * singer + take), rate)
+        said = scratch / "raw" / "vocalset" / "FULL" / f"s{singer}" / "excerpts" / "spoken"
+        said.mkdir(parents=True, exist_ok=True)
+        said = said / f"s{singer}_row_spoken.wav"
+        write_wave(said, voice(3.0, 80.0 * 1.2**singer, 200 + singer), rate)  # the same singer, reading the words
     spoken = scratch / "raw" / "emilia-yodas" / "extracted" / "EN-B000000"
     spoken.mkdir(parents=True)
     for speaker in range(6):
@@ -1314,6 +1383,7 @@ def rehearse(args) -> None:
     # the parts that a few seconds would not reach: the lesson in another voice from the first step, a score
     quick.cycle_after, quick.cycle_share, quick.cycle_rows, quick.val_clips = 0.0, 0.5, 2, 4
     quick.every_lesson = True  # the first steps are one of each kind of lesson, not whatever is drawn
+    quick.spoken_prompt = 0.5  # and half of the voices shown for a sung clip are that singer speaking
     if teacher_on(args):  # a few pairs from the teacher, kept whatever made-up voices sound like to its judges
         quick.teacher_hours, quick.teacher_pairs, quick.teacher_steps = seconds / 3600, 4, 2
         quick.teacher_batch, quick.teacher_keep_all, quick.teacher_prompt_seconds = 2, True, 2.0
@@ -1347,6 +1417,14 @@ def rehearse(args) -> None:
         stage = "use (a conversion with what was just trained)"
         log(f"rehearsal: {stage}")
         rehearse_use(scratch, args.size, rate, voice)
+        # the stage that runs last, after every hour of training: an error in it must show now
+        stage = "evaluation (two clips, the benchmark left out)"
+        log(f"rehearsal: {stage}")
+        quick.eval_clips = 2
+        stage_eval(quick)
+        numbers = json.loads((scratch / "eval" / "summary.json").read_text())
+        if not numbers.get("by_kind") or not (scratch / "markers" / "eval").exists():
+            raise RuntimeError("the evaluation ended without its numbers")
     except (KeyboardInterrupt, CheckFailed):
         raise
     except Exception as error:
@@ -2601,7 +2679,8 @@ def stage_codec(args) -> None:
     last_save = time.time()
     watch, watch_d = Watch("codec", device), Watch("codec discriminator", device)
     budget.start = time.time()  # the hours count training, not the set-up above
-    while keep_going(budget, root):
+    first_step = step
+    while keep_going(budget, root) or one_more(args, step - first_step, root):
         wave = prefetch.get().to(device, non_blocking=True)
         disc_on = clips_seen > CODEC_DISC_AFTER
         set_rates((opt_g, opt_d), full, cosine_rate(step, budget.elapsed / max(budget.hours, 1e-9),
@@ -2839,7 +2918,8 @@ def stage_refiner(args) -> None:
     log(f"refiner: {prefetch.workers} {prefetch.kind} read the clips; augmentation and pitch tracks on {device}")
     watch, watch_d = Watch("refiner", device), Watch("refiner discriminator", device)
     budget.start = time.time()  # the hours count training, not the set-up above
-    while keep_going(budget, root):
+    first_step = step
+    while keep_going(budget, root) or one_more(args, step - first_step, root):
         wave = prefetch.get().to(device, non_blocking=True)
         disc_on = clips_seen > REFINER_DISC_AFTER
         set_rates((opt, opt_d), full, cosine_rate(step, budget.elapsed / max(budget.hours, 1e-9),
@@ -3011,13 +3091,160 @@ def teacher_test(device) -> None:
 
 
 def kept_pairs(root: Path) -> list[dict]:
-    """The pairs of a finished teacher stage that became lessons, each with its file on this machine."""
+    """The pairs of a finished teacher stage that became lessons, each with its rendition and the take it was
+    made from on this machine. A pair whose other voice has no clip here still teaches in the one direction
+    that needs none."""
     folder = Path(root) / "teacher"
     try:
         rows = json.loads((folder / "manifest.json").read_text())["pairs"]
     except Exception:
         return []
-    return [row for row in rows if (folder / row["file"]).exists()]
+    kept = []
+    for row in rows:
+        if not (folder / row["file"]).exists() or not prepared_file(root, row["source"]).exists():
+            continue
+        if row.get("forward") and not prepared_file(root, row["voice"]).exists():
+            row = {**row, "forward": False}
+        kept.append(row)
+    return kept
+
+
+def pair_rows(folder: Path, mend: bool = False) -> list[dict]:
+    """The pairs written down in ``teacher/pairs.jsonl`` whose rendition is on this machine, in the order they
+    were made. The last line of a run that was cut off is left out; with ``mend`` the list is written again
+    without it, so that the next pair is not written onto the end of half a line and lost with it."""
+    try:
+        lines = (Path(folder) / "pairs.jsonl").read_text().splitlines()
+    except OSError:
+        return []
+    rows = []
+    for line in lines:
+        try:
+            rows.append(json.loads(line))
+        except ValueError:
+            continue
+    rows = [row for row in rows if isinstance(row, dict) and (Path(folder) / str(row.get("file", ""))).is_file()]
+    if mend:
+        (Path(folder) / "pairs.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+    return rows
+
+
+def prepared_file(root: Path, clip: dict) -> Path:
+    """The prepared vocal of a clip named in a pair (``{"dir": ..., "path": ...}``). Only the names are read: a
+    pair made on one machine is used on the next, where the run may sit in another place."""
+    return Path(root) / "prepared" / Path(clip["dir"]).name / f"{Path(clip['path']).stem}.vocal.wav"
+
+
+def pair_number(row: dict) -> int:
+    """``pairs/000123.wav`` -> 123."""
+    return int(Path(row["file"]).stem)
+
+
+def push_pairs(args, root: Path, finished_only: bool = False) -> bool:
+    """Send the teacher's renditions to the Hub, so the next machine has them and does not spend the stage's
+    hours again: ``PAIRS_PER_SHARD`` of them to a tar, a tar the Hub already has whole never sent twice, and
+    then the list of pairs, the hours spent and an index of the tars in one commit (an index never names a tar
+    that is not there). ``finished_only`` leaves the tar that is still filling for later.
+
+    Only to a private repo: a rendition is a real person's voice singing what that person never sang, and it is
+    for training, not for anyone to listen to. Never raises: a rendition that was not sent is made again."""
+    folder = Path(root) / "teacher"
+    if not args.hf_repo or not token():
+        return False
+    if getattr(args, "public", False):
+        log("hub: the teacher's pairs are not sent to a public repo; a new machine makes them again")
+        return False
+    rows = pair_rows(folder)
+    if not rows:
+        return False
+    try:
+        import tarfile
+
+        from huggingface_hub import CommitOperationAdd
+
+        api = hub_api()
+        try:
+            sent = json.loads((folder / "sent.json").read_text())
+        except Exception:
+            sent = {}
+        groups: dict[int, list[dict]] = {}
+        for row in rows:
+            groups.setdefault(pair_number(row) // PAIRS_PER_SHARD, []).append(row)
+        last, shards, new = max(groups), {}, 0
+        for number in sorted(groups):
+            name, part = f"pairs-{number:05d}.tar", groups[number]
+            if finished_only and number == last and len(part) < PAIRS_PER_SHARD:
+                continue
+            if sent.get(name) != len(part):
+                packed = folder / name
+                try:
+                    with tarfile.open(packed, "w") as tar:
+                        for row in part:
+                            tar.add(str(folder / row["file"]), arcname=row["file"])
+                    api.upload_file(path_or_fileobj=str(packed), path_in_repo=f"teacher/{name}",
+                                    repo_id=args.hf_repo, commit_message=f"teacher: {name}")  # fmt: skip
+                finally:
+                    packed.unlink(missing_ok=True)
+                sent[name] = len(part)
+                (folder / "sent.json").write_text(json.dumps(sent))
+                new += 1
+            shards[name] = len(part)
+        if not shards:
+            return False
+        index = {"per_shard": PAIRS_PER_SHARD, "rows": sum(shards.values()), "shards": shards}
+        ops = [CommitOperationAdd(path_in_repo="teacher/index.json", path_or_fileobj=json.dumps(index).encode())]
+        for name in ("pairs.jsonl", "state.json", "manifest.json"):
+            if (folder / name).exists():
+                ops.append(CommitOperationAdd(path_in_repo=f"teacher/{name}", path_or_fileobj=str(folder / name)))
+        if (Path(root) / "markers" / "teacher").exists():
+            ops.append(CommitOperationAdd(path_in_repo="markers/teacher",
+                                          path_or_fileobj=str(Path(root) / "markers" / "teacher")))  # fmt: skip
+        api.create_commit(args.hf_repo, operations=ops, commit_message="teacher: the pairs made so far")
+        log(f"hub: {index['rows']:,} pairs of the teacher are on the Hub in {len(shards)} files ({new} sent now)")
+        return True
+    except Exception as error:
+        log(f"hub: the teacher's pairs were not sent ({type(error).__name__}: {str(error)[:100]}); the run "
+            "continues, and a new machine would make them again")  # fmt: skip
+        return False
+
+
+def pull_pairs(args, root: Path, files: set[str], fetch) -> int:
+    """On a machine that has fewer of them than the Hub: the teacher's renditions, their list and the hours the
+    stage has spent. ``fetch(name)`` gives the path of a downloaded file of the repo. Returns how many pairs are
+    here afterwards. Never raises: what could not be pulled is made again."""
+    folder = Path(root) / "teacher"
+    if "teacher/index.json" not in files or not teacher_on(args):
+        return 0
+    try:
+        import tarfile
+
+        index = json.loads(Path(fetch("teacher/index.json")).read_text())
+        have = len(pair_rows(folder))
+        if have >= int(index.get("rows", 0)):
+            return have
+        (folder / "pairs").mkdir(parents=True, exist_ok=True)
+        for name in index.get("shards", {}):
+            if f"teacher/{name}" not in files or not re.fullmatch(r"pairs-\d{5}\.tar", name):
+                continue
+            got = Path(fetch(f"teacher/{name}"))
+            with tarfile.open(got) as tar:
+                for member in tar:
+                    # nothing but the renditions, by their own names: a tar is not trusted with where it writes
+                    if member.isfile() and re.fullmatch(r"pairs/\d{6,9}\.wav", member.name):
+                        with tar.extractfile(member) as source, open(folder / member.name, "wb") as target:
+                            shutil.copyfileobj(source, target)
+            got.unlink(missing_ok=True)
+        for name in ("pairs.jsonl", "state.json", "manifest.json"):
+            if f"teacher/{name}" in files:
+                shutil.move(str(fetch(f"teacher/{name}")), str(folder / name))
+        (folder / "sent.json").write_text(json.dumps(index.get("shards", {})))  # what the Hub holds already
+        have = len(pair_rows(folder))
+        log(f"hub: {have:,} pairs of the teacher pulled; the stage goes on from there")
+        return have
+    except Exception as error:
+        log(f"hub: the teacher's pairs were not pulled ({type(error).__name__}: {str(error)[:100]}); they are "
+            "made again here")  # fmt: skip
+        return len(pair_rows(folder))
 
 
 def stage_teacher(args) -> None:
@@ -3030,9 +3257,10 @@ def stage_teacher(args) -> None:
     by merit (--teacher-drop). The singers the model is scored and benchmarked on are never used, as takes or as
     voices. The hard kinds of singing come first: belting, vibrato, trills, fast runs.
 
-    The stage has its own hours (--teacher-hours) and goes on where it stopped. It is a help and never a reason
-    for the run to stop: if the converter cannot be fetched or fails, the stage says so and the singing model
-    learns without pairs."""
+    The stage has its own hours (--teacher-hours) and goes on where it stopped, on this machine or on the next:
+    the renditions go to the Hub as they are made (:func:`push_pairs`, a private repo only). It is a help and
+    never a reason for the run to stop: if the converter cannot be fetched or fails, the stage says so and the
+    singing model learns without pairs."""
     import hashlib
 
     import torch
@@ -3053,10 +3281,7 @@ def stage_teacher(args) -> None:
     if codec is None:
         log("!! teacher: no codec to judge the pairs with (run the codec stage first)")
         return
-    records = []
-    for manifest in (root / "prepared").rglob("manifest.json"):
-        data = json.loads(manifest.read_text())
-        records += [{**clip, "dir": str(manifest.parent)} for clip in data["clips"] if clip["accepted"]]
+    records = prepared_records(root)
     tags = [ClipTags(**r["tags"]) for r in records]
     split = singer_split(tags)
     taught = [i for i, t in enumerate(tags) if split[t.singer] == "train"]  # never a held-out or benchmark singer
@@ -3070,15 +3295,9 @@ def stage_teacher(args) -> None:
         return
     (out / "pairs").mkdir(parents=True, exist_ok=True)
     rows_file = out / "pairs.jsonl"
-    rows = []
-    if rows_file.exists():
-        for line in rows_file.read_text().splitlines():
-            try:
-                rows.append(json.loads(line))
-            except ValueError:  # the last line of a run that was cut off
-                continue
-    rows = [row for row in rows if (out / row["file"]).exists()]
+    rows = pair_rows(out, mend=True)
     have = {row["key"] for row in rows}
+    number = 1 + max((pair_number(row) for row in rows), default=-1)  # a new rendition never takes an old name
     describe = lambda i: {"singer": tags[i].singer, "technique": tags[i].technique, "domain": tags[i].domain,  # noqa: E731
                           "centre": distill.centre_of(tags[i].f0_low, tags[i].f0_high)}  # fmt: skip
     wanted = args.teacher_pairs if args.teacher_pairs > 0 else min(40000, 6 * len(takes))
@@ -3101,7 +3320,7 @@ def stage_teacher(args) -> None:
     todo = []
     for a, b in plan:
         source, voice = takes[a], taught[b]
-        key = f"{records[source]['dir']}/{records[source]['path']}|{records[voice]['dir']}/{records[voice]['path']}"
+        key = "|".join(f"{Path(records[i]['dir']).name}/{Path(records[i]['path']).stem}" for i in (source, voice))
         if key not in have:
             have.add(key)
             todo.append((source, voice, key))
@@ -3118,7 +3337,14 @@ def stage_teacher(args) -> None:
         size = args.teacher_batch if args.teacher_batch > 0 else (16 if device.type == "cuda" else 2)
         began, made_now, at = time.time(), 0, 0
         handle = rows_file.open("a")
-        while at < len(todo) and keep_going(budget, root):
+        budget.start = time.time()  # the hours count conversions, not the fetching and loading of the converter
+        # the rehearsal makes its few pairs however long the converter took to load: without them the lessons on
+        # pairs would first run hours into the paid run
+        while at < len(todo) and (keep_going(budget, root) or one_more(args, at, root, least=len(todo))):
+            if shutil.disk_usage(out).free < 5e9 and os.environ.get("HELIX_SKIP_DISK_CHECK") != "1":
+                log("!! teacher: under 5 GB free on the disk; no more pairs are made, training uses those there are")
+                at = len(todo)
+                break
             group = todo[at : at + size]
             pieces = [(piece(s, clip, key), piece(v, prompt_length, key + "#voice")) for s, v, key in group]
             source = torch.stack([p[0][0] for p in pieces]).to(device)
@@ -3136,6 +3362,8 @@ def stage_teacher(args) -> None:
                         raise RuntimeError("the teacher gave a sound that is not a number")
                     scores = distill.judge(codec, source, made, prompt, shift, sample_rate)
                     passed, merits = distill.passes(scores, limits), distill.merit(scores)
+                    if getattr(args, "teacher_keep_all", False):  # the rehearsal: every lesson on pairs is run
+                        passed = torch.ones_like(passed)
             except torch.cuda.OutOfMemoryError:
                 torch.cuda.empty_cache()
                 if size == 1:
@@ -3144,14 +3372,17 @@ def stage_teacher(args) -> None:
                 log(f"teacher: out of memory; {size} takes at a time from here on")
                 continue
             for i, (s, v, key) in enumerate(group):
-                name = f"pairs/{len(rows):06d}.wav"
+                name = f"pairs/{number:06d}.wav"
+                number += 1
                 write_wave(out / name, made[i].float().cpu(), sample_rate)
                 row = {
                     "key": key, "file": name, "length": clip, "shift": int(shift[i]),
-                    "source": {"dir": records[s]["dir"], "path": records[s]["path"], "start": pieces[i][0][1],
-                               "singer": tags[s].singer, "technique": tags[s].technique},
-                    "voice": {"dir": records[v]["dir"], "path": records[v]["path"], "start": pieces[i][1][1],
-                              "singer": tags[v].singer, "domain": tags[v].domain},
+                    # the names of the prepared folder and of the file, not where they are on this machine
+                    "source": {"dir": Path(records[s]["dir"]).name, "path": Path(records[s]["path"]).name,
+                               "start": pieces[i][0][1], "singer": tags[s].singer,
+                               "technique": tags[s].technique},
+                    "voice": {"dir": Path(records[v]["dir"]).name, "path": Path(records[v]["path"]).name,
+                              "start": pieces[i][1][1], "singer": tags[v].singer, "domain": tags[v].domain},
                     "scores": {k: round(float(val[i]), 4) for k, val in scores.items()},
                     "passed": bool(passed[i]), "merit": round(float(merits[i]), 4),
                 }  # fmt: skip
@@ -3160,6 +3391,9 @@ def stage_teacher(args) -> None:
             handle.flush()
             at += len(group)
             made_now += len(group)
+            if number // PAIRS_PER_SHARD > (number - len(group)) // PAIRS_PER_SHARD:  # a tar's worth is whole
+                (out / "state.json").write_text(json.dumps({"hours": budget.elapsed, "exhausted": False}))
+                push_pairs(args, root, finished_only=True)
             if made_now % (8 * size) < len(group) or at >= len(todo):
                 rate_ = made_now / max(1e-6, (time.time() - began) / 3600)
                 (out / "state.json").write_text(json.dumps({"hours": budget.elapsed, "exhausted": False}))
@@ -3199,9 +3433,10 @@ def stage_teacher(args) -> None:
             f"{drop:.0%} by merit were dropped; of those kept, {hard} are of the hard kinds and {spoken_voices} "
             "have a voice shown by speech (those teach in one direction only: the real take is asked for)"
         )  # fmt: skip
-    stop_if_session_ends(args, "teacher")
     if exhausted or budget.over():
         mark(root, "teacher")
+    push_pairs(args, root)  # with the list, the hours spent and the marker: the next machine goes on from here
+    stop_if_session_ends(args, "teacher")
 
 
 def stage_train(args) -> None:
@@ -3281,10 +3516,7 @@ def stage_train(args) -> None:
                        gain=args.batch_gain)  # fmt: skip
     if args.batch <= 0:
         log(f"auto batch size: starting at {start_batch} clips, then the fastest size for this card is measured")
-    records = []
-    for manifest in (root / "prepared").rglob("manifest.json"):
-        data = json.loads(manifest.read_text())
-        records += [{**clip, "dir": str(manifest.parent)} for clip in data["clips"] if clip["accepted"]]
+    records = prepared_records(root)
     if not records:
         log("!! no accepted clips")
         return
@@ -3381,6 +3613,13 @@ def stage_train(args) -> None:
     lone = sum(len(v) == 1 for v in by_singer.values())
     log(f"voices: {len(by_singer)} singers and speakers to learn from"
         + (f"; {lone} have one clip, which is then its own reference" if lone else ""))  # fmt: skip
+    # a voice shown by a few seconds of speech has to hold a note it was never heard holding. The one real
+    # lesson for that is a singer who also read their words: the spoken take is shown, the sung take is asked for
+    said_by = {singer: [i for i in clips if tags[i].domain == "speech"] for singer, clips in by_singer.items()}
+    said_by = {singer: said for singer, said in said_by.items() if 0 < len(said) < len(by_singer[singer])}
+    if said_by and args.spoken_prompt > 0:
+        log(f"train: {len(said_by)} singers also read their words; {args.spoken_prompt:.0%} of their sung clips "
+            "are taught with the spoken take as the voice to sing in")  # fmt: skip
     reference_frames = max(1, int(min(args.prompt_seconds, args.clip_seconds) * rate))
     reference_samples = reference_frames * hop
     level = level_of(config)
@@ -3396,6 +3635,8 @@ def stage_train(args) -> None:
     def vocal_of(record: dict) -> Path:
         return Path(record["dir"]) / f"{Path(record['path']).stem}.vocal.wav"
 
+    share_said = float(args.spoken_prompt)
+
     def make_batch(gen, n: int):
         chosen = torch.multinomial(weights, n, replacement=True, generator=gen).tolist()
         batch_rows = [records[train_idx[i]] for i in chosen]
@@ -3410,6 +3651,9 @@ def stage_train(args) -> None:
             technique = r["tags"].get("technique", "plain")
             techniques.append(TECHNIQUES.index(technique) if technique in TECHNIQUES else 0)
             mates = by_singer.get(r["tags"]["singer"]) or []  # the voice to sing in: another clip of this singer
+            said = said_by.get(r["tags"]["singer"])
+            if said and r["tags"].get("domain") != "speech" and float(torch.rand((), generator=gen)) < share_said:
+                mates = said  # this singer speaking: a sung clip in a voice that is shown by speech
             other = records[mates[int(torch.randint(0, len(mates), (), generator=gen))]] if mates else r
             references.append(cut(read_wave(vocal_of(other), args.sample_rate), reference_samples, gen))
         # read and cut only: the pitch, the rooms, EQ and noise of what the model hears are made on the GPU
@@ -3428,12 +3672,12 @@ def stage_train(args) -> None:
             row = pairs[int(torch.randint(0, len(pairs), (), generator=gen))]
             source = row["source"]
             made = fit_length(read_wave(root / "teacher" / row["file"], args.sample_rate), need)
-            take = read_wave(Path(source["dir"]) / f"{Path(source['path']).stem}.vocal.wav", args.sample_rate)
+            take = read_wave(prepared_file(root, source), args.sample_rate)
             take = fit_length(take[source["start"] : source["start"] + row["length"]], need)
             forward = bool(row.get("forward")) and float(torch.rand((), generator=gen)) < args.distill_forward
             if forward:
                 voice = row["voice"]
-                shown = read_wave(Path(voice["dir"]) / f"{Path(voice['path']).stem}.vocal.wav", args.sample_rate)
+                shown = read_wave(prepared_file(root, voice), args.sample_rate)
                 target, heard, who = made, take, voice["singer"]
             else:
                 mates = by_singer.get(source["singer"]) or []
@@ -3580,7 +3824,9 @@ def stage_train(args) -> None:
         "sung": fixed_draw([i for i in pool if tags[i].domain != "speech"], args.val_clips),  # pass, and a score
         "spoken": fixed_draw([i for i in pool if tags[i].domain == "speech"], args.val_clips // 2),  # of both mixed
     }  # would then say the model got worse when it only turned to singing
-    judge = "sung" if len(scored_on["sung"]) >= 4 or not scored_on["spoken"] else "spoken"
+    # the model is for singing: the sung clips decide which weights are the best, unless there are next to none
+    few = len(scored_on["sung"]) < min(4, len(scored_on["spoken"]))
+    judge = "spoken" if few else "sung"
     by_any: dict[str, list[int]] = {}
     for i, t in enumerate(tags):
         if (split[t.singer] == "validation") == bool(held_out):
@@ -3735,8 +3981,7 @@ def stage_train(args) -> None:
     waited_from = budget.elapsed  # a stage started again gets its whole patience again
     # the rehearsal runs one of each kind of lesson whatever its seconds are: a lesson that was never run there
     # would first run hours into the paid run
-    least = 4 if getattr(args, "every_lesson", False) else 0
-    while keep_going(budget, root) or (step - first_step < least and not stop_asked(root)):
+    while keep_going(budget, root) or one_more(args, step - first_step, root, least=4):
         progress = budget.elapsed / max(budget.hours, 1e-6)
         share = speech_share_at(progress, args.speech_share_start, args.speech_share_end)
         if abs(share - last_share) >= 0.05:  # re-derive the sampler as the curriculum moves (in place: shared)
@@ -3967,7 +4212,9 @@ def stage_eval(args) -> None:
     from helix_lm.audio import SpeakerEncoder
     from helix_lm.audio.data import read_wave
     from helix_lm.audio.speaker import speaker_similarity
+    from helix_lm.music.artifacts import consonant_sharpness
     from helix_lm.music.conversion import load_reader, model_file
+    from helix_lm.music.distill import kind_of
     from helix_lm.music.failsafe import synthesize_with_gates
     from helix_lm.music.inputs import at_level, clip_inputs, gates_for, hop_of, level_of, prompt_inputs
     from helix_lm.music.register import register_break_report
@@ -3993,23 +4240,25 @@ def stage_eval(args) -> None:
     averaged = state.get("ema_model") or state.get("averaged")
     log(f"eval: {ckpt.name} (step {state.get('step', '?')}), "
         + ("the averaged weights" if averaged else "the weights of the last step"))  # fmt: skip
-    records = []
-    for manifest in (root / "prepared").rglob("manifest.json"):
-        data = json.loads(manifest.read_text())
-        records += [{**clip, "dir": str(manifest.parent)} for clip in data["clips"] if clip["accepted"]]
+    records = prepared_records(root)
     tags = [ClipTags(**r["tags"]) for r in records]
     split = singer_split(tags)
     paired = list(zip(records, tags, strict=True))
     sung = [(r, t) for r, t in paired if t.domain != "speech"] or paired
-    held = [r for r, t in sung if split[t.singer] == "validation"][: args.eval_clips]
-    if not held and sung:
+    pool = [(r, t) for r, t in sung if split[t.singer] == "validation"]
+    if not pool and sung:
         log("no validation singers yet (too few singers for the split): evaluating on training clips, optimistic")
-        held = [r for r, _ in sung][: args.eval_clips]
+        pool = sung
+    # the clips in turn from every kind of singing and every singer: the first fifty in the order of the files
+    # were one singer's arpeggios, and a slip on belting or on a fast run never reached the numbers
+    held_tagged = spread_over(pool, lambda rt: (kind_of(rt[1].technique), rt[1].singer), args.eval_clips)
+    held = [r for r, _ in held_tagged]
+    kinds = [kind_of(t.technique) for _, t in held_tagged]
     results = {
         "clips": len(held), "f0_rmse_cents": [], "f0_gross": [], "speaker_similarity": [], "glitch_rate": [],
         "buzz_db": [],
         "hnr_db": [], "sync_lag_ms": [], "robotic": [], "register_pops_per_minute": [], "rounds": [], "fallbacks": [],
-        "passed": [],
+        "onsets": [], "passed": [],
     }  # fmt: skip
     gates = gates_for(config, min_similarity=None)
     prompt_seconds = float(getattr(config, "prompt_seconds", 0.0) or 0.0)
@@ -4072,15 +4321,34 @@ def stage_eval(args) -> None:
             results["register_pops_per_minute"].append(pops["pops_per_minute"])
         results["rounds"].append(len(report.rounds))
         results["fallbacks"].append(float(any("sketch" in a or "transplant" in a for a in report.applied)))
+        try:  # how much of the take's onsets (consonants, re-articulated notes) the output keeps: 1 is all
+            kept = float(consonant_sharpness(audio.float(), wave.float().cpu(), args.sample_rate)["ratio"])
+        except Exception:  # a take with no onsets to compare
+            kept = 1.0
+        results["onsets"].append(kept)
         results["passed"].append(float(report.ok))
     summary = {k: (sum(v) / len(v) if isinstance(v, list) and v else v) for k, v in results.items()}
+    # the hard kinds apart: a mean over all clips hides the few that are belted, trilled or fast
+    by_kind = {}
+    for kind in dict.fromkeys(kinds):
+        rows = [i for i, name in enumerate(kinds) if name == kind]
+        by_kind[kind] = {"clips": len(rows)}
+        for name in ("f0_rmse_cents", "f0_gross", "onsets", "passed"):
+            by_kind[kind][name] = sum(results[name][i] for i in rows) / len(rows)
+    summary["by_kind"] = by_kind
     (root / "eval").mkdir(parents=True, exist_ok=True)
     (root / "eval" / "summary.json").write_text(json.dumps(summary, indent=1))
-    log("eval:", summary)
+    log("eval:", {name: value for name, value in summary.items() if name != "by_kind"})
+    for kind, row in by_kind.items():
+        log(f"eval, {kind}: {row['clips']} clips, pitch {row['f0_rmse_cents']:.0f} cents with "
+            f"{row['f0_gross']:.1%} of frames far off, onsets kept {row['onsets']:.2f}, {row['passed']:.0%} passed "
+            "the gates")  # fmt: skip
     # the benchmark suite against the baselines, the change from the last run, results to the Hub; never stops
     # the run (a benchmark that cannot run is said, and the model is still pushed)
     try:
-        if session().left_hours() < 1.0:
+        if getattr(args, "every_lesson", False):
+            pass  # the rehearsal: the benchmark has its own tests, and minutes of made-up voices say nothing
+        elif session().left_hours() < 1.0:
             log("[bench] not run: under an hour of this session is left; it runs at the next eval")
         else:
             from helix_lm.scripts.tristream_bench import run as bench
@@ -4126,6 +4394,9 @@ def stage_eta(args) -> None:
             ("content units (no codec is trained)", 0.1, "k-means over HuBERT features; BigVGAN v2 writes the sound"),
             ("train TriStream-2", hours, f"{args.size}, auto batch, Muon; ends early if the score stops improving"),
         ]
+    if teacher_on(args):
+        rows.insert(-1, ("teacher (pairs in two voices)", args.teacher_hours,
+                         "SoulX-Singer-SVC sings takes in other voices; each pair is checked"))  # fmt: skip
     rows += [
         ("air", args.air_hours, "only with 48 kHz uploads"),
         ("eval + push", 1.0, "held-out singers through the fail-safe loop"),
@@ -4206,6 +4477,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--speech-share-start", type=float, default=0.5, help="train: speech share of a batch, start")
     parser.add_argument("--speech-share-end", type=float, default=0.1, help="train: speech share of a batch, end")
     parser.add_argument("--speech-loss-weight", type=float, default=0.5, help="train: loss weight of a spoken clip")
+    parser.add_argument(
+        "--spoken-prompt", type=float, default=0.25,
+        help="train: for a singer who also has spoken takes (VocalSet's read their words), the share of their sung "
+             "clips whose voice is shown by one of the spoken takes: a held note in a voice shown by speech",
+    )  # fmt: skip
     parser.add_argument("--augment-prob", type=float, default=0.5, help="rooms, EQ, noise, holes on a clip's input")
     parser.add_argument("--high-register-share", type=float, default=0.25, help="codec: share of high-F0 clips")
     parser.add_argument(

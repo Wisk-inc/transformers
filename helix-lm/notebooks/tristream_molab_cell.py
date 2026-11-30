@@ -1,15 +1,21 @@
 # TriStream-V2-SVS: one cell, plain Python. Runs in Jupyter, in molab, or as "python tristream_molab_cell.py" on
 # a rented GPU (written for one B300 with 24 CPU cores). Paste your Hugging Face token below and run it.
 #
-# What it does, in order: stops any earlier run, installs helix-lm 2.7.0, pulls the latest checkpoints from the
+# What it does, in order: stops any earlier run, installs helix-lm 2.8.0, pulls the latest checkpoints from the
 # private repo, then checks the machine before anything long starts: the GPU does the work (a bf16 step, the
 # transforms, the batch augmentation, the pitch tracker), the pretrained parts are fetched and run, the disk has
 # room, the token reads the speech data and writes to the repo, the download sites answer, and every stage
 # runs for a few seconds on made-up voices, saves, resumes and converts a clip. If a check fails it stops there
-# and says what to do; nothing is trained. Then: data, prepare, the content units, the singing model, eval, push.
+# and says what to do; nothing is trained. Then: data, prepare, the content units, the teacher's pairs, the
+# singing model, eval, push.
 #
 # With BACKEND = "pretrained" no codec is trained: the sound comes from BigVGAN v2 (NVIDIA, MIT) and the words
 # from HuBERT base (Meta, Apache-2.0), and every training hour goes to the singing model.
+#
+# With TEACHER = True a published converter (SoulX-Singer-SVC, Soul AI Lab, Apache-2.0; 3.1 GB, fetched once)
+# first sings takes of the training singers in other training voices. Each pair is checked for pitch, words,
+# voice and consonants, the worst quarter is dropped, and the singing model learns conversion from the rest as
+# well as from recordings. If the converter cannot be fetched the run goes on without it.
 #
 # While it trains: a checkpoint every 20 minutes and a backup of an earlier one, both pushed to the Hub in the
 # background and checked there; the averaged model is scored on singers it is not taught, the best is kept as
@@ -28,7 +34,9 @@ NONCOMMERCIAL = False                       # True also trains on two choir sets
 BACKEND = "pretrained"                      # "pretrained": published vocoder and content model, all hours to the
                                             # singing model. "own": this package's codec, trained here first (about
                                             # half of the hours). A run that has started keeps the one it began with
-HELIX = "2.7.0"
+TEACHER = True                              # True: about a twentieth of the hours (half an hour to two) go to making
+                                            # pairs of one take in two voices with a published converter first
+HELIX = "2.8.0"
 
 import os
 import signal
@@ -150,25 +158,27 @@ print(f"working folder {root}", flush=True)
 
 # 4. the hours: split between the codec, the refiner and the singing model; a stage resumes with what is left.
 #    With the pretrained backend the program gives the codec's and the refiner's hours to the singing model.
-def plan(gpu_hours: float, backend: str) -> list:
+def plan(gpu_hours: float, backend: str, teacher: bool = False) -> list:
     pretrained = backend != "own"
     if gpu_hours <= 0:
         hours = {"--emilia-hours": "300", "--codec-hours": "240", "--refiner-hours": "48", "--train-hours": "200",
-                 "--push-every-hours": "2"}
+                 "--push-every-hours": "2", "--teacher-hours": "2.0" if teacher else "0"}
     else:
         # speech to learn voices and words from: more of it when no hours go to a codec
         speech = "100" if gpu_hours < 24 else ("300" if pretrained or gpu_hours >= 60 else "150")
-        left = max(1.0, gpu_hours - (1.5 if speech == "300" else 1.0) - 1.0)   # the check, data, prepare; then eval
+        # the teacher's pairs: a twentieth of the hours, half an hour at least and two at most; none in a short run
+        pairs = min(2.0, max(0.5, 0.05 * gpu_hours)) if teacher and gpu_hours >= 8 else 0.0
+        left = max(1.0, gpu_hours - (1.5 if speech == "300" else 1.0) - 1.0 - pairs)   # the check, data, prepare; eval
         hours = {"--emilia-hours": speech, "--codec-hours": f"{0.47 * left:.1f}",
                  "--refiner-hours": f"{0.10 * left:.1f}", "--train-hours": f"{0.43 * left:.1f}",
-                 "--push-every-hours": "1" if gpu_hours < 48 else "2"}
+                 "--push-every-hours": "1" if gpu_hours < 48 else "2", "--teacher-hours": f"{pairs:.1f}"}
     # a longer stay with the singing model keeps a fifth of each batch spoken to the end: the words come from speech
     more = ["--backend", backend] + (["--speech-share-end", "0.2"] if pretrained else [])
     return [x for kv in hours.items() for x in kv] + more
 
 
 code = run([sys.executable, "-m", PROGRAM, "--root", root, "--stage", "all", "--hf-repo", HF_REPO, "--size", SIZE]
-           + plan(GPU_HOURS, BACKEND) + (["--train-on-noncommercial"] if NONCOMMERCIAL else []))
+           + plan(GPU_HOURS, BACKEND, TEACHER) + (["--train-on-noncommercial"] if NONCOMMERCIAL else []))
 print(f"\nthe program ended with code {code}.", flush=True)
 if code == 2:
     print("A check before the run failed: the lines marked !! above say what and what to do. Nothing was trained.")

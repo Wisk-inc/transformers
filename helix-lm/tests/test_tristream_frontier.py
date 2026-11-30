@@ -11,6 +11,7 @@ published weights is in ``docs/TRISTREAM.md`` section 18."""
 import json
 import math
 import os
+import shutil
 import struct
 
 import pytest
@@ -108,6 +109,36 @@ def test_notes_above_the_old_ceiling_are_read_and_a_strong_second_harmonic_is_no
         assert fine < 10 and far < 0.02                             # every frame wrong until 2.8
     fine, far = errors(vibrato(300.0, 40.0, 5.5), voice(vibrato(300.0, 40.0, 5.5), odd=0.3))
     assert far < 0.02                                               # a belt: the octave above is nearly as periodic
+
+
+def harmonics(f0: torch.Tensor, levels: list[float]) -> torch.Tensor:
+    """A voice whose first harmonics have these levels in dB (the rest 40 dB down)."""
+    phase = 2 * math.pi * torch.cumsum(f0 / SR, 0)
+    out = torch.zeros_like(f0)
+    for k in range(1, 21):
+        level = levels[k - 1] if k <= len(levels) else -40.0
+        out += 10 ** (level / 20) * torch.sin(k * phase + 0.7 * k)
+    return 0.3 * out / out.abs().max() + 0.002 * torch.randn(f0.shape, generator=torch.Generator().manual_seed(0))
+
+
+def test_a_voice_with_one_strong_harmonic_is_read_at_its_own_pitch():
+    # found on real takes: a man's scale on "u" (the vowel's resonance on his second harmonic) was read an octave
+    # up in a fifth of its frames, a trill on "o" at its upper notes, and a low voice with a resonance on its
+    # third harmonic a twelfth up for whole notes. A period that is too short leaves the other harmonics
+    # unexplained; a period twice too long explains no more than the right one
+    semis = torch.tensor([[0, 2, 4, 5, 7, 5, 4, 2][(i // int(0.4 * SR)) % 8] for i in range(3 * SR)]).float()
+    for base in (150.0, 220.0, 330.0):
+        line = base * 2 ** (glide(semis, 0.04) / 12)
+        for levels in ([-15, 0, -21, -20, -18], [-23, 0, -19, -16, -19], [-30, 0, -17, -38, -36, -37, -34, -14],
+                       [-24, -16, 0, -29, -28]):  # fmt: skip
+            fine, far = errors(line, harmonics(line, levels))
+            assert fine < 5 and far == 0, (base, levels, fine, far)
+        fine, far = errors(line, harmonics(line, [-15, 0, -21, -20, -18]), path=False)
+        assert far > 0.9                                            # YIN by its own rule: the octave above
+    lead = vibrato(262.0, 30.0, 5.5)
+    under = (torch.arange(lead.numel()) > 0.6 * SR).float() * voice(vibrato(131.2, 25.0, 6.1), seed=1)
+    fine, far = errors(lead, voice(lead) + 10 ** (-16 / 20) * under)
+    assert fine < 5 and far == 0                                    # a quiet voice an octave below is not the lead
 
 
 def test_a_breathy_note_and_an_octave_leap_keep_their_octave():
@@ -587,8 +618,8 @@ def test_a_rendition_is_judged_and_the_worst_are_dropped(mel):
     made, used = stand_in.convert(takes, shown, take_f0, voice_f0, shift=shift)
     assert made.shape == takes.shape and torch.equal(used, shift)
     scores = distill.judge(mel, takes, made, shown, shift, SR)
-    assert set(scores) == {"gross", "fine_cents", "voicing", "words", "words_floor", "voice", "apart", "level",
-                           "clipped", "onsets"}  # fmt: skip
+    assert set(scores) == {"gross", "fine_cents", "voicing", "lag_ms", "words", "words_floor", "voice", "apart",
+                           "level", "clipped", "onsets"}  # fmt: skip
     assert all(v.shape == (2,) and bool(torch.isfinite(v).all()) for v in scores.values())
     assert bool((scores["gross"] < 0.1).all()) and bool((scores["fine_cents"] < 50).all())
     assert bool((scores["voicing"] > 0.8).all())
@@ -627,9 +658,12 @@ def test_the_rehearsal_makes_pairs_with_the_teacher_and_teaches_from_them(tmp_pa
     assert "rehearsal: teacher" in text and "4 pairs made, 4 within every limit, 4 kept" in text
     assert "4 pairs from the teacher; 40% of the conversion batches are pairs" in text
     assert "the first lesson on pairs from the teacher" in text
+    assert "singers also read their words; 50% of their sung clips are taught with the spoken take" in text
     assert "clips of the hard kinds of singing are drawn 2 times as often" in text
     assert "every training stage ran, saved and resumed" in text
     assert "breath and roughness set to the new voice's" in text    # the conversion at the end, as in use
+    assert "rehearsal: evaluation (two clips, the benchmark left out)" in text
+    assert "eval, belting: 2 clips, pitch" in text and "[bench]" not in text
 
 
 def test_without_teacher_hours_the_stage_has_nothing_to_do_and_a_failing_teacher_stops_nothing(tmp_path, monkeypatch):
@@ -653,3 +687,222 @@ def test_without_teacher_hours_the_stage_has_nothing_to_do_and_a_failing_teacher
     assert molab.complete(tmp_path, "teacher", asked)               # nothing left to make
     assert molab.kept_pairs(tmp_path) == []                         # a pair whose file is not here is not a lesson
     assert "teacher" in molab.STAGES and molab.STAGES.index("teacher") < molab.STAGES.index("train")
+
+
+def test_a_stage_of_the_rehearsal_goes_on_until_it_has_taken_a_step(tmp_path):
+    # the rehearsal gives a stage a second or two. When the guard skipped the one step that fitted (a loss that
+    # is not a number), the stage read as one that cannot train, and the whole check failed on a healthy machine
+    quick = molab.argparse.Namespace(every_lesson=True)
+    assert molab.one_more(quick, 0, tmp_path) and not molab.one_more(quick, 1, tmp_path)
+    assert molab.one_more(quick, 3, tmp_path, least=4) and not molab.one_more(quick, 4, tmp_path, least=4)
+    assert not molab.one_more(molab.argparse.Namespace(), 0, tmp_path)   # a paid run ends when its hours do
+    (tmp_path / "stop").write_text("")
+    assert not molab.one_more(quick, 0, tmp_path)                        # and a stop that was asked for is a stop
+
+
+def test_a_singers_spoken_take_counts_as_speech_whatever_set_it_came_in(tmp_path):
+    # VocalSet's singers also read the words of their songs. Those takes were prepared as singing, drawn as
+    # singing and given to the teacher to "sing"; they are the one place a voice speaks and sings in the same set
+    assert molab.spoken_take("raw/vocalset/FULL/female1/excerpts/spoken/f1_row_spoken.wav")
+    assert molab.spoken_take(tmp_path / "anywhere" / "m3_caro_spoken.wav")
+    assert not molab.spoken_take("raw/vocalset/FULL/female1/arpeggios/belt/f1_arpeggios_belt_c_a.wav")
+    assert not molab.spoken_take("raw/emilia-yodas/extracted/EN-B000000/EN_B00000_S00001_W000000.wav")
+    tags = {"singer": "vocalset/f1", "technique": "plain", "domain": "singing"}
+    clips = [
+        {"path": "FULL/female1/excerpts/spoken/f1_row_spoken.wav", "accepted": True, "tags": dict(tags)},
+        {"path": "FULL/female1/arpeggios/belt/f1_arpeggios_belt_c_a.wav", "accepted": True,
+         "tags": {**tags, "technique": "belting"}},
+        {"path": "FULL/female1/excerpts/spoken/f1_dona_spoken.wav", "accepted": False, "tags": None},
+    ]  # fmt: skip
+    folder = tmp_path / "prepared" / "raw_vocalset"
+    folder.mkdir(parents=True)
+    (folder / "manifest.json").write_text(json.dumps({"clips": clips}))
+    records = molab.prepared_records(tmp_path)
+    assert [r["tags"]["domain"] for r in records] == ["speech", "singing"]      # the rejected take is left out
+    assert records[0]["dir"] == str(folder) and records[1]["tags"]["technique"] == "belting"
+    assert json.loads((folder / "manifest.json").read_text())["clips"][0]["tags"]["domain"] == "singing"  # as it was
+
+
+class FolderHub:
+    """A repo in a folder: what the calls of the pairs' mirror leave on the Hub, and what a pull finds there."""
+
+    def __init__(self, folder):
+        self.folder, self.uploads = folder, []
+
+    def _put(self, name, what):
+        target = self.folder / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(what, bytes):
+            target.write_bytes(what)
+        else:
+            shutil.copy2(what, target)
+
+    def upload_file(self, path_or_fileobj, path_in_repo, repo_id, commit_message=None):
+        self._put(path_in_repo, path_or_fileobj)
+        self.uploads.append(path_in_repo)
+
+    def create_commit(self, repo_id, operations, commit_message=None):
+        for operation in operations:
+            self._put(operation.path_in_repo, operation.path_or_fileobj)
+
+    def files(self):
+        return {str(p.relative_to(self.folder)) for p in self.folder.rglob("*") if p.is_file()}
+
+    def fetch(self, cache):
+        def get(name):
+            to = cache / name
+            to.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(self.folder / name, to)
+            return str(to)
+
+        return get
+
+
+def pairs_on_disk(root, count, hours=0.4):
+    folder = root / "teacher"
+    (folder / "pairs").mkdir(parents=True, exist_ok=True)
+    rows = [{"key": f"take{n}|voice{n % 3}", "file": f"pairs/{n:06d}.wav"} for n in range(count)]
+    for n, row in enumerate(rows):
+        (folder / row["file"]).write_bytes(bytes([n]) * 100)
+    (folder / "pairs.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows) + '{"key": "cut o')
+    (folder / "state.json").write_text(json.dumps({"hours": hours, "exhausted": False}))
+    return rows
+
+
+def test_the_teachers_pairs_go_to_a_private_repo_once_and_come_back_on_a_new_machine(tmp_path, monkeypatch):
+    # a session ends and the next one starts on another machine. Without this the stage made its pairs again
+    # there, with all of its hours, in every session of the run
+    said = []
+    hub = FolderHub(tmp_path / "hub")
+    monkeypatch.setattr(molab, "PAIRS_PER_SHARD", 2)
+    monkeypatch.setattr(molab, "token", lambda: "a-token")
+    monkeypatch.setattr(molab, "hub_api", lambda: hub)
+    monkeypatch.setattr(molab, "log", lambda *parts: said.append(" ".join(map(str, parts))))
+    first = tmp_path / "first"
+    rows = pairs_on_disk(first, 5)
+    here = molab.argparse.Namespace(hf_repo="someone/run", public=False, teacher_hours=1.0, root=str(first))
+    assert len(molab.pair_rows(first / "teacher")) == 5 and molab.pair_number(rows[4]) == 4   # no cut-off line
+    assert molab.push_pairs(here, first, finished_only=True)
+    assert hub.uploads == ["teacher/pairs-00000.tar", "teacher/pairs-00001.tar"]     # the fifth: a tar still filling
+    assert json.loads((hub.folder / "teacher" / "index.json").read_text())["rows"] == 4
+    assert molab.push_pairs(here, first) and hub.uploads[2:] == ["teacher/pairs-00002.tar"]
+    assert molab.push_pairs(here, first) and len(hub.uploads) == 3                   # nothing is sent twice
+    assert not list((first / "teacher").glob("*.tar"))                               # and no tar is left on the disk
+
+    second = tmp_path / "second"
+    there = molab.argparse.Namespace(hf_repo="someone/run", public=False, teacher_hours=1.0, root=str(second))
+    assert molab.pull_pairs(there, second, hub.files(), hub.fetch(second / "hf" / "pull")) == 5
+    assert [row["key"] for row in molab.pair_rows(second / "teacher")] == [row["key"] for row in rows]
+    assert (second / "teacher" / "pairs" / "000003.wav").read_bytes() == bytes([3]) * 100
+    assert molab.teacher_state(second)["hours"] == 0.4                               # the hours spent come along
+    assert molab.push_pairs(there, second) and len(hub.uploads) == 3                 # what came from there stays
+    assert molab.pull_pairs(there, second, hub.files(), hub.fetch(second / "hf" / "pull")) == 5   # nor pulled twice
+    assert sum("pairs of the teacher pulled" in line for line in said) == 1
+    (second / "teacher" / "pairs" / "000005.wav").write_bytes(b"\x05" * 100)         # the stage goes on there
+    assert (second / "teacher" / "pairs.jsonl").read_text().endswith('{"key": "cut o')   # half a line came along
+    assert len(molab.pair_rows(second / "teacher", mend=True)) == 5                  # the stage starts by mending it
+    with (second / "teacher" / "pairs.jsonl").open("a") as handle:
+        handle.write(json.dumps({"key": "take5|voice2", "file": "pairs/000005.wav"}) + "\n")
+    assert molab.push_pairs(there, second) and hub.uploads[3:] == ["teacher/pairs-00002.tar"]   # the tar that grew
+    assert json.loads((hub.folder / "teacher" / "index.json").read_text())["rows"] == 6
+
+    third = tmp_path / "third"
+    off = molab.argparse.Namespace(hf_repo="someone/run", public=False, teacher_hours=0.0, root=str(third))
+    assert molab.pull_pairs(off, third, hub.files(), hub.fetch(tmp_path / "cache")) == 0    # no teacher asked for
+    open_repo = molab.argparse.Namespace(hf_repo="someone/run", public=True, teacher_hours=1.0, root=str(first))
+    assert not molab.push_pairs(open_repo, first) and len(hub.uploads) == 4          # a rendition is a real voice
+    assert "not sent to a public repo" in said[-1]
+    no_repo = molab.argparse.Namespace(hf_repo="", public=False, teacher_hours=1.0, root=str(first))
+    assert not molab.push_pairs(no_repo, first)
+
+    def broken():
+        raise OSError("no route to the Hub")
+
+    monkeypatch.setattr(molab, "hub_api", broken)
+    (first / "teacher" / "sent.json").unlink()
+    assert not molab.push_pairs(here, first) and "were not sent (OSError" in said[-1]   # a help, never a stop
+
+
+def test_a_tar_from_the_hub_is_not_trusted_with_where_it_writes(tmp_path, monkeypatch):
+    import io
+    import tarfile
+
+    monkeypatch.setattr(molab, "log", lambda *parts: None)
+    hub = FolderHub(tmp_path / "hub")
+    (hub.folder / "teacher").mkdir(parents=True)
+    with tarfile.open(hub.folder / "teacher" / "pairs-00000.tar", "w") as tar:
+        for name in ("pairs/000000.wav", "../outside.wav", "pairs/../../outside.wav", "pairs/notes.txt",
+                     "/tmp/outside.wav"):  # fmt: skip
+            member = tarfile.TarInfo(name)
+            member.size = 4
+            tar.addfile(member, io.BytesIO(b"RIFF"))
+    index = {"per_shard": 2000, "rows": 1, "shards": {"pairs-00000.tar": 1, "../../else.tar": 1}}
+    (hub.folder / "teacher" / "index.json").write_text(json.dumps(index))
+    (hub.folder / "teacher" / "pairs.jsonl").write_text(json.dumps({"key": "a|b", "file": "pairs/000000.wav"}) + "\n")
+    root = tmp_path / "run" / "deep"
+    args = molab.argparse.Namespace(hf_repo="someone/run", public=False, teacher_hours=1.0, root=str(root))
+    assert molab.pull_pairs(args, root, hub.files(), hub.fetch(tmp_path / "cache")) == 1
+    written = sorted(str(p.relative_to(tmp_path / "run")) for p in (tmp_path / "run").rglob("*") if p.is_file())
+    assert written == ["deep/teacher/pairs.jsonl", "deep/teacher/pairs/000000.wav", "deep/teacher/sent.json"]
+    assert not list(tmp_path.glob("outside.wav")) and not (tmp_path / "run" / "outside.wav").exists()
+
+
+def test_evaluation_takes_its_clips_in_turn_from_every_kind_and_singer():
+    # the first fifty clips in the order of the files were one singer's arpeggios: a model that slips on a
+    # belt or on a fast run was scored on neither
+    names = ("belting", "vibrato", "trillo", "trill", "fast_forte", "fast_piano", "messa", "plain", "", "breathy")
+    kinds = [distill.kind_of(name) for name in names]
+    assert kinds == ["belting", "vibrato", "trills", "trills", "fast runs", "fast runs", "swells", "other", "other",
+                     "other"]  # fmt: skip
+    assert all(distill.is_hard(name) == (kind != "other") for name, kind in zip(names, kinds, strict=True))
+    clips = [("belt", 1), ("belt", 2), ("belt", 3), ("run", 1), ("plain", 1), ("plain", 2)]
+    assert molab.spread_over(clips, lambda clip: clip[0], 4) == [("belt", 1), ("run", 1), ("plain", 1), ("belt", 2)]
+    assert molab.spread_over(clips, lambda clip: clip[0], 99) == [("belt", 1), ("run", 1), ("plain", 1), ("belt", 2),
+                                                                  ("plain", 2), ("belt", 3)]  # fmt: skip
+    assert molab.spread_over([], len, 3) == [] and molab.spread_over(clips, lambda clip: clip[0], 0) == []
+
+
+def test_a_pair_names_its_clips_and_not_where_they_were_on_the_machine_that_made_it(tmp_path):
+    # a row held "/workspace/run/prepared/raw_vocalset" and the path of the raw file: on the next machine, or
+    # under another root, every lesson on pairs would have failed to find its take
+    old = {"dir": "/somewhere/else/prepared/raw_vocalset", "path": "/somewhere/else/raw/vocalset/f1/f1_belt_a.wav"}
+    new = {"dir": "raw_vocalset", "path": "f1_belt_a.wav"}
+    want = tmp_path / "prepared" / "raw_vocalset" / "f1_belt_a.vocal.wav"
+    assert molab.prepared_file(tmp_path, old) == want == molab.prepared_file(tmp_path, new)
+    voice = {"dir": "raw_vocalset", "path": "m2_row_spoken.wav", "singer": "vocalset/m2", "domain": "singing"}
+    rows = [{"file": f"pairs/{n:06d}.wav", "source": dict(new), "voice": dict(voice), "forward": True}
+            for n in range(2)]  # fmt: skip
+    rows[1]["source"]["path"] = "f1_gone.wav"                      # a take that was not prepared on this machine
+    (tmp_path / "teacher" / "pairs").mkdir(parents=True)
+    (tmp_path / "teacher" / "manifest.json").write_text(json.dumps({"pairs": rows}))
+    for row in rows:
+        (tmp_path / "teacher" / row["file"]).write_bytes(b"RIFF")
+    assert molab.kept_pairs(tmp_path) == []                         # no take here yet: nothing to teach from
+    want.parent.mkdir(parents=True)
+    want.write_bytes(b"RIFF")
+    kept = molab.kept_pairs(tmp_path)
+    assert [row["file"] for row in kept] == ["pairs/000000.wav"] and kept[0]["forward"] is False   # no voice clip
+    (want.parent / "m2_row_spoken.vocal.wav").write_bytes(b"RIFF")
+    assert molab.kept_pairs(tmp_path)[0]["forward"] is True
+
+
+def test_a_renditions_notes_are_judged_where_they_line_up_with_the_take():
+    # on real takes the teacher sang the right notes 8 to 16 ms early or late. Frame against frame a fast run
+    # then read 62 to 66 cents wrong, and the takes the pairs are made for were the ones turned away
+    scale = [0, 2, 4, 5, 7, 9, 11, 12, 11, 9, 7, 5, 4, 2]
+    per = int(0.1 * RATE)
+    asked = 330.0 * 2 ** (torch.tensor([scale[(i // per) % len(scale)] for i in range(400)]).float() / 12)
+    asked[50:60] = 0.0                                              # a breath
+    early = torch.roll(asked, -1)                                   # the same notes, a frame early
+    kept = distill.melody_kept(asked[None], early[None], RATE)
+    assert float(kept["fine_cents"]) < 1 and float(kept["gross"]) == 0
+    assert float(kept["lag_ms"]) == pytest.approx(-10.67, abs=0.1)
+    plain = distill.melody_kept(asked[None], early[None], RATE, reach_seconds=0.0)
+    assert float(plain["fine_cents"]) > 40 and float(plain["lag_ms"]) == 0     # frame against frame: "out of tune"
+    sharp = distill.melody_kept(asked[None], (asked * 2 ** (60 / 1200))[None], RATE)
+    assert float(sharp["fine_cents"]) == pytest.approx(60, abs=1) and float(sharp["lag_ms"]) == 0   # no lag helps
+    other = distill.melody_kept(asked[None], (asked * 2 ** (7 / 12))[None], RATE)
+    assert float(other["gross"]) > 0.9                              # other notes are other notes at any lag
+    both = distill.melody_kept(torch.stack([asked, asked]), torch.stack([early, asked]), RATE)
+    assert both["lag_ms"].tolist() == pytest.approx([-10.67, 0.0], abs=0.1)    # each row at its own lag
+    assert int(0.022 * 25.0) == 0                                   # frames of 40 ms: nothing is slid
