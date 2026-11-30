@@ -3436,7 +3436,9 @@ def stage_train(args) -> None:
                         # depends on how fine the units are, so the measure is the usual lesson: the same clip
                         # merely played faster or slower keeps this many
                         usual = (semantic[:few] == said[:few]).float().mean(-1)
-                        use = agreement >= args.cycle_agree * usual
+                        # (and never under one code in twenty: a clip whose own shifted copy kept nothing
+                        # would otherwise let anything through)
+                        use = agreement >= (args.cycle_agree * usual).clamp(min=0.05)
                         semantic = semantic.clone()
                         semantic[:few] = torch.where(use[:, None], codes, semantic[:few])
                         cycled = int(use.sum())
@@ -3598,7 +3600,8 @@ def stage_eval(args) -> None:
         log("no validation singers yet (too few singers for the split): evaluating on training clips, optimistic")
         held = [r for r, _ in sung][: args.eval_clips]
     results = {
-        "clips": len(held), "f0_rmse_cents": [], "speaker_similarity": [], "glitch_rate": [], "buzz_db": [],
+        "clips": len(held), "f0_rmse_cents": [], "f0_gross": [], "speaker_similarity": [], "glitch_rate": [],
+        "buzz_db": [],
         "hnr_db": [], "sync_lag_ms": [], "robotic": [], "register_pops_per_minute": [], "rounds": [], "fallbacks": [],
         "passed": [],
     }  # fmt: skip
@@ -3643,7 +3646,8 @@ def stage_eval(args) -> None:
             )
             audio = audio.cpu()
         final = report.final
-        results["f0_rmse_cents"].append(final["f0_rmse_cents"])
+        results["f0_rmse_cents"].append(final["f0_rmse_cents"])  # over the frames within 300 cents of the pitch
+        results["f0_gross"].append(final.get("f0_gross", 0.0))  # and the share of frames further off than that
         with torch.no_grad():
             sim = speaker_similarity(speaker_encoder(codec.listen(audio[None].to(device))), speaker_encoder(frames))
         results["speaker_similarity"].append(float(sim))

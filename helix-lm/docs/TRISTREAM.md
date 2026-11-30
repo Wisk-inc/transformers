@@ -985,7 +985,9 @@ same few hours of singing thousands of times. The danger moves from "too few ste
   clips with fixed noise, sung and spoken apart. The best one by the sung score is kept as `best.pt`, and
   evaluation, the benchmark and conversion use it. If the score stays more than 2 % past its best for six
   hours of training, the stage ends early and says how many hours it did not use (`--patience-hours 0` trains
-  to the end). The model is then the one from before it started to learn its clips by heart.
+  to the end). The model is then the one from before it started to learn its clips by heart. The sung clips
+  of that score are VocalSet's five benchmark singers. The model is never trained on them, but the checkpoint
+  is chosen by them, so the benchmark's numbers for those singers lean a little in the model's favour.
 * **Dropout** of 0.1 in the model's encoders (`--dropout`).
 * **More speech** (300 hours where 150 were fetched), because voices and words come from speech, and a fifth
   of every batch stays spoken to the end.
@@ -995,7 +997,8 @@ same few hours of singing thousands of times. The danger moves from "too few ste
   target is still the real clip. The speed change of the usual lesson only makes the same singer smaller or
   larger; this is a different voice altogether, so what the units still carry of the singer stops helping. A
   rendition that lost the words is not used: it must keep at least half as many content codes as the same
-  clip merely played at another speed keeps, a measure that sets itself whatever the number of units.
+  clip merely played at another speed keeps (and never fewer than one in twenty), a measure that sets itself
+  whatever the number of units.
 * **The pitch is checked** (`--pitch-weight`). The frames a step would produce are read by the reader and
   must be at the pitch that was asked for, next to the checks of content and voice. All three now start at
   zero and grow over the first 2,000 steps, while the readers learn.
