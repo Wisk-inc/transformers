@@ -12,7 +12,9 @@ waveform into inputs is here now, and the three callers use it:
 * :func:`pitch_track` is the pitch, and how far each frame is from periodic, on the codec's own time line,
   computed where the audio is (the GPU in training);
 * :func:`clip_inputs` and :func:`prompt_inputs` are the model's inputs for a clip and for a voice prompt, by
-  the recipe the model's configuration names (``noise_input``, ``level_peak``).
+  the recipe the model's configuration names (``noise_input``, ``level_peak``);
+* :func:`texture_of` and :func:`with_texture` take how breathy or rough a voice is from the voice that is
+  asked for, and leave the clip only the say in where the breaths and consonants fall (2.8).
 
 ``codec`` is either backend: the codec of this package or :class:`helix_lm.audio.pretrained.MelCodec`.
 """
@@ -147,6 +149,65 @@ def prompt_inputs(codec, config, wave: torch.Tensor, sample_rate: int, frames: t
     }
 
 
+#: the channels of the measured noise stream (``tristream.measured_noise``) and the range each lives in
+TEXTURE_CHANNELS = 4
+_TEXTURE_TOP = (1.0, 1.0, 1.0, 1.5)
+
+
+def texture_of(noise: torch.Tensor, f0: torch.Tensor, least: int = 8) -> torch.Tensor:
+    """The texture of a voice: the middle value of each measured channel of ``noise (B, T, C)`` over its voiced
+    frames (``f0 (B, T) > 0``), ``(B, 4)``. How far from periodic the voice is while it sings, how much of it
+    is above 4 kHz, how flat its spectrum is. A row with fewer than ``least`` voiced frames gives nan: nothing
+    is known of its voice."""
+    t = min(noise.shape[1], f0.shape[1])
+    voiced = f0[:, :t] > 0
+    values = noise[:, :t, :TEXTURE_CHANNELS].float()
+    values = torch.where(voiced[..., None], values, torch.full_like(values, float("nan")))
+    middle = values.nanmedian(dim=1).values
+    return torch.where((voiced.sum(1) >= least)[:, None], middle, torch.full_like(middle, float("nan")))
+
+
+def with_texture(noise: torch.Tensor, f0: torch.Tensor, of_voice: torch.Tensor, own: torch.Tensor | None = None,
+                 amount: float = 1.0) -> torch.Tensor:  # fmt: skip
+    """
+    ``noise (B, T, C)`` with the texture of another voice: its voiced frames are moved, channel by channel, by
+    the distance between that voice's texture ``of_voice (B, 4)`` and the clip's ``own`` (measured on the clip
+    when not given). The clip keeps what changes from frame to frame (a breathy onset, a note that roughens),
+    and the level all of it sits at comes from the voice that is asked for. Unvoiced frames, where the
+    consonants and the breaths are, stay as they were measured. ``amount`` is how much of the move is made.
+
+    The noise stream measures the sound of the clip, and an airy singer measures airy on every note. In
+    training that is the right answer, because the clip and the voice asked for are the same singer. In a
+    conversion they are not, and the airy measurements told the model to sing the new voice airy: the old
+    singer with a new colour. Where a voice is unknown (nan in either texture) nothing is moved.
+    """
+    if amount <= 0:
+        return noise
+    t = min(noise.shape[1], f0.shape[1])
+    if own is None:
+        own = texture_of(noise, f0)
+    shift = amount * (of_voice.to(noise.device).float() - own.to(noise.device).float())
+    shift = torch.where(torch.isfinite(shift), shift, torch.zeros_like(shift))
+    top = torch.tensor(_TEXTURE_TOP, device=noise.device)
+    out = noise.clone()
+    voiced = (f0[:, :t] > 0)[..., None]
+    part = noise[:, :t, :TEXTURE_CHANNELS].float()
+    part = torch.where(voiced, torch.minimum((part + shift[:, None]).clamp(min=0.0), top), part)
+    out[:, :t, :TEXTURE_CHANNELS] = part.to(noise.dtype)
+    return out
+
+
+@torch.no_grad()
+def texture_of_wave(config, wave: torch.Tensor, sample_rate: int, hop: int) -> torch.Tensor | None:
+    """:func:`texture_of` for a sound ``wave (N,)`` of any length (a whole vocal), without the codec; None for
+    a model whose noise stream does not read measurements."""
+    if not measured(config) or wave.numel() < 4 * hop:
+        return None
+    frames = wave.shape[-1] // hop
+    f0, aperiodicity = pitch_track(wave[None], sample_rate, sample_rate / hop, frames)
+    return texture_of(measured_noise(wave[None], sample_rate, hop, frames, aperiodicity), f0)
+
+
 def gates_for(config, **overrides):
     """The fail-safe loop's gates for a model: its frame rate, and a fine rate that is a whole multiple of it
     (100 a second for a codec at 25 or 50; the frame rate itself for one at 75 or 93.75, where rounding the
@@ -169,4 +230,7 @@ __all__ = [
     "noise_input",
     "pitch_track",
     "prompt_inputs",
+    "texture_of",
+    "texture_of_wave",
+    "with_texture",
 ]

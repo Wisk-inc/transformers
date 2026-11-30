@@ -8,8 +8,9 @@ The voice-swap pipeline: a full song plus a reference voice in, the same song su
 Each step is a function here so a product can swap any of them for a stronger component (an open separator
 with a licence, a trained TriStream-2, a dedicated dereverberator). The pipeline never invents what it cannot
 measure: when the input vocal has a room, the output gets the same room; when the reference voice cannot reach
-the melody, the melody is moved by octaves or compressed and the log says so; when the result fails a gate
-(bleed, glitches, pitch error), the report says which.
+the melody, the melody is moved (by octaves on a song, so it stays in the key of the band) and the log says by
+how much and what is still out of reach; when the result fails a gate (bleed, glitches, pitch error), the
+report says which.
 """
 
 from __future__ import annotations
@@ -22,8 +23,21 @@ import torch
 from ..audio.singing import estimate_f0
 from .analysis import AnalysisResult, analyze, reverb_time
 from .effects import detect_glitches, limit, match_reverb, place_in_mix, repair_glitches, retune
-from .harmony import fit_to_range
-from .inputs import at_level, clip_inputs, gates_for, hop_of, level_of, pitch_track, prompt_inputs
+from .inputs import (
+    at_level,
+    clip_inputs,
+    gates_for,
+    hop_of,
+    level_of,
+    measured,
+    pitch_track,
+    prompt_inputs,
+    texture_of,
+    texture_of_wave,
+    with_texture,
+)
+from .key import moved, plan_for_reference, transpose
+from .lead import split_lead
 from .separation import BandSplitSeparator, bleed_report, harmonic_gate, try_pretrained
 from .tristream import resample_pitch, stretch_known
 
@@ -68,6 +82,10 @@ class Converter:
         self.chunk_seconds = 30.0
         self.candidates = 1  # tries per conversion; the best by voice and words is kept (see best_of)
         self.guidance = 1.0  # above 1 sharpens the voice; load_converter sets it for a model taught for it
+        # how much of the new voice's texture (how breathy, how rough it is while it sings) replaces the
+        # vocal's own in what the noise stream is told (see inputs.with_texture); load_converter sets 1
+        self.texture = 0.0
+        self._texture: tuple | None = None  # (the new voice's texture, the whole vocal's), for every chunk
         self._prompt: tuple | None = None  # the voice prompt of the last reference, kept across chunks
         self.anchors: torch.Tensor | None = None  # frames where the song turns: chunk edges snap to them
 
@@ -125,26 +143,60 @@ class Converter:
         self._prompt = (key, prompt)
         return prompt
 
-    def best_of(self, batch: dict, steps: int, speaker: torch.Tensor) -> torch.Tensor:
-        """``self.candidates`` tries from different noise, each judged by how near the speaker encoder hears
-        it to the voice asked for, plus half the share of frames whose content codes are the input's (the codec
-        of this package reads them from the frames; the pretrained backend turns the frames into sound and
-        hears it). The best is kept. Flow sampling is a draw; taking the best of a few by the model's own
-        judges costs only time at conversion, and none in training."""
+    def best_of(self, batch: dict, steps: int, speaker: torch.Tensor, source: torch.Tensor | None = None,
+                f0: torch.Tensor | None = None, sample_rate: int = 24000) -> torch.Tensor:  # fmt: skip
+        """``self.candidates`` tries from different noise, each judged, and the best kept. Flow sampling is a
+        draw; taking the best of a few by the model's own judges costs only time at conversion, and none in
+        training. The judges:
+
+        * the voice: how near the speaker encoder hears the try to the voice asked for;
+        * the words: half the share of frames whose content codes are the input's (the codec of this package
+          reads them from the frames; the pretrained backend turns the frames into sound and hears it);
+        * the held notes (2.8): the voice again, heard on the long notes alone (``f0`` steady for 0.4 s and
+          more). A note held for two seconds is where a voice shown for four seconds of speech drifts back to
+          a voice like any other, and the mean over a whole chunk hides it;
+        * the pitch (2.8, with ``source`` and ``f0``): the share of voiced frames more than three semitones
+          off the melody asked for counts double against a try, and its fine error a little;
+        * the consonants (2.8, with ``source``): how much of the input's onsets the try keeps.
+
+        The last two listen to the sound, so they need a backend that makes it here (the pretrained one)."""
         best, best_score = None, float("-inf")
+        held = held_mask(f0, self.codec.config.frame_rate) if f0 is not None else None
+        want = torch.nn.functional.normalize(speaker.float(), dim=-1)
         for seed in range(max(1, self.candidates)):
             frames = self.model.sample(batch, steps=steps, guidance=self.guidance,
                                        generator=torch.Generator().manual_seed(1000 + seed))  # fmt: skip
             with torch.no_grad():
                 heard = torch.nn.functional.normalize(self.speaker_encoder(frames).float(), dim=-1)
-                score = float((heard * torch.nn.functional.normalize(speaker.float(), dim=-1)).sum(-1).mean())
+                score = float((heard * want).sum(-1).mean())
                 if batch.get("semantic") is not None:
                     codes = self.codec.content_of_frames(frames)  # the content codes of what was produced
                     n = min(codes.shape[1], batch["semantic"].shape[1])
                     score += 0.5 * float((codes[:, :n] == batch["semantic"][:, :n]).float().mean())
+                if held is not None and int(held[: frames.shape[1]].sum()) >= 40:
+                    notes = frames[:, : held.numel()][:, held[: frames.shape[1]]]
+                    on_notes = torch.nn.functional.normalize(self.speaker_encoder(notes).float(), dim=-1)
+                    score += 0.5 * float((on_notes * want).sum(-1).mean())
+                if source is not None and f0 is not None and getattr(self.codec, "backend", "own") != "own":
+                    score += self._heard(frames, source, f0, sample_rate)
             if score > best_score:
                 best, best_score = frames, score
         return best
+
+    def _heard(self, frames: torch.Tensor, source: torch.Tensor, f0: torch.Tensor, sample_rate: int) -> float:
+        """What listening to a try adds to its score: its pitch against the melody asked for, and its onsets
+        against the input's. A judge that cannot be run adds nothing."""
+        from .artifacts import consonant_sharpness
+        from .failsafe import pitch_errors
+
+        try:
+            wave = self.codec.decode_frames(frames)[0, 0].float()
+            pitch = pitch_errors(wave, f0, sample_rate, self.codec.config.frame_rate)
+            n = min(wave.numel(), source.numel())
+            kept = consonant_sharpness(wave[:n].cpu(), source[:n].float().cpu(), sample_rate)["ratio"]
+            return -2.0 * pitch["gross"] - pitch["rmse_cents"] / 200.0 + 0.3 * min(1.0, float(kept))
+        except Exception:
+            return 0.0
 
     def convert(
         self,
@@ -165,8 +217,31 @@ class Converter:
         gain, top = 1.0, float(vocal.abs().max()) if vocal.numel() else 0.0
         if self.level() > 0 and top > 1e-4:
             gain = 0.7 * self.level() / top
-        out, how = self._convert(vocal * gain, f0_hz, speaker, sample_rate, steps, reference, quality, tract_ratio)
+        self._texture = self._textures(vocal * gain, reference, sample_rate)
+        try:
+            out, how = self._convert(vocal * gain, f0_hz, speaker, sample_rate, steps, reference, quality,
+                                     tract_ratio)  # fmt: skip
+        finally:
+            textured, self._texture = self._texture is not None, None
+        if textured:
+            how += ", breath and roughness set to the new voice's"
         return out / gain, how
+
+    def _textures(self, vocal: torch.Tensor, reference, sample_rate: int) -> tuple | None:
+        """The texture of the voice asked for (from its prompt) and of the whole vocal, for
+        :func:`inputs.with_texture`: measured once, so that every chunk of a long track is moved by the same
+        amount and a breathy verse stays breathier than the chorus. None when there is nothing to do."""
+        config = self.model.config
+        if self.texture <= 0 or not measured(config) or not torch.is_tensor(reference):
+            return None
+        prompt = self.voice_prompt(reference, sample_rate)
+        if "prompt_noise" not in prompt:
+            return None
+        of_voice = texture_of(prompt["prompt_noise"], prompt["prompt_f0"])
+        own = texture_of_wave(config, vocal.to(self.device()).float(), sample_rate, hop_of(self.codec, sample_rate))
+        if own is None or not bool(torch.isfinite(of_voice).any()) or not bool(torch.isfinite(own).any()):
+            return None
+        return of_voice, own
 
     def _convert(
         self, vocal, f0_hz, speaker, sample_rate, steps=16, reference=None, quality=None, tract_ratio=None
@@ -184,8 +259,11 @@ class Converter:
         made = clip_inputs(self.codec, config, vocal[None], sample_rate, f0=f0_hz[None])  # as training made them
         frames, f0, codes = made["frames"], made["f0"], made["semantic"]
         t = frames.shape[1]
+        noise = made["noise"]
+        if self._texture is not None:  # how breathy the voice is comes from the voice, not from the vocal
+            noise = with_texture(noise, f0, self._texture[0], self._texture[1], self.texture)
         batch = {
-            "source": made["source"], "noise": made["noise"], "frames": frames,
+            "source": made["source"], "noise": noise, "frames": frames,
             "phonemes": torch.full((1, 1), -1, dtype=torch.long, device=device), "speaker": speaker,
         }  # fmt: skip
         if int(codes.max()) < config.semantic_codebook:  # a model trained with this codec's content codes
@@ -213,8 +291,8 @@ class Converter:
             return fit_to(wave, vocal.shape[-1]).to(home), how
         how = f"converted with TriStream-2 in {steps} flow steps"
         if self.candidates > 1 and self.speaker_encoder is not None:
-            out_frames = self.best_of(batch, steps, speaker)
-            how += f", the best of {self.candidates} tries by voice and words"
+            out_frames = self.best_of(batch, steps, speaker, vocal, f0[0], sample_rate)
+            how += f", the best of {self.candidates} tries by voice, words, held notes, pitch and consonants"
         else:
             out_frames = self.model.sample(batch, steps=steps, guidance=self.guidance)
         if "prompt_frames" in batch:
@@ -261,6 +339,35 @@ class Converter:
         how = f"{len(hows)} chunks on one grid; drift {drift['ms_per_minute']:+.1f} ms/min, "
         how += f"offset {drift['offset_ms']:+.0f} ms"
         return fit_to(wave, vocal.shape[-1]), how
+
+
+def held_mask(f0_hz: torch.Tensor, frame_rate: float, seconds: float = 0.4, cents: float = 80.0) -> torch.Tensor:
+    """Where a melody ``f0_hz (T,)`` holds a note: frames in a voiced run of ``seconds`` and more whose pitch,
+    with its vibrato averaged out (the middle value over 150 ms), stays within ``cents`` of the run's middle."""
+    f0 = f0_hz.flatten().float()
+    voiced = f0 > 0
+    out = torch.zeros_like(voiced)
+    if int(voiced.sum()) < 3:
+        return out
+    k = max(1, int(0.15 * frame_rate)) | 1
+    log = 1200.0 * torch.log2(f0.clamp(min=1.0))
+    padded = torch.nn.functional.pad(log[None, None], (k // 2, k // 2), mode="replicate")[0, 0]
+    smooth = padded.unfold(0, k, 1).median(-1).values
+    need = int(seconds * frame_rate)
+    start = None
+    for i in range(f0.numel() + 1):
+        inside = i < f0.numel() and bool(voiced[i])
+        if inside and start is not None and abs(float(smooth[i] - smooth[start:i].median())) > cents:
+            if i - start >= need:
+                out[start:i] = True
+            start = i
+        elif inside and start is None:
+            start = i
+        elif not inside and start is not None:
+            if i - start >= need:
+                out[start:i] = True
+            start = None
+    return out
 
 
 def chunk_for(config) -> float:
@@ -336,6 +443,7 @@ def load_converter(root: str | Path, size: str = "ts-765m", device: str | torch.
     converter.chunk_seconds = chunk_for(config)
     converter.candidates = 3
     converter.guidance = 2.0 if getattr(config, "guide_prompt", False) else 1.0  # a model taught for guidance
+    converter.texture = 1.0 if measured(config) else 0.0  # the breath of the new voice, not of the old one
     return converter
 
 
@@ -363,13 +471,35 @@ def swap_voice(
     singer_reference: torch.Tensor | None = None,
     vocal_db_above: float = 2.0,
     gate_harmonics: bool = True,
+    key: str | int | float = "octave",
+    reference_kind: str = "auto",
+    backing: str = "keep",
 ) -> tuple[torch.Tensor, SwapReport]:
     """
-    ``song``: a full mix; ``reference``: the voice to put on it; ``singer_reference``: for a duet, a clip of the
-    singer to replace (the other voice is kept). Returns the new mix and a report.
+    ``song``: a full mix, mono ``(N,)`` or stereo ``(2, N)``; ``reference``: the voice to put on it;
+    ``singer_reference``: for a duet, a clip of the singer to replace (the other voice is kept). Returns the
+    new mix (mono) and a report.
+
+    ``key`` is how the melody may be moved to where the new voice can sing it (:mod:`helix_lm.music.key`):
+    ``"octave"`` by whole octaves, so that it stays in the key of the accompaniment; ``"free"`` by any number
+    of semitones, the accompaniment moved with it; a number; or ``"none"``. ``reference_kind`` says whether
+    the reference is ``"spoken"`` or ``"sung"`` (``"auto"`` when that is not known: see
+    :func:`helix_lm.music.key.plan_for_reference`).
+
+    A stereo song has its vocals split into the lead, which is converted, and what is spread around it:
+    harmonies, doubles (:mod:`helix_lm.music.lead`). ``backing`` says what becomes of those: ``"keep"`` lays
+    them under the new lead as they are, ``"drop"`` leaves them out, ``"convert"`` sings each side in the new
+    voice as well.
     """
+    if backing not in ("keep", "drop", "convert"):
+        raise ValueError(f"backing is 'keep', 'drop' or 'convert', not {backing!r}")
     converter = converter or Converter()
     notes = []
+    stereo = song if song.dim() == 2 and song.shape[0] >= 2 else None
+    if song.dim() == 2:
+        song = song.mean(0)
+    if reference.dim() == 2:
+        reference = reference.mean(0)
     # 0. intake: measure the inputs, clean what the measurement calls for, keep the quality as a condition
     from .intake import assess_input, clean_input
 
@@ -378,6 +508,8 @@ def swap_voice(
         song, applied = clean_input(song, sample_rate, intake)
         if applied:
             notes.append(f"song intake ({intake['kind']}, quality {intake['quality']:.2f}): " + "; ".join(applied))
+            if stereo is not None:  # each channel is cleaned the same way, so that they still belong together
+                stereo = torch.stack([clean_input(channel, sample_rate, intake)[0] for channel in stereo[:2]])
     ref_intake = assess_input(reference, sample_rate)
     if ref_intake["quality"] < 0.85:
         reference, applied = clean_input(reference, sample_rate, ref_intake)
@@ -385,11 +517,21 @@ def swap_voice(
             notes.append(f"reference intake ({ref_intake['kind']}): " + "; ".join(applied))
     # 1. separation: a pretrained open separator when installed, the band-split model when given, else a notch
     pretrained = try_pretrained()
+    rest = None  # the vocals that are not the lead: (2, N), from a stereo song
     if pretrained is not None:
-        stems = pretrained(song, sample_rate)
+        stems = pretrained(song if stereo is None else stereo, sample_rate, stereo=stereo is not None)
         vocal = stems["vocals"]
         instrumental = sum(v for k, v in stems.items() if k != "vocals")
         notes.append("separated with HT-Demucs (MIT)")
+        if stereo is not None:
+            instrumental = instrumental.mean(0)
+            vocal, rest, split = split_lead(vocal, sample_rate)
+            if split["split"]:
+                fate = {"keep": "kept as it is", "drop": "left out", "convert": "converted side by side"}[backing]
+                notes.append(f"lead taken from the middle of the stereo picture; {split['rest_share']:.0%} of the "
+                             f"vocals' power is spread around it (harmonies, doubles) and is {fate}")  # fmt: skip
+            else:
+                rest = None
     elif separator is not None:
         with torch.no_grad():
             out = separator(song[None])[0]
@@ -431,40 +573,35 @@ def swap_voice(
         spec = separator.stft(vocal[None])
         gated = harmonic_gate(spec, f0, sample_rate, separator.config.n_fft)
         vocal = separator.istft(gated, vocal.shape[-1])[0]
-    # 4. range: can the new voice sing it? (octaves first, compression last)
-    voiced = f0[f0 > 0]
-    range_action = "as is"
+    # 4. the key: where the new voice can sing, and the interval that puts the melody there. Nothing is
+    #    squeezed: what is still out of reach is sung as written, and the report says how much of it
     ref_f0 = estimate_f0(reference[None], sample_rate, frame_rate=25)[0]
     ref_voiced = ref_f0[ref_f0 > 0]
-    if voiced.numel() > 5 and ref_voiced.numel() > 5:
-        midi = (69 + 12 * torch.log2(voiced / 440.0)).round().long().tolist()
-        low = int(69 + 12 * torch.log2(ref_voiced.quantile(0.05) / 440.0)) - 2
-        high = int(69 + 12 * torch.log2(ref_voiced.quantile(0.95) / 440.0)) + 4
-        fitted, range_action = fit_to_range(midi, low, high)
-        if range_action != "as is":
-            shift = sum(fitted) / len(fitted) - sum(midi) / len(midi)
-            f0 = torch.where(f0 > 0, f0 * 2 ** (shift / 12), f0)
-            notes.append(f"melody moved for the new voice's range: {range_action}")
+    plan = plan_for_reference(f0, ref_f0, mode=key, kind=reference_kind)
+    semitones = float(plan["semitones"])
+    range_action = f"moved {semitones:+.0f} semitones" if semitones else "as is"
+    if semitones or plan["after"]["above"] > 0.02 or plan["after"]["below"] > 0.02:
+        notes.append(plan["how"])
+    f0 = moved(f0, semitones)
     if captured["autotuned"] and analysis is not None:
         f0 = retune(f0, analysis.key[0], analysis.key[1], speed=0.9)
-    # 4b. register: what the new voice can do with this melody, and the bounded formant move
-    from .register import comfortable_range, register_plan, tract_ratio_curve, tract_scale
+    # 4b. register: what the new voice can do with this melody where it now sits, and the bounded formant move
+    from .register import register_plan, tract_ratio_curve, tract_scale
 
     tract_ratio = None
+    voiced = f0[f0 > 0]
     if voiced.numel() > 5 and ref_voiced.numel() > 5:
-        ref_range = comfortable_range(reference, sample_rate)
-        plan = register_plan(
-            ref_range,
-            (float(voiced.quantile(0.05)), float(voiced.quantile(0.95))),
-            tract_scale(reference, sample_rate),
-        )
+        voice = plan["voice"]  # its limits; the voice is at ease a little inside them
+        ref_range = (voice["low"] * 2 ** (2 / 12), voice["high"] * 2 ** (-4 / 12))
+        sung = (float(voiced.quantile(0.05)), float(voiced.quantile(0.95)))
+        register = register_plan(ref_range, sung, tract_scale(reference, sample_rate))
         tract_ratio = tract_ratio_curve(f0, ref_range, 25.0)  # per frame and smooth: no wall at a register break
         where = (
-            f"{plan['semitones_below']:.0f} st below the voice's bottom"
-            if plan["semitones_below"] > plan["semitones_above"]
-            else f"{plan['semitones_above']:.0f} st above the voice's top"
+            f"{register['semitones_below']:.0f} st below the voice's bottom"
+            if register["semitones_below"] > register["semitones_above"]
+            else f"{register['semitones_above']:.0f} st above the voice's top"
         )
-        notes.append(f"register: {plan['register']} ({where}); {plan['action']}")
+        notes.append(f"register: {register['register']} ({where}); {register['action']}")
     # 5. convert (the intake quality and the register plan travel with the batch)
     if analysis is not None:
         from .longform import transition_frames
@@ -487,6 +624,27 @@ def swap_voice(
         vocal, f0, speaker, sample_rate, reference=reference, quality=intake["quality"], tract_ratio=tract_ratio
     )
     notes.append(how)
+    # 5b. the vocals around the lead, and an accompaniment that has to follow a move that is not whole octaves
+    bed = torch.zeros_like(song)
+    if rest is not None and backing != "drop":
+        bed = rest.mean(0)
+        if backing == "convert" and converter.model is not None:
+            sides = []
+            for side in rest:
+                if float(side.pow(2).mean()) < 1e-3 * float(vocal.pow(2).mean().clamp(min=1e-9)):
+                    sides.append(side)  # next to nothing on this side: nothing to sing
+                    continue
+                line = moved(estimate_f0(side[None], sample_rate, frame_rate=rate)[0], semitones)
+                sides.append(converter.convert(side, line, speaker, sample_rate, reference=reference,
+                                               quality=intake["quality"])[0])  # fmt: skip
+            bed = torch.stack(sides).mean(0)
+    if semitones % 12 and float(instrumental.abs().max()) > 0:
+        instrumental = transpose(instrumental, semitones, sample_rate)
+        if rest is not None and backing == "keep":
+            bed = transpose(bed, semitones, sample_rate)
+        notes.append(f"the accompaniment was moved {semitones:+.0f} semitones with the melody (a phase vocoder: "
+                     "attacks come out softer; key='octave' leaves it untouched)")  # fmt: skip
+    instrumental = instrumental + bed
     # 6. re-apply the room (per band, with its pre-delay), place in the mix, gates
     converted = match_reverb(converted, sample_rate, captured["reverb"], 0.0, room=captured.get("room"))
     before = detect_glitches(converted, sample_rate)

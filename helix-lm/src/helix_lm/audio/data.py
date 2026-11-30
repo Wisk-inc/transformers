@@ -141,6 +141,19 @@ def read_wave(path: str | Path, sample_rate: int = 24000) -> torch.Tensor:
     return resample(audio, rate, sample_rate)
 
 
+def read_channels(path: str | Path, sample_rate: int = 24000) -> torch.Tensor:
+    """A sound file -> float32 ``(channels, samples)`` in ``[-1, 1]`` at ``sample_rate``, its channels kept
+    apart (a stereo song has its lead in the middle and its harmonies at the sides). Needs ``soundfile``;
+    without it the file is read as :func:`read_wave` reads it, as one channel."""
+    try:
+        import soundfile  # type: ignore
+    except ImportError:
+        return read_wave(path, sample_rate)[None]
+    data, rate = soundfile.read(str(path), dtype="float32", always_2d=True)
+    channels = [torch.from_numpy(data[:, c].copy()) for c in range(data.shape[1])]
+    return torch.stack([resample(channel, rate, sample_rate) for channel in channels])
+
+
 def resample(audio: torch.Tensor, rate: int, target: int) -> torch.Tensor:
     if rate == target:
         return audio

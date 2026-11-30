@@ -241,7 +241,8 @@ def try_pretrained(name: str = "htdemucs"):
         return None
     model.eval()
 
-    def separate(wave: torch.Tensor, sample_rate: int) -> dict[str, torch.Tensor]:
+    def separate(wave: torch.Tensor, sample_rate: int, stereo: bool = False) -> dict[str, torch.Tensor]:
+        """``wave (N,)`` or ``(2, N)`` -> the stems, each mono ``(N,)``, or ``(2, N)`` with ``stereo``."""
         import torchaudio  # type: ignore
 
         x = (
@@ -252,7 +253,7 @@ def try_pretrained(name: str = "htdemucs"):
         x = x[None].repeat(2, 1) if x.dim() == 1 else x
         with torch.no_grad():
             out = demucs.apply.apply_model(model, x[None], progress=False)[0]
-        stems = {src: out[i].mean(0) for i, src in enumerate(model.sources)}
+        stems = {src: out[i] if stereo else out[i].mean(0) for i, src in enumerate(model.sources)}
         if sample_rate != model.samplerate:
             # back at the caller's rate and length. Until 2.6.1 the stems came back at the separator's 44.1 kHz and
             # were written as if at the clip's rate: a full song prepared as an upload was slowed and lowered

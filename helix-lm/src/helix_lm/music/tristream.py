@@ -43,6 +43,9 @@ from ..audio.singing import PITCH_BINS, TECHNIQUES
 from .regularize import ACCENTS, EMOTIONS, AccentAdversary
 
 REGISTERS = ("chest", "mixed", "head", "falsetto", "whistle", "fry")
+#: what training gives the model with every clip; left out by a caller, they take their plain value (see
+#: ``encode_filter``)
+ALWAYS_GIVEN = ("technique", "accent")
 CONTROL_SLIDERS = (
     "breathiness",
     "whisper",
@@ -398,6 +401,11 @@ class TriStreamForSinging(nn.Module):
             ("accent", self.accent),
         ):
             ids = batch.get(name)
+            if ids is None and name in ALWAYS_GIVEN:
+                # training gives these two with every clip (0 is "plain", and "unknown"). A caller that leaves
+                # them out means just that, and must not get a model that is missing two of its inputs: until
+                # 2.8 conversion, evaluation and the score that picks the best checkpoint all left them out
+                ids = torch.zeros(b, dtype=torch.long, device=x.device)
             if ids is not None:
                 x = x + (table(ids)[:, None] if ids.dim() == 1 else table(ids))
         if batch.get("sliders") is not None:
@@ -405,8 +413,10 @@ class TriStreamForSinging(nn.Module):
             if drop is not None:
                 sliders = sliders * (~drop)[:, None, None]
             x = x + self.slider_in(sliders)
-        if batch.get("quality") is not None:
-            x = x + self.quality_in(batch["quality"].float().reshape(-1, 1))[:, None]
+        quality = batch.get("quality")
+        if quality is None:  # a clean input, as training calls it: the same reason as above
+            quality = torch.ones(b, device=x.device)
+        x = x + self.quality_in(quality.float().reshape(-1, 1).to(x.device))[:, None]
         x = self.lyric_cross(x, lyric_states, lyric_pad, batch.get("_alignment_bias"))
         return self.filter(x)
 
