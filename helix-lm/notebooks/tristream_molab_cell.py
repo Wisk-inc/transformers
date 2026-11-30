@@ -83,14 +83,44 @@ for _ in range(120):
 for pid in earlier_runs():
     os.kill(pid, signal.SIGKILL)
 
-# 2. helix-lm at this version: from PyPI, or from the source tree when PyPI does not have it
-pypi = [sys.executable, "-m", "pip", "install", "-q", "--upgrade", f"helix-lm[music]=={HELIX}"]
-if installed() != HELIX and (run(pypi) != 0 or installed() != HELIX):
-    run([sys.executable, "-m", "pip", "install", "-q", "--upgrade", "helix-lm[music] @ git+https://github.com/"
-         "Wisk-inc/transformers.git@claude/linear-context-architecture-a35c6h#subdirectory=helix-lm"])
+# 2. the packages, installed by the cell itself: helix-lm at this version and everything it needs
+def have(module: str) -> bool:
+    return subprocess.run([sys.executable, "-c", f"import {module}"], capture_output=True).returncode == 0
+
+
+PIP = [sys.executable, "-m", "pip", "install", "-q"]
+if not have("pip"):                         # a Python made without pip (uv, some images): add it
+    subprocess.run([sys.executable, "-m", "ensurepip", "--upgrade"], capture_output=True)
+if not have("pip"):
+    import shutil
+
+    if not shutil.which("uv"):
+        raise SystemExit("This Python has no pip and none could be added. Install pip, then run the cell again.")
+    PIP = ["uv", "pip", "install", "-q", "--python", sys.executable]
+SOURCE = ("helix-lm[music] @ git+https://github.com/Wisk-inc/transformers.git"
+          "@claude/linear-context-architecture-a35c6h#subdirectory=helix-lm")
+for attempt in range(3):                    # PyPI first, then the source tree; a network hiccup is tried again
+    if installed() == HELIX:
+        break
+    if run(PIP + ["--upgrade", f"helix-lm[music]=={HELIX}"]) != 0 or installed() != HELIX:
+        run(PIP + ["--upgrade", SOURCE])
+    if installed() != HELIX:
+        time.sleep(15 * (attempt + 1))
 if installed() != HELIX:
     raise SystemExit(f"helix-lm {HELIX} could not be installed (found {installed() or 'none'}); the error is above.")
-print(f"helix-lm {installed()}", flush=True)
+for module in ("torch", "soundfile", "demucs", "huggingface_hub", "hf_xet"):   # each one checked, added if missing
+    if not have(module):
+        run(PIP + [module])
+missing = [m for m in ("torch", "soundfile", "huggingface_hub") if not have(m)]
+if missing:
+    raise SystemExit(f"These packages could not be installed: {', '.join(missing)}; the error is above.")
+if not have("torchaudio"):                  # only the song separator needs it: the twin of this torch, torch untouched
+    torch_version = subprocess.run([sys.executable, "-c", "import torch; print(torch.__version__.split('+')[0])"],
+                                   capture_output=True, text=True).stdout.strip()
+    run(PIP + ["--no-deps", f"torchaudio=={torch_version}"])
+print(f"helix-lm {installed()}; packages ready"
+      + ("" if have("torchaudio") else " (no torchaudio: full songs cannot be separated; not needed for this run)"),
+      flush=True)
 
 
 # 3. the working folder: the one that already holds this run, so nothing is downloaded or prepared twice
