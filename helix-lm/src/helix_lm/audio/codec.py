@@ -175,6 +175,8 @@ class ResidualVQ(nn.Module):
 class AudioCodec(nn.Module):
     """Encoder + split RVQ + decoder."""
 
+    backend = "own"
+
     def __init__(self, config: CodecConfig | None = None) -> None:
         super().__init__()
         self.config = config = config or CodecConfig()
@@ -219,6 +221,25 @@ class AudioCodec(nn.Module):
     def listen(self, wave: torch.Tensor) -> torch.Tensor:
         """Continuous frames ``(B, frames, dim)`` for a language model's input projector (no quantization)."""
         return self.encoder(wave).transpose(1, 2)
+
+    # The three calls below are what a singing model needs of a codec besides ``listen`` and ``decode_frames``;
+    # the pretrained backend (:class:`helix_lm.audio.pretrained.MelCodec`) answers the same ones.
+    @torch.no_grad()
+    def content(self, wave: torch.Tensor, frames: torch.Tensor | None = None) -> torch.Tensor:
+        """The content codes ``(B, T)`` of ``wave``: the first codebook's choice for each frame. ``frames`` (what
+        ``listen(wave)`` gave) saves encoding the waveform a second time."""
+        if frames is None:
+            frames = self.listen(wave)
+        return self.quantizer.semantic(frames)[1]
+
+    def read(self, frames: torch.Tensor) -> tuple[torch.Tensor, None]:
+        """``(content logits (B, T, codebook), None)`` read from frames, differentiable in them
+        (:func:`semantic_logits`); this codec reads no pitch."""
+        return semantic_logits(self, frames), None
+
+    def energy(self, frames: torch.Tensor) -> torch.Tensor:
+        """The loudness ``(B, T)`` the source stream is given: the mean square of the frame."""
+        return frames.pow(2).mean(-1)
 
 
 # -------------------------------------------------------------------------------------------- audit --
