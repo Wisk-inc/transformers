@@ -167,8 +167,9 @@ def declip(wave: torch.Tensor, threshold: float = 0.985) -> tuple[torch.Tensor, 
     for a, z in runs:
         left, right = x[max(0, a - 1)], x[min(n - 1, z)]
         length = z - a
-        arc = torch.sin(torch.linspace(0, math.pi, length)) * torch.sign(x[a]) * peak * (0.08 * math.log1p(length))
-        x[a:z] = torch.linspace(float(left), float(right), length) + arc
+        arc = (torch.sin(torch.linspace(0, math.pi, length, device=x.device)) * torch.sign(x[a]) * peak
+               * (0.08 * math.log1p(length)))  # fmt: skip
+        x[a:z] = torch.linspace(float(left), float(right), length, device=x.device) + arc
     return x, len(runs)
 
 

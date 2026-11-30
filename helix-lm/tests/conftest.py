@@ -17,6 +17,16 @@ os.environ.setdefault("HELIX_ALLOW_CPU", "1")
 # and its pretrained backend is stood in for by small random networks: no test downloads the published weights
 os.environ.setdefault("HELIX_TINY_PRETRAINED", "1")
 
+try:  # nor loads the published HT-Demucs: a copy in this machine's cache would decide what a song test hears
+    import demucs.pretrained as _demucs_pretrained
+
+    def _refuse(*args, **kwargs):
+        raise RuntimeError("the published HT-Demucs is not loaded in the tests")
+
+    _demucs_pretrained.get_model = _refuse
+except ImportError:
+    pass
+
 WEB = [
     f"Document {i}: the quick brown fox number {i} jumps over the lazy dog and writes a long enough paragraph "
     "to pass the web filter with room to spare, because stubs are dropped on purpose."

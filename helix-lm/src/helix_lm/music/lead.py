@@ -68,6 +68,8 @@ def split_lead(vocal: torch.Tensor, sample_rate: int, sharpness: float = 3.0, le
     lead = torch.istft(centre, n_fft, hop, window=window, length=vocal.shape[-1])
     rest = vocal - lead[None]
     share = float(rest.mean(0).pow(2).mean() / mid.pow(2).mean().clamp(min=1e-12))
+    if share > 0.5:  # most of the stem is not common to the channels: the lead is not in the middle (panned)
+        return mid, torch.zeros_like(vocal), {"split": False, "width_db": width, "rest_share": 0.0}
     return lead, rest, {"split": True, "width_db": width, "rest_share": share}
 
 

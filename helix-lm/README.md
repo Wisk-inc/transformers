@@ -11,9 +11,10 @@ pip install helix-lm
 import torch
 from helix_lm import HelixConfig, HelixForCausalLM
 
-model = HelixForCausalLM(HelixConfig(vocab_size=32000, hidden_size=1024, num_hidden_layers=12))
-logits = model(torch.randint(0, 32000, (1, 8192))).logits
-text = model.generate(torch.randint(0, 32000, (1, 64)), max_new_tokens=32, temperature=0.8)
+model = HelixForCausalLM(HelixConfig(vocab_size=32000, hidden_size=1024, num_hidden_layers=12)).eval()
+with torch.no_grad():  # nothing is trained here, so no activations are kept for a backward pass
+    logits = model(torch.randint(0, 32000, (1, 8192))).logits
+    text = model.generate(torch.randint(0, 32000, (1, 64)), max_new_tokens=32, temperature=0.8)
 ```
 
 ```bash
@@ -264,6 +265,13 @@ and fallbacks (`docs/TRISTREAM.md` section 12):
   singing-only evaluation; round three (section 14): a sustain-aware alignment prior for melismas, a codebook
   register audit with high-register oversampling, rooms and EQ on every training input against dry targets,
   a per-frame formant curve with a pop detector, and a two-block look-ahead switched on before drops;
+* **2.8.1**: fixes from seven reviews of 2.8.0 before its first paid run ([docs/TRISTREAM.md](docs/TRISTREAM.md)
+  section 18.8). The ones that mattered most: files at 44.1 or 48 kHz (every VocalSet take) were resampled with
+  their top octave folded back as noise; clips kept from an older pitch tracker kept its pitch; a clip could be
+  its own voice prompt, which teaches copying; on a GPU the teacher's ear ran in half precision and a silent
+  row ended the stage; the run's first pull from the Hub, and a pull of the teacher's pairs, ended or redid
+  work on one cut download; the setup stage could replace the machine's torch while installing the song
+  separator; and a stopped cell stopped reading the program before it had pushed. Each has a test;
 * **2.8.0**: TriStream on the hard kinds of singing, and between voices that are far apart
   ([docs/TRISTREAM.md](docs/TRISTREAM.md) section 18). The slips were looked for on real takes of belting,
   vibrato, trills and fast runs, and at the end the whole program was run on the CPU with the published

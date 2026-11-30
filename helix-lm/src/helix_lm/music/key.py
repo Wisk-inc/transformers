@@ -18,7 +18,7 @@ were wrong with that:
 
 :func:`voice_range` says where a voice can sing, from what it is given. Told that the reference is spoken, it
 takes the middle pitch of the speech, three semitones under it to sixteen over. Told that it is sung, it takes
-where it was sung, never narrower than an octave and a half, since a short clip shows a part of a voice.
+where it was sung, never narrower than nineteen semitones, since a short clip shows a part of a voice.
 
 :func:`plan_key` moves the melody by the interval that leaves the least of it outside that range, by whole
 octaves when the result goes back on its accompaniment (the tune stays in the key of the band), by any number
@@ -27,10 +27,10 @@ of semitones for a vocal alone. What still lies outside is sung as written and r
 Whether a few seconds are speech or song cannot be read from them with any safety. On 206 real clips of both
 (VocalSet's singers singing, and reading the words), the best sign in the pitch alone was wrong on one clip in
 eight, and the best in the sound (how fast the spectral envelope moves) on one in twenty, with sung words
-right where slow speech is. So :func:`plan_for_reference`, not told which it is, guesses in one case only: a
-reference whose pitch covers more than nine and a half semitones is sung (speech did that in one clip of
-twelve). Otherwise it plans for both readings, and where they differ it takes the one that moves the melody
-less, and says what the other would have done. Say which it is when you know.
+right where slow speech is. So :func:`plan_for_reference`, not told which it is, reads a reference whose pitch
+covers more than nine and a half semitones as sung and any other as spoken, and says what the other reading
+would have done where it differs. That is a guess: of VocalSet's fourteen spoken takes it reads three as sung,
+and sixteen of sixty-five four-second cuts of them. Say which it is when you know.
 """
 
 from __future__ import annotations
@@ -115,7 +115,10 @@ def plan_key(melody_hz: torch.Tensor, voice: dict, mode: str | int | float = "oc
     ``after`` (see :func:`outside`), and ``how``: a sentence for the report.
     """
     before = outside(melody_hz, voice)
-    if isinstance(mode, (int, float)) and not isinstance(mode, bool):
+    number = isinstance(mode, (int, float)) and not isinstance(mode, bool)
+    if not (math.isfinite(mode) and abs(mode) <= 48 if number else mode in ("octave", "free", "none")):
+        raise ValueError(f"key: {mode!r} is not 'octave', 'free', 'none' or a number of semitones from -48 to 48")
+    if number:
         semitones = float(mode)
     elif mode == "none" or not voice.get("known", True) or not bool((melody_hz > 0).any()):
         semitones = 0.0
@@ -130,7 +133,7 @@ def plan_key(melody_hz: torch.Tensor, voice: dict, mode: str | int | float = "oc
     if semitones == 0:
         how = f"the melody stays where it is (the voice, read from {kind}, sings {where})"
     else:
-        how = f"the melody is moved {semitones:+.0f} semitones for the voice (read from {kind}, it sings {where})"
+        how = f"the melody is moved {semitones:+g} semitones for the voice (read from {kind}, it sings {where})"
     if after["above"] > 0.02 or after["below"] > 0.02:
         how += (f"; {after['above']:.0%} of it is still above that range (by up to {after['top']:.0f} semitones) "
                 f"and {after['below']:.0%} below (by up to {after['bottom']:.0f})")  # fmt: skip
@@ -169,7 +172,7 @@ def plan_for_reference(
         if else_ != plan["semitones"]:
             plan["how"] += (f". It was not said whether the reference is spoken or sung. Its pitch covers "
                             f"{spread:.0f} semitones, so it was read as {kind}; read as {other} the melody would "
-                            f"have moved {else_:+.0f} semitones")  # fmt: skip
+                            f"have moved {else_:+g} semitones")  # fmt: skip
     return plan
 
 
@@ -187,7 +190,9 @@ def stretch(wave: torch.Tensor, rate: float, n_fft: int = 2048, hop: int = 512) 
     if abs(rate - 1.0) < 1e-6:
         return wave
     shape = wave.shape
-    flat = wave.reshape(-1, shape[-1]).float()
+    # frames that reach past the end: without them the frames fall short of the length asked for, and istft
+    # either refuses (a window sum of zero) or divides the last samples by a window sum that is nearly zero
+    flat = torch.nn.functional.pad(wave.reshape(-1, shape[-1]).float(), (0, n_fft))
     window = torch.hann_window(n_fft, device=wave.device)
     spec = torch.stft(flat, n_fft, hop, window=window, return_complex=True)          # (C, F, T)
     frames = spec.shape[-1]

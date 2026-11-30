@@ -1,7 +1,7 @@
 # TriStream-V2-SVS: one cell, plain Python. Runs in Jupyter, in molab, or as "python tristream_molab_cell.py" on
 # a rented GPU (written for one B300 with 24 CPU cores). Paste your Hugging Face token below and run it.
 #
-# What it does, in order: stops any earlier run, installs helix-lm 2.8.0, pulls the latest checkpoints from the
+# What it does, in order: stops any earlier run, installs helix-lm 2.8.1, pulls the latest checkpoints from the
 # private repo, then checks the machine before anything long starts: the GPU does the work (a bf16 step, the
 # transforms, the batch augmentation, the pitch tracker), the pretrained parts are fetched and run, the disk has
 # room, the token reads the speech data and writes to the repo, the download sites answer, and every stage
@@ -38,12 +38,13 @@ BACKEND = "pretrained"                      # "pretrained": published vocoder an
 TEACHER = True                              # True: about a twentieth of the hours (half an hour to two) go to making
                                             # pairs of one take in two voices with a published converter first
                                             # (with BACKEND = "pretrained"; with "own" those hours go to training)
-HELIX = "2.8.0"
+HELIX = "2.8.1"
 
 import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -65,6 +66,9 @@ def run(args: list) -> int:
     finally:
         if proc.poll() is None:             # the cell was stopped: let the program save and push first
             proc.send_signal(signal.SIGINT)
+            # its last lines are still read: a full pipe would hold up the save and the push it is making
+            threading.Thread(target=lambda: [print(line, end="", flush=True) for line in proc.stdout],
+                             daemon=True).start()
             try:
                 proc.wait(timeout=600)
             except subprocess.TimeoutExpired:
@@ -101,7 +105,9 @@ for _ in range(120):
 for pid in earlier_runs():
     os.kill(pid, signal.SIGKILL)
 
-# 2. the packages, installed by the cell itself: helix-lm at this version and everything it needs
+# 2. the packages, installed by the cell itself: helix-lm at this version and everything it needs. The torch of
+#    this machine (built for its GPU) is never replaced: helix-lm goes in without extras, and the song separator
+#    only after a torchaudio made for this very torch (the separator would otherwise pull a newer torch)
 def have(module: str) -> bool:
     return subprocess.run([sys.executable, "-c", f"import {module}"], capture_output=True).returncode == 0
 
@@ -115,18 +121,18 @@ if not have("pip"):
     if not shutil.which("uv"):
         raise SystemExit("This Python has no pip and none could be added. Install pip, then run the cell again.")
     PIP = ["uv", "pip", "install", "-q", "--python", sys.executable]
-SOURCE = ("helix-lm[music] @ git+https://github.com/Wisk-inc/transformers.git"
+SOURCE = ("helix-lm @ git+https://github.com/Wisk-inc/transformers.git"
           "@claude/linear-context-architecture-a35c6h#subdirectory=helix-lm")
 for attempt in range(3):                    # PyPI first, then the source tree; a network hiccup is tried again
     if installed() == HELIX:
         break
-    if run(PIP + ["--upgrade", f"helix-lm[music]=={HELIX}"]) != 0 or installed() != HELIX:
+    if run(PIP + ["--upgrade", f"helix-lm=={HELIX}"]) != 0 or installed() != HELIX:
         run(PIP + ["--upgrade", SOURCE])
     if installed() != HELIX:
         time.sleep(15 * (attempt + 1))
 if installed() != HELIX:
     raise SystemExit(f"helix-lm {HELIX} could not be installed (found {installed() or 'none'}); the error is above.")
-for module in ("torch", "soundfile", "demucs", "huggingface_hub", "hf_xet"):   # added if missing
+for module in ("torch", "soundfile", "huggingface_hub", "hf_xet"):   # added if missing
     if not have(module):
         run(PIP + [module])
 missing = [m for m in ("torch", "soundfile", "huggingface_hub") if not have(m)]
@@ -136,8 +142,10 @@ if not have("torchaudio"):                  # only the song separator needs it: 
     torch_version = subprocess.run([sys.executable, "-c", "import torch; print(torch.__version__.split('+')[0])"],
                                    capture_output=True, text=True).stdout.strip()
     run(PIP + ["--no-deps", f"torchaudio=={torch_version}"])
+if have("torchaudio") and not have("demucs"):   # the song separator, which finds its torchaudio there already
+    run(PIP + ["demucs"])
 print(f"helix-lm {installed()}; packages ready"
-      + ("" if have("torchaudio") else " (no torchaudio: full songs cannot be separated; not needed for this run)"),
+      + ("" if have("demucs") else " (no song separator: full songs cannot be separated; not needed for this run)"),
       flush=True)
 
 

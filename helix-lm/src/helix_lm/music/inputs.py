@@ -78,8 +78,12 @@ def pitch_track(
     ``i`` centred on the middle of codec frame ``i`` (``centre=0`` puts it at the frame's start), cut or filled
     to ``frames``. ``chunk`` clips at a time: the tracker holds a window of samples for every frame, which for a
     whole batch at once is gigabytes."""
+    flat = wave.reshape(-1, wave.shape[-1])
+    if flat.shape[0] == 0 or flat.shape[-1] == 0:  # no rows, or no sound: no pitch, and nothing periodic
+        count = frames if frames is not None else 0
+        return flat.new_zeros(flat.shape[0], count), flat.new_ones(flat.shape[0], count)
     f0s, rough = [], []
-    for part in wave.reshape(-1, wave.shape[-1]).split(chunk):
+    for part in flat.split(chunk):
         f0, confidence = yin_f0(part, sample_rate, frame_rate, return_confidence=True, centre=centre)
         f0s.append(f0)
         away = 1.0 - confidence

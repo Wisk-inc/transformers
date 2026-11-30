@@ -152,13 +152,19 @@ def test_extract_archives_deletes_a_corrupt_archive_and_extracts_a_whole_one(tmp
 
 
 def test_run_lock_refuses_a_live_holder_and_takes_over_from_a_dead_one(tmp_path):
+    # a live run of the program holds the folder; a live process that is something else (the number of a run
+    # that was killed, taken since by another process) does not
+    run = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", "helix_lm.scripts.tristream_molab"])
     other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
     try:
-        (tmp_path / "run.lock").write_text(json.dumps({"pid": other.pid, "started": "now"}))
+        (tmp_path / "run.lock").write_text(json.dumps({"pid": run.pid, "started": "now"}))
         assert molab.take_lock(tmp_path) is False
+        (tmp_path / "run.lock").write_text(json.dumps({"pid": other.pid, "started": "now"}))
+        assert molab.take_lock(tmp_path) is True
     finally:
-        other.kill()
-        other.wait()
+        for process in (run, other):
+            process.kill()
+            process.wait()
     (tmp_path / "run.lock").write_text(json.dumps({"pid": 2**22 - 1, "started": "long ago"}))
     assert molab.take_lock(tmp_path) is True
     assert json.loads((tmp_path / "run.lock").read_text())["pid"] == os.getpid()
@@ -190,7 +196,12 @@ def test_data_stage_is_complete_only_with_every_source_on_disk(tmp_path, monkeyp
 
 
 def test_prepare_is_redone_for_a_source_that_arrived_later(tmp_path):
+    from helix_lm.audio.data import RESAMPLER
+    from helix_lm.music.data import PITCH_TRACKER
+    from helix_lm.music.prepare_cache import RULE
+
     args = SimpleNamespace(skip=[], emilia_hours=0.0)
+    current = json.dumps({"rule": RULE, "pitch_tracker": PITCH_TRACKER, "resampler": RESAMPLER})
     (tmp_path / "markers").mkdir()
     (tmp_path / "markers" / "prepare").write_text("x")
     (tmp_path / "prepared" / "uploads").mkdir(parents=True)
@@ -200,7 +211,9 @@ def test_prepare_is_redone_for_a_source_that_arrived_later(tmp_path):
     (tmp_path / "raw" / "vocalset" / "extracted" / "a.wav").write_bytes(b"RIFF")
     assert molab.complete(tmp_path, "prepare", args) is False
     (tmp_path / "prepared" / "raw_vocalset").mkdir()
-    (tmp_path / "prepared" / "raw_vocalset" / "manifest.json").write_text("{}")
+    (tmp_path / "prepared" / "raw_vocalset" / "manifest.json").write_text("{}")  # by an older program
+    assert molab.complete(tmp_path, "prepare", args) is False
+    (tmp_path / "prepared" / "raw_vocalset" / "manifest.json").write_text(current)
     assert molab.complete(tmp_path, "prepare", args) is True
 
 

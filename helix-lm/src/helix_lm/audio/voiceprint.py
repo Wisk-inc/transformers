@@ -192,6 +192,8 @@ class Voiceprint(nn.Module):
         return model.eval()
 
     def forward(self, wave: torch.Tensor, sample_rate: int = 24000) -> torch.Tensor:
+        if wave.shape[-1] < sample_rate // 10:  # its convolutions mirror their edges: a few frames are too few
+            raise ValueError("the speaker model takes a tenth of a second of sound or more")
         wave = sinc_resample(wave.float(), sample_rate, VOICEPRINT_RATE)
         x = features(wave, self.bank).transpose(1, 2)
         kept = []

@@ -32,22 +32,47 @@ def outputs_present(out_dir: Path, stem: str) -> bool:
     return (out_dir / f"{stem}.vocal.wav").exists() and (out_dir / f"{stem}.f0.pt").exists()
 
 
-def load_record(out_dir: Path, source: Path) -> dict | None:
-    """The finished record of ``source``, or None when it has to be prepared (no record, a record of another file
-    with the same name, a torn record, or an accepted clip whose audio or pitch file is gone)."""
-    source = Path(source)
-    path = record_path(out_dir, source.stem)
+def _read(out_dir: Path, source: Path) -> dict | None:
+    path = record_path(out_dir, Path(source).stem)
     if not path.exists():
         return None
     try:
-        data = json.loads(path.read_text())
+        return json.loads(path.read_text())
     except (OSError, ValueError):
         return None
+
+
+def load_record(out_dir: Path, source: Path, sample_rate: int | None = None, pitch: bool = True) -> dict | None:
+    """The finished record of ``source``, or None when it has to be prepared: no record, a record of another file
+    with the same name, a torn record, an accepted clip whose audio or pitch file is gone, a clip that was
+    brought to ``sample_rate`` from another rate by the resampler of 2.8.0 and before (it folded the top octave
+    back), or, with ``pitch``, an accepted clip whose pitch an older tracker measured. With ``pitch=False`` such
+    a clip is kept, and :func:`pitch_of` says so: its pitch alone is measured again later, which is much cheaper
+    than measuring the whole clip."""
+    from ..audio.data import RESAMPLER, native_rate
+    from .data import PITCH_TRACKER
+
+    source = Path(source)
+    data = _read(out_dir, source)
+    if data is None:
+        return None
     if data.get("path") != str(source) or not all(k in data for k in FIELDS) or data.get("rule") != RULE:
+        return None
+    if data.get("accepted") and pitch and data.get("pitch_tracker") != PITCH_TRACKER:  # an older tracker's pitch
+        return None
+    if (data.get("accepted") and sample_rate is not None and data.get("resampler") != RESAMPLER
+            and native_rate(source) != sample_rate):  # fmt: skip
         return None
     if data.get("accepted") and not outputs_present(out_dir, source.stem):
         return None
     return {k: data[k] for k in FIELDS}
+
+
+def pitch_of(out_dir: Path, source: Path) -> str | None:
+    """The pitch tracker that measured a clip's record, None when there is no record (or one from before 2.8.1,
+    when records did not say)."""
+    data = _read(out_dir, source)
+    return None if data is None else data.get("pitch_tracker")
 
 
 def save_record(out_dir: Path, record: dict) -> Path:
@@ -55,7 +80,12 @@ def save_record(out_dir: Path, record: dict) -> Path:
     path = record_path(out_dir, Path(record["path"]).stem)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps({**{k: record[k] for k in FIELDS}, "rule": RULE}, default=str))
+    from ..audio.data import RESAMPLER
+    from .data import PITCH_TRACKER
+
+    made = {**{k: record[k] for k in FIELDS}, "rule": RULE, "resampler": RESAMPLER,
+            "pitch_tracker": record.get("pitch_tracker", PITCH_TRACKER)}  # fmt: skip
+    tmp.write_text(json.dumps(made, default=str))
     os.replace(tmp, path)
     return path
 
@@ -75,7 +105,7 @@ def duplicate_stems(files: list) -> dict:
 
 def progress(out_dir: Path, files: list) -> tuple[int, int]:
     """``(clips with a finished record, clips)`` for a source: how far an interrupted prepare got."""
-    done = sum(load_record(out_dir, Path(f)) is not None for f in files)
+    done = sum(load_record(out_dir, Path(f), pitch=False) is not None for f in files)
     return done, len(files)
 
 

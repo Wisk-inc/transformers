@@ -92,6 +92,11 @@ SAVE_SECONDS = 1200.0                   # every stage: seconds between checkpoin
 BACKUP_HOURS = 2.0                      # a stage's backup.pt is this many training hours behind latest.pt, or more
 BAD_STEPS_LIMIT = 20                    # this many steps in a row with a loss that is not a number stop the stage
 PAIRS_PER_SHARD = 2000                  # the teacher's renditions to one tar on the Hub: about 1.2 GB of 12 s clips
+#: the disk a training stage of each size needs at its peak (latest.pt, its backup, the copy being written and
+#: best.pt): what the teacher's pairs leave free
+CHECKPOINT_ROOM_GB = {"ts-765m": 35.0, "ts-300m": 15.0}
+PULL_TRIES = 5                          # the run's first pull from the Hub, before it gives up
+PAIRS_FOR_FULL_SHARE = 2000             # train: fewer pairs than this get a smaller share of the batches
 
 #: set by SIGTERM or the first Ctrl-C: every loop stops at its next step, saves, and the run pushes and ends
 STOP = threading.Event()
@@ -110,7 +115,12 @@ def stop_asked(root: Path | None = None) -> bool:
 
 
 def log(*parts) -> None:
-    print(time.strftime("[%H:%M:%S]"), *parts, flush=True)
+    try:
+        print(time.strftime("[%H:%M:%S]"), *parts, flush=True)
+    except (BrokenPipeError, ValueError):  # the cell that read the output is gone: the run still saves and pushes
+        quiet = os.open(os.devnull, os.O_WRONLY)
+        os.dup2(quiet, 1)
+        os.dup2(quiet, 2)
 
 
 def token() -> str | None:
@@ -194,7 +204,10 @@ def singer_split(tags) -> dict:
     from helix_lm.music.regularize import split_singers
 
     split = split_singers([t.singer for t in tags])
-    return {s: "validation" if benchmark_singer(s) else side for s, side in split.items()}
+    # VocalSet's held-out voices are its five benchmark singers. The 5 % hash on top of them took three of its
+    # fifteen others (f4, m7, m8): a fifth of the singing that can be taught, never taught
+    return {s: "validation" if benchmark_singer(s) else ("train" if str(s).startswith("vocalset/") else side)
+            for s, side in split.items()}
 
 
 def done(root: Path, stage: str) -> bool:
@@ -252,7 +265,10 @@ def take_lock(root: Path) -> bool:
             pid = int(holder.get("pid", 0))
         except Exception:
             pid = 0
-        if pid and pid != os.getpid() and pid_alive(pid):
+        from helix_lm.molab import command_line
+
+        mine = not Path("/proc").is_dir() or "tristream_molab" in command_line(pid)  # not a pid reused since
+        if pid and pid != os.getpid() and pid_alive(pid) and mine:
             log(f"!! another run (pid {pid}, started {holder.get('started', '?')}) holds {root}")
             log("   stop it first (restart the notebook kernel, or kill that pid), or delete run.lock")
             return False
@@ -267,6 +283,18 @@ def take_lock(root: Path) -> bool:
 
     atexit.register(release)
     return True
+
+
+def prepared_before(manifest: Path) -> bool:
+    """True when a prepared folder's manifest was written under another pitch tracker or dryness rule than this
+    program's: stage_prepare measures that folder again, so the prepare stage is not complete."""
+    from helix_lm.audio.data import RESAMPLER
+    from helix_lm.music.data import PITCH_TRACKER
+    from helix_lm.music.prepare_cache import RULE
+
+    made = json.loads(manifest.read_text())
+    return (made.get("pitch_tracker") != PITCH_TRACKER or made.get("rule") != RULE
+            or made.get("resampler") != RESAMPLER)  # fmt: skip
 
 
 def complete(root: Path, stage: str, args) -> bool:
@@ -284,6 +312,8 @@ def complete(root: Path, stage: str, args) -> bool:
             manifest = root / "prepared" / folder.replace("/", "_") / "manifest.json"
             if has_audio(root / folder) and not manifest.exists():
                 return False
+            if has_audio(root / folder) and prepared_before(manifest):
+                return False  # by an older program (pitch tracker, dryness rule): stage_prepare measures it again
         return True
     if stage == "data":
         # a source that failed (a cut-short download, a corrupt archive) is fetched again on the next run
@@ -954,7 +984,7 @@ def hub_pull(args) -> None:
         pulled += 1
     pull_pairs(args, root, files,
                lambda name: hf_hub_download(args.hf_repo, name, token=token(), local_dir=str(cache)))  # fmt: skip
-    for name in ("codec", "refiner", "air", "teacher", "train", "eval"):
+    for name in ("codec", "refiner", "air", "teacher", "no-teacher", "train", "eval"):
         if f"markers/{name}" in files and not (root / "markers" / name).exists():
             got = Path(hf_hub_download(args.hf_repo, f"markers/{name}", token=token(), local_dir=str(cache)))
             (root / "markers").mkdir(parents=True, exist_ok=True)
@@ -1417,7 +1447,10 @@ def rehearse(args) -> None:
         stage = "train, going on from its checkpoint"
         log(f"rehearsal: {stage}")
         quick.train_hours *= 1.5
+        before = checkpoint_meta(scratch / "runs" / args.size / "latest.pt").get("step", 0)
         stage_train(quick)
+        if checkpoint_meta(scratch / "runs" / args.size / "latest.pt").get("step", 0) <= before:
+            raise RuntimeError(f"training did not go on from its checkpoint at step {before}")
         files = ["codec/codec.pt", f"runs/{args.size}/latest.pt"] + ([] if pretrained else ["refiner/refiner.pt"])
         for made in files:
             state = load_checkpoint(scratch / made, torch.device("cpu"), "rehearsal")
@@ -1566,6 +1599,8 @@ def stage_check(args) -> None:
             log(f"!! check: the teacher cannot be used ({type(error).__name__}: {str(error)[:140]}). Its "
                 "weights come from huggingface.co. This run goes on without pairs, and the teacher's hours go "
                 "to the singing model")  # fmt: skip
+            (root / "markers").mkdir(parents=True, exist_ok=True)
+            (root / "markers" / "no-teacher").write_text(f"{args.teacher_hours}\n")  # every later start too
             args.train_hours += args.teacher_hours
             args.teacher_hours = 0.0
     here = machine()
@@ -1676,12 +1711,18 @@ def stage_setup(args) -> None:
     else:
         props = torch.cuda.get_device_properties(0)
         log(f"GPU: {props.name}, {props.total_memory / 1e9:.0f} GB")
-    for package in ("demucs", "soundfile", "huggingface_hub"):
-        try:
-            __import__(package)
-        except ImportError:
-            log(f"installing {package}")
-            subprocess.run([sys.executable, "-m", "pip", "install", "-q", package], check=False)
+    import importlib.util
+
+    for package in ("soundfile", "huggingface_hub", "demucs"):
+        if importlib.util.find_spec(package) is not None:
+            continue
+        if package == "demucs" and importlib.util.find_spec("torchaudio") is None:
+            # demucs would bring a torchaudio, and with it a torch, other than the one built for this machine
+            log("no song separator (demucs needs a torchaudio made for this torch): full songs cannot be separated, "
+                "which only uploads that are full songs need")  # fmt: skip
+            continue
+        log(f"installing {package}")
+        subprocess.run([sys.executable, "-m", "pip", "install", "-q", package], check=False)
     log(
         "token:",
         "present"
@@ -2176,6 +2217,7 @@ def vocalset_technique(path: Path) -> str:
 def stage_prepare(args) -> None:
     import torch
 
+    from helix_lm.audio.data import RESAMPLER
     from helix_lm.music.data import PITCH_TRACKER, find_audio, prepare_uploads, refresh_pitch
     from helix_lm.music.prepare_cache import RULE
     from helix_lm.music.separation import try_pretrained
@@ -2209,6 +2251,13 @@ def stage_prepare(args) -> None:
             manifests[folder] = json.loads((out / "manifest.json").read_text())
             if manifests[folder].get("rule") != RULE:  # prepared by 2.6.0 or before: the dryness check was wrong
                 log(f"{folder}: prepared under an older dryness check; its clips are measured again")
+                del manifests[folder]
+            elif manifests[folder].get("resampler") != RESAMPLER:
+                # prepared by 2.8.0 or before: files at 44.1 or 48 kHz were brought to the run's rate with their top
+                # octave folded back into the band. Those clips are measured again; clips at the run's own rate
+                # were never resampled and are kept as they are
+                log(f"{folder}: prepared with the resampler of 2.8.0, which folded the top octave of files at "
+                    "other rates back into the band; those clips are prepared again")  # fmt: skip
                 del manifests[folder]
             else:
                 if manifests[folder].get("pitch_tracker") != PITCH_TRACKER:  # prepared by 2.3 or before
@@ -2246,6 +2295,9 @@ def stage_prepare(args) -> None:
             technique_of=technique_of,
             progress=said,
         )
+        if manifests[folder].get("pitch_tracker") != PITCH_TRACKER:  # clips kept from a run with an older tracker
+            manifests[folder] = refresh_pitch(out, manifests[folder], args.sample_rate, device=device,
+                                              should_stop=should_stop, log=log)  # fmt: skip
         made = manifests[folder]
         clips = max(1, len(made.get("clips", [])))
         log(f"  {folder}: {made['accepted']:,} of {clips:,} clips accepted, "
@@ -2503,8 +2555,10 @@ def stage_units(args) -> None:
     def draw(pool: list, count: int) -> list:
         return [pool[i] for i in torch.randperm(len(pool), generator=g).tolist()[: max(0, count)]]
 
-    spoken = [f for f in files if "emilia" in str(f)]
-    sung = [f for f in files if "emilia" not in str(f)]
+    # a singer's spoken take (VocalSet's read their words) is speech too, as prepared_records counts it
+    said = lambda f: "emilia" in str(f) or spoken_take(f.name.removesuffix(".vocal.wav"))  # noqa: E731
+    spoken = [f for f in files if said(f)]
+    sung = [f for f in files if not said(f)]
     count = min(len(files), args.unit_clips)
     chosen = draw(sung, max(count // 2, count - len(spoken)))  # half sung: the units must tell sung vowels apart
     chosen += draw(spoken, count - len(chosen))
@@ -2573,6 +2627,21 @@ def restore_optimizer(optimizer, saved, what: str, device=None) -> None:
             for group in optimizer.param_groups:
                 if "fused" in group:
                     group["fused"] = device.type == "cuda"
+        # a checkpoint is loaded onto the card, and torch leaves the step counter of a plain AdamW where it was
+        # loaded: every step then read each counter back from the card, two waits per tensor (1,180 a step for
+        # ts-765m after every resume). It lives on the CPU, as in a fresh optimizer
+        import torch
+
+        from helix_lm.optim.muon import unwrap_optimizers
+
+        for inner in unwrap_optimizers(optimizer):
+            for group in inner.param_groups:
+                if group.get("fused") or group.get("capturable"):
+                    continue
+                for param in group["params"]:
+                    slot = inner.state.get(param, {})
+                    if torch.is_tensor(slot.get("step")) and slot["step"].device.type != "cpu":
+                        slot["step"] = slot["step"].cpu()
     except Exception as error:
         log(f"{what}: the optimizer starts fresh ({type(error).__name__}: {str(error)[:60]})")
 
@@ -3173,8 +3242,11 @@ def push_pairs(args, root: Path, finished_only: bool = False) -> bool:
     if getattr(args, "public", False):
         log("hub: the teacher's pairs are not sent to a public repo; a new machine makes them again")
         return False
+    if getattr(args, "_pairs_not_pulled", False):  # never written over pairs on the Hub that are not here
+        log("hub: the teacher's pairs are not sent: the Hub has pairs this machine could not pull")
+        return False
     rows = pair_rows(folder)
-    if not rows:
+    if not rows and not (folder / "state.json").exists():
         return False
     try:
         import tarfile
@@ -3186,10 +3258,24 @@ def push_pairs(args, root: Path, finished_only: bool = False) -> bool:
             sent = json.loads((folder / "sent.json").read_text())
         except Exception:
             sent = {}
+        # the Hub may hold more pairs than this machine (a pull that came back short): its list is never
+        # written over with a shorter one
+        try:
+            if "teacher/index.json" in set(api.list_repo_files(args.hf_repo)):
+                got = api.hf_hub_download(args.hf_repo, "teacher/index.json",
+                                          local_dir=str(Path(root) / "hf" / "pull"))  # fmt: skip
+                there = json.loads(Path(got).read_text())
+                if int(there.get("rows", 0)) > len(rows):
+                    log(f"hub: the teacher's pairs are not sent: the Hub holds {int(there['rows']):,}, this "
+                        f"machine {len(rows):,}")  # fmt: skip
+                    return False
+        except Exception as error:
+            log(f"hub: the Hub's list of pairs could not be read ({type(error).__name__}); nothing is sent now")
+            return False
         groups: dict[int, list[dict]] = {}
         for row in rows:
             groups.setdefault(pair_number(row) // PAIRS_PER_SHARD, []).append(row)
-        last, shards, new = max(groups), {}, 0
+        last, shards, new = max(groups, default=-1), {}, 0
         for number in sorted(groups):
             name, part = f"pairs-{number:05d}.tar", groups[number]
             if finished_only and number == last and len(part) < PAIRS_PER_SHARD:
@@ -3209,7 +3295,7 @@ def push_pairs(args, root: Path, finished_only: bool = False) -> bool:
                 (folder / "sent.json").write_text(json.dumps(sent))
                 new += 1
             shards[name] = len(part)
-        if not shards:
+        if not shards and rows:  # only the tar that is still filling: nothing whole to send yet
             return False
         index = {"per_shard": PAIRS_PER_SHARD, "rows": sum(shards.values()), "shards": shards}
         ops = [CommitOperationAdd(path_in_repo="teacher/index.json", path_or_fileobj=json.dumps(index).encode())]
@@ -3235,18 +3321,30 @@ def pull_pairs(args, root: Path, files: set[str], fetch) -> int:
     folder = Path(root) / "teacher"
     if "teacher/index.json" not in files or not teacher_on(args):
         return 0
+
+    def tried(name: str) -> Path:  # a download cut off on the way is tried again before the stage waits
+        for attempt in range(4):
+            try:
+                return Path(fetch(name))
+            except Exception:
+                if attempt == 3:
+                    raise
+                time.sleep(5 * 2**attempt)
+        raise AssertionError
+
     try:
         import tarfile
 
-        index = json.loads(Path(fetch("teacher/index.json")).read_text())
+        index = json.loads(tried("teacher/index.json").read_text())
         have = len(pair_rows(folder))
-        if have >= int(index.get("rows", 0)):
+        if have >= int(index.get("rows", 0)) and (have or (folder / "state.json").exists()):
+            args._pairs_not_pulled = False
             return have
         (folder / "pairs").mkdir(parents=True, exist_ok=True)
         for name in index.get("shards", {}):
             if f"teacher/{name}" not in files or not re.fullmatch(r"pairs-\d{5}\.tar", name):
                 continue
-            got = Path(fetch(f"teacher/{name}"))
+            got = tried(f"teacher/{name}")
             with tarfile.open(got) as tar:
                 for member in tar:
                     # nothing but the renditions, by their own names: a tar is not trusted with where it writes
@@ -3256,14 +3354,18 @@ def pull_pairs(args, root: Path, files: set[str], fetch) -> int:
             got.unlink(missing_ok=True)
         for name in ("pairs.jsonl", "state.json", "manifest.json"):
             if f"teacher/{name}" in files:
-                shutil.move(str(fetch(f"teacher/{name}")), str(folder / name))
+                shutil.move(str(tried(f"teacher/{name}")), str(folder / name))
         (folder / "sent.json").write_text(json.dumps(index.get("shards", {})))  # what the Hub holds already
         have = len(pair_rows(folder))
+        args._pairs_not_pulled = False
         log(f"hub: {have:,} pairs of the teacher pulled; the stage goes on from there")
         return have
     except Exception as error:
-        log(f"hub: the teacher's pairs were not pulled ({type(error).__name__}: {str(error)[:100]}); they are "
-            "made again here")  # fmt: skip
+        # the Hub holds pairs this machine has not got: made here again they would cost the stage's hours twice,
+        # and the first push would write over the Hub's. The teacher stage waits for a pull that works
+        args._pairs_not_pulled = True
+        log(f"!! hub: the teacher's pairs were not pulled ({type(error).__name__}: {str(error)[:100]}); they "
+            "are pulled again before the teacher stage goes on")  # fmt: skip
         return len(pair_rows(folder))
 
 
@@ -3296,11 +3398,26 @@ def stage_teacher(args) -> None:
         log("teacher stage skipped (--teacher-hours 0): the singing model learns without pairs")
         mark(root, "teacher")
         return
+    if getattr(args, "size", None) and (root / "runs" / args.size / "latest.pt").exists():
+        # the pairs come before training: a run that has trained already (more teacher hours asked for on a later
+        # run, or a stage that ended without its marker) keeps the pairs it has, and does not change what the
+        # lessons draw from halfway through
+        log(f"teacher: the singing model has trained already; no more pairs are made (the lessons keep the "
+            f"{len(kept_pairs(root))} there are)")  # fmt: skip
+        out.mkdir(parents=True, exist_ok=True)
+        if not (out / "manifest.json").exists():
+            (out / "manifest.json").write_text(json.dumps({"pairs": [], "made": 0}))
+        state = teacher_state(root)
+        (out / "state.json").write_text(json.dumps({"hours": float(state.get("hours", 0.0)), "exhausted": True}))
+        mark(root, "teacher")
+        return
     device = train_device(args)
     codec = load_codec(root, device)
     if codec is None:
         log("!! teacher: no codec to judge the pairs with (run the codec stage first)")
         return
+    if getattr(args, "_pairs_not_pulled", False) and args.hf_repo:  # main() waits, pulls again, starts it again
+        raise RuntimeError("teacher: the pairs on the Hub could not be pulled; they are not made a second time")
     records = prepared_records(root)
     tags = [ClipTags(**r["tags"]) for r in records]
     split = singer_split(tags)
@@ -3329,12 +3446,16 @@ def stage_teacher(args) -> None:
     def vocal_of(record: dict) -> Path:
         return Path(record["dir"]) / f"{Path(record['path']).stem}.vocal.wav"
 
-    def piece(index: int, length: int, salt: str) -> tuple[torch.Tensor, int]:
-        """``length`` samples of a clip from a place that depends only on the pair, at a peak of 0.7."""
+    def piece(index: int, length: int, salt: str, repeat: bool = False) -> tuple[torch.Tensor, int]:
+        """``length`` samples of a clip from a place that depends only on the pair, at a peak of 0.7. A clip that
+        is shorter is padded with silence, or with ``repeat`` (a voice prompt) played again from its start: the
+        converter takes the voice from the whole prompt, and seconds of silence in it are no voice at all."""
         wave = read_wave(vocal_of(records[index]), sample_rate)
         spare = wave.shape[-1] - length
         start = int(hashlib.sha1(salt.encode()).hexdigest(), 16) % (spare + 1) if spare > 0 else 0
-        wave = torch.nn.functional.pad(wave[start : start + length], (0, max(0, -spare)))
+        if repeat and 0 < wave.shape[-1] < length:
+            wave = wave.repeat(-(-length // wave.shape[-1]))[:length]
+        wave = torch.nn.functional.pad(wave[start : start + length], (0, max(0, length - wave.shape[-1])))
         return at_level(wave, 0.7)[0], start
 
     todo = []
@@ -3352,21 +3473,25 @@ def stage_teacher(args) -> None:
     if getattr(args, "teacher_keep_all", False):  # the rehearsal: made-up voices are not judged as voices
         limits = distill.Limits(1.0, 1e9, 0.0, -9.0, 0.0, 1.0, 0.0)
     failed = None
+    room = 1e9 * CHECKPOINT_ROOM_GB.get(getattr(args, "size", ""), 2.0)
     try:
         teacher = new_teacher(device)
         size = args.teacher_batch if args.teacher_batch > 0 else (16 if device.type == "cuda" else 2)
-        began, made_now, at = time.time(), 0, 0
+        began, made_now, at, bad = time.time(), 0, 0, 0
         handle = rows_file.open("a")
         budget.start = time.time()  # the hours count conversions, not the fetching and loading of the converter
         # the rehearsal makes its few pairs however long the converter took to load: without them the lessons on
         # pairs would first run hours into the paid run
         while at < len(todo) and (keep_going(budget, root) or one_more(args, at, root, least=len(todo))):
-            if shutil.disk_usage(out).free < 5e9 and os.environ.get("HELIX_SKIP_DISK_CHECK") != "1":
-                log("!! teacher: under 5 GB free on the disk; no more pairs are made, training uses those there are")
+            # training comes next, and its checkpoints with their backups take tens of GB (disk_needed_gb)
+            if shutil.disk_usage(out).free < room and os.environ.get("HELIX_SKIP_DISK_CHECK") != "1":
+                log(f"!! teacher: under {room / 1e9:.0f} GB free on the disk, which training needs for its "
+                    "checkpoints; no more pairs are made, training uses those there are")  # fmt: skip
                 at = len(todo)
                 break
             group = todo[at : at + size]
-            pieces = [(piece(s, clip, key), piece(v, prompt_length, key + "#voice")) for s, v, key in group]
+            pieces = [(piece(s, clip, key), piece(v, prompt_length, key + "#voice", repeat=True))
+                      for s, v, key in group]  # fmt: skip
             source = torch.stack([p[0][0] for p in pieces]).to(device)
             prompt = torch.stack([p[1][0] for p in pieces]).to(device)
             try:
@@ -3375,11 +3500,23 @@ def stage_teacher(args) -> None:
                     spoken = [tags[v].domain == "speech" for _, v, _ in group]
                     whole = [(at + i) % 2 == 0 for i in range(len(group))]
                     shift = distill.shift_for(take_f0, voice_f0, spoken, whole)
-                    made, shift = teacher.convert(source, prompt, take_f0, voice_f0, shift=shift,
-                                                  steps=args.teacher_steps,
-                                                  generator=torch.Generator().manual_seed(at))  # fmt: skip
+                    made, used = teacher.convert(source, prompt, take_f0, voice_f0, shift=shift,
+                                                 steps=args.teacher_steps,
+                                                 generator=torch.Generator().manual_seed(at))  # fmt: skip
+                    if not bool(torch.isfinite(made).all()) and device.type == "cuda":
+                        # half precision can do this to one group: it is made again in full precision once
+                        made, used = teacher.convert(source, prompt, take_f0, voice_f0, shift=shift,
+                                                     steps=args.teacher_steps, half=False,
+                                                     generator=torch.Generator().manual_seed(at))  # fmt: skip
+                    shift = used
                     if not bool(torch.isfinite(made).all()):
-                        raise RuntimeError("the teacher gave a sound that is not a number")
+                        bad += 1
+                        if bad >= 5:
+                            raise RuntimeError("the teacher gave a sound that is not a number five times in a row")
+                        log(f"!! teacher: {len(group)} renditions that are not numbers; left out, the stage goes on")
+                        at += len(group)
+                        continue
+                    bad = 0
                     # the converter does not hold its sound under full scale (a rendition came out 1.8 times as
                     # loud as its take, and was turned away as clipped): it is brought there before it is judged
                     # and written. Training sets the level of every clip itself
@@ -3461,6 +3598,22 @@ def stage_teacher(args) -> None:
         mark(root, "teacher")
     push_pairs(args, root)  # with the list, the hours spent and the marker: the next machine goes on from here
     stop_if_session_ends(args, "teacher")
+
+
+def another_clip(mates: list[int], own: int | None, gen) -> int | None:
+    """A clip of ``mates`` to show the voice by, never ``own`` while there is another: shown the very clip it is
+    asked for, the model learns to copy the prompt. None when there are no clips at all."""
+    import torch
+
+    mates = [m for m in mates if m != own] or list(mates)
+    return mates[int(torch.randint(0, len(mates), (), generator=gen))] if mates else None
+
+
+def pair_share(share: float, pairs: int) -> float:
+    """The share of the conversion batches that are pairs from the teacher: ``share`` (--distill-share) from
+    PAIRS_FOR_FULL_SHARE pairs on, and less with fewer. A few pairs drawn for two fifths of the batches would be
+    learned by heart."""
+    return share * min(1.0, pairs / PAIRS_FOR_FULL_SHARE)
 
 
 def stage_train(args) -> None:
@@ -3625,6 +3778,7 @@ def stage_train(args) -> None:
         f"{rate:g} a second from the {'pretrained backend' if pretrained else 'codec of this run'}"
     )
     budget = Budget(args.train_hours, float(state.get("hours", 0.0)) if state else 0.0)
+    state = earlier = None  # read: the copy of every weight and moment it holds on the card is let go
     log(f"train: {budget.remaining:.1f} h left of {args.train_hours} h")
     hop = hop_of(codec, args.sample_rate)
     frames_per_clip = int(args.clip_seconds * rate)
@@ -3668,7 +3822,7 @@ def stage_train(args) -> None:
         loss_weights = [
             1.0 if r["tags"].get("domain", "singing") != "speech" else args.speech_loss_weight for r in batch_rows
         ]
-        for r in batch_rows:
+        for i, r in zip(chosen, batch_rows, strict=True):
             waves.append(cut(read_wave(vocal_of(r), args.sample_rate), need, gen))
             accents.append(ACCENTS.index(r["tags"]["accent"]) if r["tags"]["accent"] in ACCENTS else 0)
             singers.append(singer_ids[r["tags"]["singer"]])
@@ -3678,13 +3832,15 @@ def stage_train(args) -> None:
             said = said_by.get(r["tags"]["singer"])
             if said and r["tags"].get("domain") != "speech" and float(torch.rand((), generator=gen)) < share_said:
                 mates = said  # this singer speaking: a sung clip in a voice that is shown by speech
-            other = records[mates[int(torch.randint(0, len(mates), (), generator=gen))]] if mates else r
+            pick = another_clip(mates, train_idx[i], gen)
+            other = records[pick] if pick is not None else r
             references.append(cut(read_wave(vocal_of(other), args.sample_rate), reference_samples, gen))
         # read and cut only: the pitch, the rooms, EQ and noise of what the model hears are made on the GPU
         return (torch.stack(waves), accents, singers, len(batch_rows), torch.tensor(loss_weights), techniques,
                 torch.stack(references))  # fmt: skip
 
     pairs = kept_pairs(root) if args.distill_share > 0 else []
+    index_of = {(Path(r["dir"]).name, Path(r["path"]).name): i for i, r in enumerate(records)}
 
     def make_pairs(gen, n: int):
         """``n`` lessons from the teacher's pairs, in the shape of :func:`make_batch` with what is heard added.
@@ -3704,9 +3860,10 @@ def stage_train(args) -> None:
                 shown = read_wave(prepared_file(root, voice), args.sample_rate)
                 target, heard, who = made, take, voice["singer"]
             else:
-                mates = by_singer.get(source["singer"]) or []
-                other = records[mates[int(torch.randint(0, len(mates), (), generator=gen))]] if mates else None
-                shown = read_wave(vocal_of(other), args.sample_rate) if other is not None else take
+                # another clip of the take's singer: the take itself is what is asked for
+                pick = another_clip(by_singer.get(source["singer"]) or [],
+                                    index_of.get((source["dir"], source["path"])), gen)  # fmt: skip
+                shown = read_wave(vocal_of(records[pick]), args.sample_rate) if pick is not None else take
                 target, heard, who = take, made, source["singer"]
             waves.append(target)
             heards.append(heard)
@@ -3923,6 +4080,8 @@ def stage_train(args) -> None:
             return
         except Exception as error:
             score_ok = False
+            for kept in (best_file, best_file.with_suffix(".json")):  # what scored best before is not used now
+                kept.unlink(missing_ok=True)
             log(f"!! train: the score on held-out clips failed ({type(error).__name__}: {str(error)[:120]}); "
                 "left out from here on, the last weights are the ones used")  # fmt: skip
             return
@@ -3985,248 +4144,264 @@ def stage_train(args) -> None:
         f"{len(scored_on['sung'])} sung and {len(scored_on['spoken'])} spoken clips score the averaged model "
         f"(the {judge} ones decide)")  # fmt: skip
     pair_feed = None
+    distill_share = pair_share(args.distill_share, len(pairs))
     if pairs:
         pair_feed = Prefetcher(make_pairs, lambda: sizer.size, chunk=8, workers=max(1, prefetch.workers // 4),
                                seed=step + 7, device=device, mode=args.loader_mode)  # fmt: skip
         both = sum(bool(row.get("forward")) for row in pairs)
-        log(f"train: {len(pairs)} pairs from the teacher; {args.distill_share:.0%} of the conversion batches are "
-            f"pairs. {both} of them teach in both directions, and {args.distill_forward:.0%} of the time such a "
+        log(f"train: {len(pairs)} pairs from the teacher; {distill_share:.1%} of the conversion batches are pairs"
+            + (f" ({args.distill_share:.0%} once there are {PAIRS_FOR_FULL_SHARE:,}: fewer would be learned by heart)"
+               if distill_share < args.distill_share else "")
+            + f". {both} of them teach in both directions, and {args.distill_forward:.0%} of the time such a "
             "pair is asked for the teacher's rendition; in every other pair lesson, and in every other batch, "
             "what is asked for is a recording")  # fmt: skip
     elif args.distill_share > 0 and teacher_on(args):
         log("train: no pairs from the teacher on this machine; every lesson is from recordings")
-    last_share = -1.0
-    watch = Watch("train", device)
-    counts = {"convert": 0, "prompt": 0, "transposed": 0, "cycled": 0, "heard": 0, "pairs": 0, "forward": 0,
-              "backed": 0}  # fmt: skip
-    cycle_failures, reads, first_step = 0, 0.0, step
-    finished_at = None
-    budget.start = time.time()  # the hours count training, not the set-up above
-    waited_from = budget.elapsed  # a stage started again gets its whole patience again
-    # the rehearsal runs one of each kind of lesson whatever its seconds are: a lesson that was never run there
-    # would first run hours into the paid run
-    while keep_going(budget, root) or one_more(args, step - first_step, root, least=4):
-        progress = budget.elapsed / max(budget.hours, 1e-6)
-        share = speech_share_at(progress, args.speech_share_start, args.speech_share_end)
-        if abs(share - last_share) >= 0.05:  # re-derive the sampler as the curriculum moves (in place: shared)
-            weights.copy_(mixture_weights(train_tags, share, boost=boost))
-            last_share = share
-            log(f"curriculum: speech share now {share:.0%}")
-        set_rates((optimizer,), full, cosine_rate(step, progress, args.warmup_steps, args.lr_floor))
-        # in the rehearsal the first steps are one of each lesson, so that none is left to a draw: a conversion
-        # with a prompt, transposed, heard in another voice; an edit; a pair from the teacher; an edit
-        each = getattr(args, "every_lesson", False) and step - first_step < 4
-        convert = (step - first_step) % 2 == 0 if each else float(torch.rand(())) < args.convert_share
-        paired = convert and pair_feed is not None and (
-            step - first_step == 2 if each else float(torch.rand(())) < args.distill_share
-        )
-        heard_as, forwards = None, []
-        if paired:
-            wave, accents, singers, rows, loss_weights, techniques, references, heard_as, forwards = pair_feed.get()
-            heard_as = heard_as.to(device, non_blocking=True)
-        else:
-            wave, accents, singers, rows, loss_weights, techniques, references = prefetch.get()
-        wave = wave.to(device, non_blocking=True)
-        references = references.to(device, non_blocking=True)
-        # a pair is always shown its voice: the voice is the whole point of it
-        shows = each or paired or float(torch.rand(())) < args.prompt_share
-        prompted = convert and config.prompt_seconds > 0 and shows
-        factor = 1.0
-        if convert and not paired and args.timbre_shift > 0:
-            amount = args.timbre_shift * (0.25 + 0.75 * float(torch.rand(())))
-            factor = math.exp(amount if float(torch.rand(())) < 0.5 else -amount)
-        transpose = 1.0
-        if (each and convert) or float(torch.rand(())) < args.transpose_share:
-            transpose = math.exp(-0.08 + 0.24 * float(torch.rand(())))  # from 1.4 semitones down to 2.8 up
-        gain = min(1.0, step / max(1.0, 2.0 * args.warmup_steps))  # the readers learn first, then they judge
-        cycled = 0
-        try:
-            with torch.no_grad():
-                if abs(transpose - 1.0) > 0.01:
-                    # a new singer in another register out of a real one: the clip and the reference move
-                    # together, so the voice shown is still the voice to sing in; the pitch is tracked after
-                    wave = fit_length(shift_timbre(wave, transpose), need)
-                    references = fit_length(shift_timbre(references, transpose), reference_samples)
-                    if heard_as is not None:  # what is heard of a pair moves with what is asked for
-                        heard_as = fit_length(shift_timbre(heard_as, transpose), need)
-                if level > 0:  # every clip at a level of its own, up to the vocoder's full level
-                    peaks = level * (0.3 + 0.7 * torch.rand(rows, 1, device=device))
-                    wave = at_level(wave, peaks)[0]
-                    references = at_level(references, level * (0.3 + 0.7 * torch.rand(rows, 1, device=device)))[0]
-                    if heard_as is not None:
-                        heard_as = at_level(heard_as, peaks)[0]
-                heard, touched = augment_batch(wave if heard_as is None else heard_as, args.sample_rate,
-                                               prob=args.augment_prob, return_chosen=True)  # fmt: skip
-                backed = False
-                if (convert and not paired and rows > 1 and args.backing_prob > 0
-                        and float(torch.rand(())) < args.backing_prob):  # fmt: skip
-                    # a second voice under the lead, as a song's vocal stem has it: half of the time the clip
-                    # itself a third to a fifth away (a harmony, sung with the lead), half of the time another
-                    # clip of the batch (an ad-lib). The pitch, and what is asked for, stay the lead's alone
-                    if float(torch.rand(())) < 0.5:
-                        interval = (-5, -4, -3, 3, 4, 5, 7)[int(torch.randint(0, 7, ()))]
-                        under = move_pitch(wave, interval, args.sample_rate)
-                    else:
-                        under = torch.roll(wave, 1, 0)
-                    quieter = 10 ** (-(4.0 + 10.0 * torch.rand(rows, 1, device=device)) / 20)
-                    heard = heard + quieter * under
-                    backed = True
-                made = hear(wave, references, factor, heard)
-                frames, f0, semantic, said, voice = (made[k] for k in ("frames", "f0", "semantic", "said", "voice"))
-                t = frames.shape[1]
-                noise_in = made["noise"]
-                if paired and measured(config) and made["prompt"] and made["heard_f0"] is not None:
-                    # the voice heard is not the voice asked for: how breathy the result is comes from the
-                    # voice that is shown, as it does in a conversion (inputs.with_texture)
-                    of_voice = texture_of(made["prompt"]["prompt_noise"], made["prompt"]["prompt_f0"])
-                    noise_in = with_texture(noise_in, made["heard_f0"], of_voice)
-                energy = codec.energy(frames)
-                loud_db = wave[:, : t * hop].reshape(rows, t, hop).pow(2).mean(-1).clamp(min=1e-10).log10() * 10
-                loud = loud_db > loud_db.amax(-1, keepdim=True) - 35.0
-                # consonants and breaths (sound without pitch) are few frames and the first to smear: they count more
-                frame_weights = 1.0 + args.consonant_weight * (loud & (f0 <= 0)).float()
-                # so do the frames a voice is hardest to follow in: where the pitch moves fast (a run, a trill,
-                # the turns of a wide vibrato: a semitone a frame counts in full) and where it sits high
-                log_f0 = torch.log2(f0.clamp(min=1.0))
-                moving = (functional.pad(log_f0[:, 1:] - log_f0[:, :-1], (1, 0)).abs() * 12.0).clamp(max=1.0)
-                moving = moving * ((f0 > 0) & (functional.pad(f0[:, :-1], (1, 0)) > 0)).float()
-                high = (torch.log2(f0.clamp(min=1.0) / args.high_from) * (f0 > 0)).clamp(0.0, 1.0)
-                frame_weights = frame_weights + args.motion_weight * moving + args.high_weight * high
-                if (convert and not paired and rows > 1 and cycle_failures < 3 and progress >= args.cycle_after
-                        and (each or float(torch.rand(())) < args.cycle_share)):  # fmt: skip
-                    try:
-                        few = min(rows, max(2, args.cycle_rows))
-                        # a rendition that lost the words teaches nothing: each is measured against the
-                        # clip it was sung from, and against the least that counts as keeping its words
-                        codes, kept, floor = in_another_voice(few, made, energy, wave)
-                        use = kept >= floor
-                        semantic = semantic.clone()
-                        semantic[:few] = torch.where(use[:, None], codes, semantic[:few])
-                        cycled = int(use.sum())
-                        if not counts["heard"]:
-                            log(f"train: the first lesson in another voice: {cycled} of {few} renditions kept "
-                                f"their words (they measure {float(kept.mean()):.2f} on average, and "
-                                f"{float(floor.mean()):.2f} is needed)")  # fmt: skip
-                        counts["heard"] += 1
-                    except torch.cuda.OutOfMemoryError:
-                        cycle_failures += 1
-                        torch.cuda.empty_cache()
-                        log(f"train: no memory for the lesson in another voice this step ({cycle_failures} of 3)")
-                    except Exception as error:  # the lesson is a help, never a reason to stop the stage
-                        cycle_failures += 1
-                        log(f"!! train: the lesson in another voice failed ({type(error).__name__}: "
-                            f"{str(error)[:100]}); {cycle_failures} of 3")  # fmt: skip
-                    if cycle_failures >= 3:
-                        log("!! train: the lesson in another voice is left out from here on")
-            shown = speaker_encoder(voice)  # the voice of another clip of the singer: the one to sing in
-            singer = torch.tensor(singers, device=device)
-            technique = torch.tensor(techniques, device=device)
-            if args.technique_drop > 0:  # a conversion in use is not told the technique: "plain" has to cover all
-                technique = torch.where(torch.rand(rows, device=device) < args.technique_drop, 0, technique)
-            batch = {
-                "source": source_features(f0, energy), "noise": noise_in, "frames": made["frames_in"],
-                "target_frames": frames, "semantic": semantic,
-                "phonemes": torch.full((rows, 1), -1, dtype=torch.long, device=device),
-                "speaker": shown, "singer": singer,
-                "accent": torch.tensor(accents, device=device),
-                "technique": technique,
-                "quality": torch.where(touched, 0.6, 1.0),  # what the intake says of a rough input, and of a clean one
-                "f0_hz": f0, "weights": loss_weights.to(device), "frame_weights": frame_weights,
-            }  # fmt: skip
-            if args.content_weight > 0 or args.voice_weight > 0:
-                batch["aux_losses"] = make_checks(said, shown, f0, gain)
-            if convert:
-                batch["mask_all"] = True
-            if prompted:  # a prompt of its own length each time: a reference in use is as long as it is
-                lead = max(1, int(voice.shape[1] * (0.5 + 0.5 * float(torch.rand(())))))
-                batch.update({name: value[:, :lead] for name, value in made["prompt"].items()})
-            with watch.cast():
-                losses = model(batch)
-                if reader is not None:  # the reader's own lesson, on real frames with a little noise on them
-                    blurred = frames + 0.15 * torch.rand(rows, 1, 1, device=device) * torch.randn_like(frames)
-                    content_logits, pitch_logits = reader(blurred)
-            total = losses["total"]
-            if reader is not None:
-                losses["reader"] = functional.cross_entropy(
-                    content_logits.float().transpose(1, 2), said
-                ) + pitch_distribution_loss(pitch_logits.float(), f0, 1.2).mean()
-                total = total + losses["reader"]
-                reads = float((content_logits.argmax(-1) == said).float().mean())
-            if args.contrast_weight > 0 and rows > 1:
-                own = speaker_encoder(frames)  # the clip's own voice, to tell singers apart
-                losses["voice_contrast"] = args.contrast_weight * voice_contrast(shown, own, singer)
-                total = total + losses["voice_contrast"]
-            losses["total"] = total
-            optimizer.zero_grad(set_to_none=True)
-            total.backward()
-            norm = torch.nn.utils.clip_grad_norm_(params, 1.0)
-            if reader_params:  # clipped on its own: early on its gradient would use up the model's share
-                norm = norm + torch.nn.utils.clip_grad_norm_(reader_params, 1.0)
-            taken = watch.ok(norm)
-            if taken:
-                optimizer.step()
-        except torch.cuda.OutOfMemoryError:
-            # the batch grew past the card: back to the last size that fit, and on
-            optimizer.zero_grad(set_to_none=True)
-            del wave, references
-            batch = losses = total = frames = heard = semantic = voice = shown = made = None
-            said = frame_weights = energy = heard_as = noise_in = None
-            torch.cuda.empty_cache()
-            prefetch.drain()
-            log(f"out of memory: batch now {sizer.out_of_memory()} clips of {args.clip_seconds:.0f} s")
-            continue
-        if not taken:
-            optimizer.zero_grad(set_to_none=True)
-            continue
-        step += 1
-        average.update(step)
-        counts["convert"] += int(convert)
-        counts["prompt"] += int(prompted)
-        counts["transposed"] += int(abs(transpose - 1.0) > 0.01)
-        counts["cycled"] += cycled
-        if paired and not counts["pairs"]:
-            log(f"train: the first lesson on pairs from the teacher: {rows} clips, {int(sum(forwards))} of them "
-                "asked for the teacher's rendition and the others for the real take")  # fmt: skip
-        if backed and not counts["backed"]:
-            log("train: the first lesson with a second voice under the lead")
-        counts["pairs"] += int(paired)
-        counts["forward"] += int(sum(forwards))
-        counts["backed"] += int(backed)
-        sizer.tick(rows)
-        if step % 20 == 0:
-            log(
-                f"step {step}: "
-                + " ".join(f"{k} {float(v.detach()):.3f}" for k, v in losses.items() if k != "mask_fraction")
-                + (f" reads {reads:.0%}" if reader is not None else "")
-                + f" batch {rows}, GPU waited for data {prefetch.wait_share():.0%}"
-                + (f", {watch.skipped} steps skipped" if watch.skipped else "")
+    try:  # the batch workers are stopped however the loop ends: a stage tried again starts its own
+        last_share = -1.0
+        watch = Watch("train", device)
+        counts = {"convert": 0, "prompt": 0, "transposed": 0, "cycled": 0, "heard": 0, "pairs": 0, "forward": 0,
+                  "backed": 0}  # fmt: skip
+        cycle_failures, reads, first_step = 0, 0.0, step
+        finished_at = None
+        budget.start = time.time()  # the hours count training, not the set-up above
+        waited_from = budget.elapsed  # a stage started again gets its whole patience again
+        # the rehearsal runs one of each kind of lesson whatever its seconds are: a lesson that was never run there
+        # would first run hours into the paid run
+        while keep_going(budget, root) or one_more(args, step - first_step, root, least=4):
+            progress = budget.elapsed / max(budget.hours, 1e-6)
+            share = speech_share_at(progress, args.speech_share_start, args.speech_share_end)
+            if abs(share - last_share) >= 0.05:  # re-derive the sampler as the curriculum moves (in place: shared)
+                weights.copy_(mixture_weights(train_tags, share, boost=boost))
+                last_share = share
+                log(f"curriculum: speech share now {share:.0%}")
+            set_rates((optimizer,), full, cosine_rate(step, progress, args.warmup_steps, args.lr_floor))
+            # in the rehearsal the first steps are one of each lesson, so that none is left to a draw: a conversion
+            # with a prompt, transposed, heard in another voice; an edit; a pair from the teacher; an edit
+            each = getattr(args, "every_lesson", False) and step - first_step < 4
+            convert = (step - first_step) % 2 == 0 if each else float(torch.rand(())) < args.convert_share
+            paired = convert and pair_feed is not None and (
+                step - first_step == 2 if each else float(torch.rand(())) < distill_share
             )
-        if time.time() - last_save > SAVE_SECONDS:
-            keep_best()
-            save()
-            last_save = time.time()
-            log(f"checkpoint at step {step} ({budget.elapsed:.1f} h trained; this run: {counts['convert']} "
-                f"conversion steps, {counts['prompt']} with a prompt, {counts['transposed']} transposed, "
-                f"{counts['cycled']} clips heard in another voice, {counts['pairs']} steps on the teacher's "
-                f"pairs ({counts['forward']} clips of them asked for the teacher's rendition), "
-                f"{counts['backed']} steps with a second voice under the lead)")  # fmt: skip
-            hub_push(args, reason=f"train step {step}")
-            if past_its_best():
-                finished_at = budget.hours
-                log(f"train: for {budget.elapsed - max(best['hours'], waited_from):.1f} h no score on held-out "
-                    f"singers came within {args.patience_margin:.0%} of the best (step {best['step']}, at "
-                    f"{best['hours']:.1f} h). More steps are not helping: the stage ends {budget.remaining:.1f} h "
-                    "before its hours do, and best.pt is the model. --patience-hours 0 trains to the end")  # fmt: skip
-                break
-    prefetch.close()
-    if pair_feed is not None:
-        pair_feed.close()
+            heard_as, forwards = None, []
+            if paired:
+                (wave, accents, singers, rows, loss_weights, techniques, references, heard_as,
+                 forwards) = pair_feed.get()  # fmt: skip
+                heard_as = heard_as.to(device, non_blocking=True)
+            else:
+                wave, accents, singers, rows, loss_weights, techniques, references = prefetch.get()
+            wave = wave.to(device, non_blocking=True)
+            references = references.to(device, non_blocking=True)
+            # a pair is always shown its voice: the voice is the whole point of it
+            shows = each or paired or float(torch.rand(())) < args.prompt_share
+            prompted = convert and config.prompt_seconds > 0 and shows
+            factor = 1.0
+            if convert and not paired and args.timbre_shift > 0:
+                amount = args.timbre_shift * (0.25 + 0.75 * float(torch.rand(())))
+                factor = math.exp(amount if float(torch.rand(())) < 0.5 else -amount)
+            transpose = 1.0
+            if (each and convert) or float(torch.rand(())) < args.transpose_share:
+                transpose = math.exp(-0.08 + 0.24 * float(torch.rand(())))  # from 1.4 semitones down to 2.8 up
+            gain = min(1.0, step / max(1.0, 2.0 * args.warmup_steps))  # the readers learn first, then they judge
+            cycled = 0
+            try:
+                with torch.no_grad():
+                    if abs(transpose - 1.0) > 0.01:
+                        # a new singer in another register out of a real one: the clip and the reference move
+                        # together, so the voice shown is still the voice to sing in; the pitch is tracked after
+                        wave = fit_length(shift_timbre(wave, transpose), need)
+                        references = fit_length(shift_timbre(references, transpose), reference_samples)
+                        if heard_as is not None:  # what is heard of a pair moves with what is asked for
+                            heard_as = fit_length(shift_timbre(heard_as, transpose), need)
+                    gains = torch.ones(rows, 1, device=device)
+                    if level > 0:  # every clip at a level of its own, up to the vocoder's full level
+                        peaks = level * (0.3 + 0.7 * torch.rand(rows, 1, device=device))
+                        wave, gains = at_level(wave, peaks)
+                        references = at_level(references, level * (0.3 + 0.7 * torch.rand(rows, 1, device=device)))[0]
+                        if heard_as is not None:
+                            heard_as = at_level(heard_as, peaks)[0]
+                    heard, touched = augment_batch(wave if heard_as is None else heard_as, args.sample_rate,
+                                                   prob=args.augment_prob, return_chosen=True)  # fmt: skip
+                    backed = False
+                    if (convert and not paired and rows > 1 and args.backing_prob > 0
+                            and (each or float(torch.rand(())) < args.backing_prob)):  # fmt: skip
+                        # a second voice under the lead, as a song's vocal stem has it: half of the time the clip
+                        # itself a third to a fifth away (a harmony, sung with the lead), half of the time another
+                        # clip of the batch (an ad-lib). The pitch, and what is asked for, stay the lead's alone
+                        if float(torch.rand(())) < 0.5:
+                            interval = (-5, -4, -3, 3, 4, 5, 7)[int(torch.randint(0, 7, ()))]
+                            under = move_pitch(wave, interval, args.sample_rate)
+                        else:
+                            under = torch.roll(wave, 1, 0)
+                        quieter = 10 ** (-(4.0 + 10.0 * torch.rand(rows, 1, device=device)) / 20)
+                        heard = heard + quieter * under
+                        backed = True
+                    made = hear(wave, references, factor, heard)
+                    frames, f0, semantic, said, voice = (made[k] for k in ("frames", "f0", "semantic", "said",
+                                                                           "voice"))  # fmt: skip
+                    t = frames.shape[1]
+                    noise_in = made["noise"]
+                    if paired and measured(config) and made["prompt"] and made["heard_f0"] is not None:
+                        # the voice heard is not the voice asked for: how breathy the result is comes from the
+                        # voice that is shown, as it does in a conversion (inputs.with_texture)
+                        of_voice = texture_of(made["prompt"]["prompt_noise"], made["prompt"]["prompt_f0"])
+                        noise_in = with_texture(noise_in, made["heard_f0"], of_voice)
+                    energy = codec.energy(frames)
+                    loud_db = wave[:, : t * hop].reshape(rows, t, hop).pow(2).mean(-1).clamp(min=1e-10).log10() * 10
+                    # a frame is sound within 35 dB of the clip's loudest and above -60 dB of full scale as it was
+                    # recorded: a cut that is all room noise, raised to a singing level, has no consonants to weigh
+                    as_recorded = loud_db - 20.0 * torch.log10(gains.clamp(min=1e-6))
+                    loud = (loud_db > loud_db.amax(-1, keepdim=True) - 35.0) & (as_recorded > -60.0)
+                    # consonants and breaths (sound without pitch) are few frames and the first to smear: they count
+                    # more
+                    frame_weights = 1.0 + args.consonant_weight * (loud & (f0 <= 0)).float()
+                    # so do the frames a voice is hardest to follow in: where the pitch moves fast (a run, a trill,
+                    # the turns of a wide vibrato: a semitone a frame counts in full) and where it sits high
+                    log_f0 = torch.log2(f0.clamp(min=1.0))
+                    moving = (functional.pad(log_f0[:, 1:] - log_f0[:, :-1], (1, 0)).abs() * 12.0).clamp(max=1.0)
+                    moving = moving * ((f0 > 0) & (functional.pad(f0[:, :-1], (1, 0)) > 0)).float()
+                    high = (torch.log2(f0.clamp(min=1.0) / args.high_from) * (f0 > 0)).clamp(0.0, 1.0)
+                    frame_weights = frame_weights + args.motion_weight * moving + args.high_weight * high
+                    if (convert and not paired and rows > 1 and cycle_failures < 3 and progress >= args.cycle_after
+                            and (each or float(torch.rand(())) < args.cycle_share)):  # fmt: skip
+                        try:
+                            few = min(rows, max(2, args.cycle_rows))
+                            # a rendition that lost the words teaches nothing: each is measured against the
+                            # clip it was sung from, and against the least that counts as keeping its words
+                            codes, kept, floor = in_another_voice(few, made, energy, wave)
+                            use = kept >= floor
+                            semantic = semantic.clone()
+                            semantic[:few] = torch.where(use[:, None], codes, semantic[:few])
+                            cycled = int(use.sum())
+                            if not counts["heard"]:
+                                log(f"train: the first lesson in another voice: {cycled} of {few} renditions kept "
+                                    f"their words (they measure {float(kept.mean()):.2f} on average, and "
+                                    f"{float(floor.mean()):.2f} is needed)")  # fmt: skip
+                            counts["heard"] += 1
+                        except torch.cuda.OutOfMemoryError:
+                            cycle_failures += 1
+                            torch.cuda.empty_cache()
+                            log(f"train: no memory for the lesson in another voice this step ({cycle_failures} of 3)")
+                        except Exception as error:  # the lesson is a help, never a reason to stop the stage
+                            cycle_failures += 1
+                            log(f"!! train: the lesson in another voice failed ({type(error).__name__}: "
+                                f"{str(error)[:100]}); {cycle_failures} of 3")  # fmt: skip
+                        if cycle_failures >= 3:
+                            log("!! train: the lesson in another voice is left out from here on")
+                shown = speaker_encoder(voice)  # the voice of another clip of the singer: the one to sing in
+                singer = torch.tensor(singers, device=device)
+                technique = torch.tensor(techniques, device=device)
+                if args.technique_drop > 0:  # a conversion in use is not told the technique: "plain" has to cover all
+                    technique = torch.where(torch.rand(rows, device=device) < args.technique_drop, 0, technique)
+                batch = {
+                    "source": source_features(f0, energy), "noise": noise_in, "frames": made["frames_in"],
+                    "target_frames": frames, "semantic": semantic,
+                    "phonemes": torch.full((rows, 1), -1, dtype=torch.long, device=device),
+                    "speaker": shown, "singer": singer,
+                    "accent": torch.tensor(accents, device=device),
+                    "technique": technique,
+                    # what the intake says of a rough input, and of a clean one
+                    "quality": torch.where(touched, 0.6, 1.0),
+                    "f0_hz": f0, "weights": loss_weights.to(device), "frame_weights": frame_weights,
+                }  # fmt: skip
+                if args.content_weight > 0 or args.voice_weight > 0:
+                    batch["aux_losses"] = make_checks(said, shown, f0, gain)
+                if convert:
+                    batch["mask_all"] = True
+                if prompted:  # a prompt of its own length each time: a reference in use is as long as it is
+                    lead = max(1, int(voice.shape[1] * (0.5 + 0.5 * float(torch.rand(())))))
+                    batch.update({name: value[:, :lead] for name, value in made["prompt"].items()})
+                with watch.cast():
+                    losses = model(batch)
+                    if reader is not None:  # the reader's own lesson, on real frames with a little noise on them
+                        blurred = frames + 0.15 * torch.rand(rows, 1, 1, device=device) * torch.randn_like(frames)
+                        content_logits, pitch_logits = reader(blurred)
+                total = losses["total"]
+                if reader is not None:
+                    losses["reader"] = functional.cross_entropy(
+                        content_logits.float().transpose(1, 2), said
+                    ) + pitch_distribution_loss(pitch_logits.float(), f0, 1.2).mean()
+                    total = total + losses["reader"]
+                    reads = float((content_logits.argmax(-1) == said).float().mean())
+                if args.contrast_weight > 0 and rows > 1:
+                    own = speaker_encoder(frames)  # the clip's own voice, to tell singers apart
+                    losses["voice_contrast"] = args.contrast_weight * voice_contrast(shown, own, singer)
+                    total = total + losses["voice_contrast"]
+                losses["total"] = total
+                optimizer.zero_grad(set_to_none=True)
+                total.backward()
+                norm = torch.nn.utils.clip_grad_norm_(params, 1.0)
+                if reader_params:  # clipped on its own: early on its gradient would use up the model's share
+                    norm = norm + torch.nn.utils.clip_grad_norm_(reader_params, 1.0)
+                taken = watch.ok(norm)
+                if taken:
+                    optimizer.step()
+            except torch.cuda.OutOfMemoryError:
+                # the batch grew past the card: back to the last size that fit, and on
+                optimizer.zero_grad(set_to_none=True)
+                del wave, references
+                batch = losses = total = frames = heard = semantic = voice = shown = made = None
+                said = frame_weights = energy = heard_as = noise_in = None
+                torch.cuda.empty_cache()
+                prefetch.drain()
+                log(f"out of memory: batch now {sizer.out_of_memory()} clips of {args.clip_seconds:.0f} s")
+                continue
+            if not taken:
+                optimizer.zero_grad(set_to_none=True)
+                continue
+            step += 1
+            average.update(step)
+            counts["convert"] += int(convert)
+            counts["prompt"] += int(prompted)
+            counts["transposed"] += int(abs(transpose - 1.0) > 0.01)
+            counts["cycled"] += cycled
+            if paired and not counts["pairs"]:
+                log(f"train: the first lesson on pairs from the teacher: {rows} clips, {int(sum(forwards))} of them "
+                    "asked for the teacher's rendition and the others for the real take")  # fmt: skip
+            if backed and not counts["backed"]:
+                log("train: the first lesson with a second voice under the lead")
+            counts["pairs"] += int(paired)
+            counts["forward"] += int(sum(forwards))
+            counts["backed"] += int(backed)
+            sizer.tick(rows)
+            if step % 20 == 0:
+                log(
+                    f"step {step}: "
+                    + " ".join(f"{k} {float(v.detach()):.3f}" for k, v in losses.items() if k != "mask_fraction")
+                    + (f" reads {reads:.0%}" if reader is not None else "")
+                    + f" batch {rows}, GPU waited for data {prefetch.wait_share():.0%}"
+                    + (f", {watch.skipped} steps skipped" if watch.skipped else "")
+                )
+            if time.time() - last_save > SAVE_SECONDS:
+                keep_best()
+                save()
+                last_save = time.time()
+                log(f"checkpoint at step {step} ({budget.elapsed:.1f} h trained; this run: {counts['convert']} "
+                    f"conversion steps, {counts['prompt']} with a prompt, {counts['transposed']} transposed, "
+                    f"{counts['cycled']} clips heard in another voice, {counts['pairs']} steps on the teacher's "
+                    f"pairs ({counts['forward']} clips of them asked for the teacher's rendition), "
+                    f"{counts['backed']} steps with a second voice under the lead)")  # fmt: skip
+                hub_push(args, reason=f"train step {step}")
+                if past_its_best():
+                    finished_at = budget.hours
+                    log(f"train: for {budget.elapsed - max(best['hours'], waited_from):.1f} h no score on held-out "
+                        f"singers came within {args.patience_margin:.0%} of the best (step {best['step']}, at "
+                        f"{best['hours']:.1f} h). More steps are not helping: the stage ends "
+                        f"{budget.remaining:.1f} h before its hours do, and best.pt is the model. "
+                        "--patience-hours 0 trains to the end")  # fmt: skip
+                    break
+    finally:
+        prefetch.close()
+        if pair_feed is not None:
+            pair_feed.close()
     if step > 0 and not STOP.is_set() and finished_at is None:
         keep_best()
     save()
     log(f"saved at step {step}")
     stop_if_session_ends(args, "train")
     mark(root, "train")
+    # the last weights and best.pt go to the Hub now, not at the next push: the evaluation takes a while
+    hub_push(args, force=True, reason="train done")
 
 
 # ------------------------------------------------------------------------------------------- eval --
@@ -4285,7 +4460,7 @@ def stage_eval(args) -> None:
         "onsets": [], "passed": [],
         # the model's own singing, before the loop mended it or put something else in its place
         "own_passed": [], "own_f0_rmse_cents": [], "own_f0_gross": [], "own_f0_missing": [], "own_onsets": [],
-        "handed_back": [],
+        "handed_back": [], "stood_in": [],
     }  # fmt: skip
     gates = gates_for(config, min_similarity=None)
     prompt_seconds = float(getattr(config, "prompt_seconds", 0.0) or 0.0)
@@ -4294,6 +4469,8 @@ def stage_eval(args) -> None:
     for record, tag in sung:
         by_singer.setdefault(tag.singer, []).append(record)
     for r in held:
+        if STOP.is_set():  # answered between two clips, not after the last of them and the benchmark
+            raise KeyboardInterrupt("eval: stopped as asked; it runs again at the next start")
         stem = Path(r["path"]).stem
         wave = read_wave(Path(r["dir"]) / f"{stem}.vocal.wav", args.sample_rate)[: int(10 * args.sample_rate)].to(
             device
@@ -4364,6 +4541,9 @@ def stage_eval(args) -> None:
         results["own_f0_missing"].append(float(own.get("f0_missing", 0.0)))
         results["own_onsets"].append(float(own["onsets"]) if own.get("onsets") is not None else kept)
         results["handed_back"].append(float(final.get("fallback") == "source"))
+        # the sketch rung passes by construction (its harmonics are the melody asked for): not the model's either
+        results["stood_in"].append(float(final.get("fallback") == "source"
+                                         or any("sketch" in step for step in report.applied)))
     summary = {k: (sum(v) / len(v) if isinstance(v, list) and v else v) for k, v in results.items()}
     # the hard kinds apart: a mean over all clips hides the few that are belted, trilled or fast
     by_kind = {}
@@ -4371,16 +4551,23 @@ def stage_eval(args) -> None:
         rows = [i for i, name in enumerate(kinds) if name == kind]
         by_kind[kind] = {"clips": len(rows)}
         for name in ("own_passed", "own_f0_rmse_cents", "own_f0_gross", "own_f0_missing", "own_onsets",
-                     "handed_back"):  # fmt: skip
+                     "handed_back", "stood_in"):  # fmt: skip
             by_kind[kind][name] = sum(results[name][i] for i in rows) / len(rows)
     summary["by_kind"] = by_kind
+    for where, picked in ((summary, range(len(kinds))), *((by_kind[k], [i for i, n in enumerate(kinds) if n == k])
+                                                         for k in by_kind)):
+        share = [(1 - results["own_f0_gross"][i]) * (1 - results["own_f0_missing"][i]) for i in picked]
+        where["own_f0_rmse_cents"] = (sum(w * results["own_f0_rmse_cents"][i]
+                                          for w, i in zip(share, picked, strict=True))
+                                      / sum(share)) if sum(share) > 0 else float("nan")
     (root / "eval").mkdir(parents=True, exist_ok=True)
     (root / "eval" / "summary.json").write_text(json.dumps(summary, indent=1))
     log("eval:", {name: value for name, value in summary.items() if name != "by_kind"})
-    if summary.get("handed_back"):
-        log(f"eval: for {summary['handed_back']:.0%} of the clips the model's singing failed its gates and the take "
-            "was handed back unchanged; the pitch, voice and glitch numbers above are then the take's own. What "
-            "the model sang itself:")  # fmt: skip
+    if summary.get("stood_in"):
+        log(f"eval: for {summary['stood_in']:.0%} of the clips the model's singing failed its gates and what passed "
+            f"was not its own (the take handed back unchanged on {summary['handed_back']:.0%}, the source-filter "
+            "sketch on the melody asked for on the rest); the pitch, voice and glitch numbers above are then not "
+            "the model's. What the model sang itself:")  # fmt: skip
     for kind, row in by_kind.items():
         log(f"eval, {kind}: {row['clips']} clips; the model's own singing passed the gates on "
             f"{row['own_passed']:.0%}, pitch {row['own_f0_rmse_cents']:.0f} cents with {row['own_f0_gross']:.1%} of "
@@ -4459,7 +4646,7 @@ def stage_swap(args) -> None:
     import torch
 
     from helix_lm.audio.data import read_channels, read_wave, write_wave
-    from helix_lm.music.conversion import load_converter, swap_voice
+    from helix_lm.music.conversion import load_converter, model_file, swap_voice
     from helix_lm.music.inputs import gates_for
 
     if not args.song or not args.reference:
@@ -4469,7 +4656,14 @@ def stage_swap(args) -> None:
         key = float(args.key)  # a number of semitones, as asked
     except ValueError:
         key = args.key
+    if not (math.isfinite(key) and abs(key) <= 48 if isinstance(key, float) else key in ("octave", "free", "none")):
+        log(f"!! swap: --key {args.key!r} is not octave, free, none or a number of semitones from -48 to 48")
+        return
     root = Path(args.root)
+    if not (root / "codec" / "codec.pt").exists() or model_file(root, args.size) is None:
+        log(f"!! swap: no trained model in {root} (codec/codec.pt and runs/{args.size}/best.pt or latest.pt); "
+            "--root names the folder of a run and --size its model")  # fmt: skip
+        return
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     converter = load_converter(root, args.size, device)
     if converter.model is not None:  # through the fail-safe loop, with the refiner where the backend has one
@@ -4669,13 +4863,38 @@ def main(argv: list[str] | None = None) -> int:
     STOP.clear()
     import signal
 
+    handlers = {}
     for name in ("SIGTERM", "SIGINT"):  # a stop from the machine or the notebook: save, push, then end
         with contextlib.suppress(ValueError, OSError, AttributeError):  # not the main thread: the default stays
-            signal.signal(getattr(signal, name), on_stop_signal)
+            handlers[name] = signal.signal(getattr(signal, name), on_stop_signal)
+
+    def restore_signals() -> None:  # main() called from a notebook leaves its Ctrl-C as it was
+        for name, handler in handlers.items():
+            with contextlib.suppress(ValueError, OSError, TypeError):
+                signal.signal(getattr(signal, name), handler)
+
     gpu_max()
-    hub_pull(args)
+    for attempt in range(PULL_TRIES):
+        # a download cut off on the way is tried again; the run never goes on from an older state than the Hub's,
+        # since its first push would then write over the newer checkpoints there
+        try:
+            hub_pull(args)
+            break
+        except Exception as error:
+            if attempt == PULL_TRIES - 1:
+                log(f"!! hub: the run's checkpoints could not be pulled ({type(error).__name__}: {str(error)[:120]}); "
+                    "nothing was trained. Run the cell again")  # fmt: skip
+                restore_signals()
+                return 4
+            log(f"hub: the pull failed ({type(error).__name__}: {str(error)[:80]}); tried again in "
+                f"{60 * (attempt + 1)} s")  # fmt: skip
+            time.sleep(60 * (attempt + 1))
     if args.stage in ("all", "check", "codec", "refiner", "train"):
         settle_backend(args)  # after the pull: a codec file of the run decides before any flag does
+    if (root / "markers" / "no-teacher").exists() and teacher_on(args):  # the check found no teacher once
+        log("teacher: an earlier check of this run found no teacher; its hours stay with the singing model")
+        args.train_hours += args.teacher_hours
+        args.teacher_hours = 0.0
     try:
         if args.stage != "all":
             log(f"== stage {args.stage}")
@@ -4694,7 +4913,7 @@ def main(argv: list[str] | None = None) -> int:
                 hub_push(args, force=True, reason="stopped")
                 return 130
             return 0
-        attempt, last_failure, repeats = 0, "", 0
+        attempt, seen, last_progress, repeats = 0, {}, None, 0
         while True:
             try:
                 for stage in STAGES[:-1]:
@@ -4725,8 +4944,14 @@ def main(argv: list[str] | None = None) -> int:
             except Exception as error:
                 attempt += 1
                 failure = f"{type(error).__name__}: {str(error)[:200]}"
-                repeats = repeats + 1 if failure == last_failure else 1
-                last_failure = failure
+                # a fault comes back with other numbers in its text (CUDA's free memory, the free disk), or takes
+                # turns with another: faults are told apart without their decimals and counted since a stage last
+                # got its marker
+                progress = [s for s in STAGES if done(root, s)]
+                if progress != last_progress:
+                    seen, last_progress = {}, progress
+                key = re.sub(r"\d+\.\d+", "#", failure)
+                seen[key] = repeats = seen.get(key, 0) + 1
                 log(f"!! stage failed ({failure[:160]}); attempt {attempt} of {args.retries}")
                 traceback.print_exc()
                 hub_push(args, force=True, reason=f"after failure {attempt}")
@@ -4741,9 +4966,13 @@ def main(argv: list[str] | None = None) -> int:
                     log("stop asked for; stopping")
                     return 0
                 time.sleep(args.retry_wait)
-                hub_pull(args)
+                try:
+                    hub_pull(args)
+                except Exception as error:  # what is here was pushed a moment ago: the next try goes on from it
+                    log(f"hub: no pull before the next try ({type(error).__name__}: {str(error)[:80]})")
     finally:
         finish_push()
+        restore_signals()
 
 
 if __name__ == "__main__":

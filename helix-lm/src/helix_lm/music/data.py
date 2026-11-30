@@ -24,7 +24,7 @@ import torch
 from ..audio.data import read_wave, write_wave
 from ..audio.singing import estimate_f0
 from .analysis import analyze
-from .regularize import ClipTags, breath_events, f0_range, is_dry_enough
+from .regularize import ClipTags, breath_events, is_dry_enough
 
 AUDIO_SUFFIXES = (".wav", ".flac", ".mp3", ".ogg", ".m4a", ".aiff", ".aif")
 
@@ -216,7 +216,9 @@ def refresh_pitch(out_dir: Path, manifest: dict, sample_rate: int, device=None, 
             measured = wave.to(device) if device is not None else wave
             with torch.no_grad():
                 f0 = estimate_f0(measured[None], sample_rate, frame_rate=25)[0].cpu()
-                low, high = f0_range(measured, sample_rate)
+            voiced = f0[f0 > 0]  # f0_range's numbers from the track just made: it would run the tracker again
+            low, high = ((0.0, 0.0) if voiced.numel() < 5
+                         else (float(voiced.quantile(0.05)), float(voiced.quantile(0.95))))  # fmt: skip
             tmp = out_dir / f"{stem}.f0.pt.{os.getpid()}.tmp"
             torch.save(f0, tmp)
             os.replace(tmp, out_dir / f"{stem}.f0.pt")
@@ -245,9 +247,15 @@ def prepare_clip(path: Path, out_dir: Path, *args, **kwargs) -> ClipRecord:
     (:mod:`helix_lm.music.prepare_cache`), and leaving a record when it is done."""
     import contextlib
 
-    from .prepare_cache import load_record, save_record
+    from .prepare_cache import load_record, pitch_of, save_record
 
-    cached = load_record(Path(out_dir), Path(path))
+    sample_rate = args[0] if args else kwargs.get("sample_rate")
+    cached = load_record(Path(out_dir), Path(path), sample_rate=sample_rate, pitch=False)
+    if cached is not None and pitch_of(Path(out_dir), Path(path)) != PITCH_TRACKER:  # an older tracker's pitch
+        if not cached.get("accepted") and str(cached.get("reason", "")).startswith("no voiced frames"):
+            cached = None  # that tracker heard no pitch in it: the clip is measured again, whole
+        elif (Path(out_dir) / f"{Path(path).stem}.vocal.wav").exists():
+            cached = repitch(Path(out_dir), Path(path), cached, sample_rate or 24000, kwargs.get("device"))
     if cached is not None:
         return ClipRecord(**cached)
     record = measure_clip(Path(path), Path(out_dir), *args, **kwargs)
@@ -255,6 +263,34 @@ def prepare_clip(path: Path, out_dir: Path, *args, **kwargs) -> ClipRecord:
         return record
     with contextlib.suppress(OSError):                 # a full disk must not lose the clip already measured
         save_record(Path(out_dir), asdict(record))
+    return record
+
+
+def repitch(out_dir: Path, path: Path, record: dict, sample_rate: int, device=None) -> dict:
+    """A clip's finished record whose pitch an older tracker measured, with its pitch, its range and its breaths
+    measured again from the prepared vocal; the separation and every other measurement stay. The record is
+    written back, so this is done once a clip: a few hundredths of the time a clip takes to prepare."""
+    import contextlib
+
+    from .prepare_cache import save_record
+
+    stem = Path(path).stem
+    vocal = read_wave(Path(out_dir) / f"{stem}.vocal.wav", sample_rate)
+    measured = vocal.to(device) if device is not None else vocal
+    with torch.no_grad():
+        f0 = estimate_f0(measured[None], sample_rate, frame_rate=25)[0]
+        voiced = f0[f0 > 0]
+        low, high = ((0.0, 0.0) if voiced.numel() < 5
+                     else (float(voiced.quantile(0.05)), float(voiced.quantile(0.95))))  # fmt: skip
+        breaths = breath_events(measured, sample_rate, f0=f0)
+    tmp = Path(out_dir) / f"{stem}.f0.pt.{os.getpid()}.{id(record)}.tmp"
+    torch.save(f0.cpu(), tmp)
+    os.replace(tmp, Path(out_dir) / f"{stem}.f0.pt")
+    record = {**record, "tags": {**record.get("tags", {}), "f0_low": low, "f0_high": high, "breaths": breaths}}
+    if record.get("accepted") and high <= 0:
+        record.update(accepted=False, reason="no voiced frames found (pitch measured again)")
+    with contextlib.suppress(OSError):  # not written: the manifest says "mixed" and the stage measures it again
+        save_record(Path(out_dir), record)
     return record
 
 
@@ -309,9 +345,13 @@ def measure_clip(
     measured = vocal.to(device) if device is not None else vocal
     with torch.no_grad():
         dry, dryness = is_dry_enough(measured, sample_rate)
-        low, high = f0_range(measured, sample_rate)
-        breaths = breath_events(measured, sample_rate)
-        f0 = estimate_f0(measured[None], sample_rate, frame_rate=25)[0].cpu()
+        # the pitch is tracked once: its range and the breath events read it (each tracked it again before)
+        f0 = estimate_f0(measured[None], sample_rate, frame_rate=25)[0]
+        voiced = f0[f0 > 0]
+        low, high = ((0.0, 0.0) if voiced.numel() < 5
+                     else (float(voiced.quantile(0.05)), float(voiced.quantile(0.95))))  # fmt: skip
+        breaths = breath_events(measured, sample_rate, f0=f0)
+        f0 = f0.cpu()
     tags = ClipTags(
         singer=singer,
         accent=accent,
@@ -423,6 +463,12 @@ def prepare_uploads(
     from .regularize import report_gaps
 
     tags = [ClipTags(**r.tags) for r in records if r.tags]
+    from ..audio.data import RESAMPLER
+    from .prepare_cache import pitch_of
+
+    # a clip kept from an earlier run whose pitch an older tracker measured: the manifest says the pitch is not
+    # all this tracker's, and stage_prepare measures it again (refresh_pitch: the pitch alone, which is cheap)
+    stale = any(r.accepted and pitch_of(out_dir, Path(r.path)) not in (PITCH_TRACKER,) for r in records)
     manifest = {
         "created": time.strftime("%Y-%m-%d %H:%M:%S"),
         "sample_rate": sample_rate,
@@ -432,7 +478,8 @@ def prepare_uploads(
         "accepted_hours": sum(r.seconds for r in records if r.accepted) / 3600,
         "rule": RULE,
         "gaps": report_gaps(tags) if tags else ["no clips"],
-        "pitch_tracker": PITCH_TRACKER,
+        "pitch_tracker": "mixed" if stale else PITCH_TRACKER,
+        "resampler": RESAMPLER,
     }
     _write_json(out_dir / "manifest.json", manifest)
     log(

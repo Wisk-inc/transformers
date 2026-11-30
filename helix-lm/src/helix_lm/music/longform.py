@@ -23,6 +23,8 @@ Here nothing accumulates:
 
 from __future__ import annotations
 
+import math
+
 import torch
 import torch.nn.functional as F
 
@@ -45,7 +47,10 @@ def plan_chunks(
     while start < total_frames:
         end = min(total_frames, start + chunk_frames)
         if anchors is not None and anchors.numel() and end < total_frames:
-            distance = (anchors.float() - end).abs()
+            # to the nearest turn of the song within reach, but never past the longest chunk (one that grew past
+            # it was cut again, around the same turn, without end) and never back to where the chunk began
+            within = (anchors > start) & (anchors <= start + chunk_frames)
+            distance = torch.where(within, (anchors.float() - end).abs(), torch.full_like(anchors.float(), math.inf))
             k = int(distance.argmin())
             if distance[k] <= snap:
                 end = int(anchors[k])

@@ -154,11 +154,34 @@ def read_channels(path: str | Path, sample_rate: int = 24000) -> torch.Tensor:
     return torch.stack([resample(channel, rate, sample_rate) for channel in channels])
 
 
+#: how a file at another rate is brought to the one asked for. "sinc" (2.8.1): band-limited, so what lies over
+#: the new Nyquist is filtered out. Until 2.8.0 it was a linear interpolation, which folded the top octave of a
+#: 44.1 or 48 kHz file back into the band, 3 to 5 dB down: every VocalSet take was prepared that way
+RESAMPLER = "sinc"
+
+
+def native_rate(path: str | Path) -> int | None:
+    """The sample rate a sound file is stored at, from its header (None when it cannot be read)."""
+    try:
+        import soundfile  # type: ignore
+
+        return int(soundfile.info(str(path)).samplerate)
+    except Exception:
+        try:
+            with wave.open(str(path), "rb") as handle:
+                return int(handle.getframerate())
+        except Exception:
+            return None
+
+
 def resample(audio: torch.Tensor, rate: int, target: int) -> torch.Tensor:
     if rate == target:
         return audio
+    from .teacher import sinc_resample  # band-limited: what lies over the new Nyquist is filtered, not folded back
+
     length = int(round(audio.shape[-1] * target / rate))
-    return torch.nn.functional.interpolate(audio[None, None], size=length, mode="linear", align_corners=False)[0, 0]
+    out = sinc_resample(audio.float(), rate, target)[..., :length]
+    return torch.nn.functional.pad(out, (0, length - out.shape[-1]))
 
 
 def write_wave(path: str | Path, audio: torch.Tensor, sample_rate: int = 24000) -> Path:

@@ -101,22 +101,46 @@ def plan_pairs(sources: list[dict], voices: list[dict], count: int, speech_share
     pairs: list[tuple[int, int]] = []
     if not order or not voices:
         return pairs
+    groups = {"spoken": spoken, "sung": sung, "any": range(len(voices))}
+    known: dict = {}
+
+    def others(singer: str, group: str) -> list[int]:
+        """The voices of a group that are not this singer's, worked out once for each singer: the voices are
+        every training clip, with all of the speech, and a scan of them for every pair took a minute of a
+        GPU's time at the start of every session."""
+        if (singer, group) not in known:
+            known[singer, group] = [i for i in groups[group] if voices[i]["singer"] != singer]
+        return known[singer, group]
+
+    chosen: set[tuple[int, int]] = set()
     turn = 0
     while len(pairs) < count and turn < 4 * count + len(order):
         source = order[turn % len(order)]
         turn += 1
         take = sources[source]
         speak = spoken and (not sung or float(torch.rand((), generator=g)) < speech_share)
-        pool = [i for i in (spoken if speak else sung) if voices[i]["singer"] != take["singer"]]
+        pool = others(take["singer"], "spoken" if speak else "sung")
         if not pool:
-            pool = [i for i in range(len(voices)) if voices[i]["singer"] != take["singer"]]
+            pool = others(take["singer"], "any")
         if not pool:
             continue
-        if not speak and take.get("centre", 0) > 0 and float(torch.rand((), generator=g)) < far_share:
-            far = [i for i in pool if voices[i].get("centre", 0) > 0
-                   and abs(12 * math.log2(voices[i]["centre"] / take["centre"])) >= 5.0]  # fmt: skip
-            pool = far or pool
-        pairs.append((source, pool[int(torch.randint(0, len(pool), (), generator=g))]))
+        if not speak and take.get("centre", 0) > 0:
+            # far_share of the sung voices from those at least five semitones away, and the rest from those
+            # nearer. Until 2.8.1 only the far draws were limited, the others came from all of the voices (most
+            # of them far too), and "half" was four in five on VocalSet
+            wants_far = float(torch.rand((), generator=g)) < far_share
+            side = [i for i in pool if (voices[i].get("centre", 0) > 0
+                    and abs(12 * math.log2(voices[i]["centre"] / take["centre"])) >= 5.0) == wants_far]  # fmt: skip
+            pool = side or pool
+        # a pair drawn twice is one pair: the stage makes it once, and the run had fewer pairs than it asked for
+        for _ in range(8):
+            voice = pool[int(torch.randint(0, len(pool), (), generator=g))]
+            if (source, voice) not in chosen:
+                break
+        else:
+            continue
+        chosen.add((source, voice))
+        pairs.append((source, voice))
     return pairs
 
 
@@ -183,13 +207,17 @@ def words_kept(theirs: torch.Tensor, mine: torch.Tensor) -> tuple[torch.Tensor, 
     it and how high. What two voices singing the same words do share is how the content model's features
     move: with each clip's own mean taken off, the features of take and rendition point the same way frame
     by frame (0.3 to 0.5 on those pairs) and not when one of them is slid by a second (0.0 to 0.15). So that
-    is the measure, and its floor is the slid value plus a tenth."""
+    is the measure, and its floor is the mean of a few such slides plus a tenth."""
     n = min(mine.shape[1], theirs.shape[1])
     mine, theirs = mine[:, :n].float(), theirs[:, :n].float()
     mine, theirs = mine - mine.mean(1, keepdim=True), theirs - theirs.mean(1, keepdim=True)
     together = F.cosine_similarity(theirs, mine, dim=-1).mean(1)
-    slid = F.cosine_similarity(theirs, torch.roll(mine, max(1, min(n // 3, 50)), dims=1), dim=-1).mean(1)
-    return together, slid + 0.1
+    # the floor is the mean of three slides that are no whole number of seconds (0.74, 1.22 and 1.78 s at 50
+    # frames a second): a vibrato or a trill at a whole number of cycles a second is back in phase after a
+    # slide of exactly one second, and with that one slide its takes read as having lost their words
+    slides = sorted({max(1, min(n // 3, s)) for s in (37, 61, 89)})
+    slid = torch.stack([F.cosine_similarity(theirs, torch.roll(mine, s, dims=1), dim=-1).mean(1) for s in slides])
+    return together, slid.mean(0) + 0.1
 
 
 def _words(codec, source: torch.Tensor, made: torch.Tensor, frames: torch.Tensor, factor: float) -> tuple:
@@ -276,8 +304,9 @@ def judge(codec, source: torch.Tensor, made: torch.Tensor, prompt: torch.Tensor,
     out["words"], out["words_floor"] = _words(codec, source, made, frames, factor)
     if voices is not None:
         old, new, mine = (F.normalize(voices(x).float(), dim=-1) for x in (source, prompt, made))
+        chord = lambda a, b: (2.0 - 2.0 * (a * b).sum(-1)).clamp(min=0).sqrt()  # noqa: E731
         apart = 1.0 - (old * new).sum(-1)
-        out["voice"] = ((mine * new).sum(-1) - (mine * old).sum(-1)) / apart.clamp(min=1e-3)
+        out["voice"] = (chord(mine, old) - chord(mine, new)) / chord(old, new).clamp(min=1e-3)
     else:
         old, new, mine = timbre(source), timbre(prompt), timbre(made)
         apart = (old - new).norm(dim=-1)
@@ -323,10 +352,12 @@ def choose(rows: list[dict], drop: float = 0.25) -> list[bool]:
     """Which pairs become lessons: those that passed every limit (``row["passed"]``) and whose merit
     (``row["merit"]``) is not in the lowest ``drop`` of all the pairs that were made. A converter's worst
     renditions are where its mistakes are, and the limits only catch the mistakes that have a name."""
-    if not rows:
-        return []
-    merits = sorted(row["merit"] for row in rows)
-    line = merits[min(len(merits) - 1, int(drop * len(merits)))] if drop > 0 else float("-inf")
+    if not rows or drop >= 1.0:
+        return [False] * len(rows)
+    # a merit that is not a number counts as the lowest (sorted as itself it put the line anywhere, and one
+    # could turn every pair away)
+    merits = sorted(row["merit"] if row["merit"] == row["merit"] else float("-inf") for row in rows)
+    line = merits[int(drop * len(merits))] if drop > 0 else float("-inf")
     return [bool(row["passed"]) and row["merit"] >= line for row in rows]
 
 

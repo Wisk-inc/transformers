@@ -22,7 +22,7 @@ published result from somewhere else, and is labelled as such. Section 10 lists 
 | upload a raw song + the voice to switch to | the swap pipeline: separate, analyse, capture the vocal's effects, convert, re-apply the effects, place back in the mix, gates | `conversion.swap_voice`, `helix music swap SONG REFERENCE` |
 | know the instruments, prevent bleed | mask budgeting (the stems' masks sum to one so energy can't be invented), harmonic gating of the vocal stem on its own F0, a bleed report in dB on every result | `separation.separation_loss`, `harmonic_gate`, `bleed_report` |
 | no accent from the training data blending in | every clip carries an accent tag; accents are balanced per batch; the model always sees the tag so at inference the tag is chosen, never inherited; a gradient-reversal accent adversary on the content stream | `regularize.ACCENTS`, `balanced_weights`, `AccentAdversary`, `tristream` (`accent_adv` loss) |
-| low notes, high notes | pitch-range buckets (bass .. whistle) balanced in sampling; gaps are reported, not hidden; the melody is fitted to the target voice's range by octaves first and compression last; formant shift keeps the singer's size when the register moves | `regularize.RANGE_BUCKETS`, `report_gaps`, `harmony.fit_to_range`, `effects.formant_shift` |
+| low notes, high notes | pitch-range buckets (bass .. whistle) balanced in sampling; gaps are reported, not hidden; the melody is moved into the new voice's range by whole octaves (by any interval for a vocal alone), and what still lies outside is sung as written and reported, never squeezed (section 18.5); formant shift keeps the singer's size when the register moves | `regularize.RANGE_BUCKETS`, `report_gaps`, `key.plan_key`, `effects.formant_shift` |
 | echo, muffled, tuned voices, instrument louder than the voice | `augment` turns dry targets into those *input* conditions (room, tempo echo, muffle, autotune-style retune, instrumental up to 2.5x louder, a second singer) while the target stays dry; the swap pipeline measures the room and the retune on the input and re-applies them | `regularize.augment`, `conversion.capture_effects`, `effects.match_reverb/retune` |
 | pauses | rests are first-class in the plan (`-1` notes), a beat of silence is planned before every entry, the duration predictor learns note and rest lengths | `conductor.ENTRY_GAP_BEATS`, `tristream` (duration head) |
 | multiple file uploads | folders and files, recursive, any of wav/flac/mp3/ogg/m4a, with a manifest and a gaps report | `music.data.find_audio`, `prepare_uploads`, `helix music prepare` |
@@ -1226,7 +1226,9 @@ moves it (18.5). Every rendition is judged:
   three semitones off, and 50 cents on the rest (the fail-safe loop's own limits), at the lag where the two
   melodies line up (below);
 * its **words**: how the content model's features move, against the same slid by a second (below);
-* its **voice**: nearer to the voice shown than to the take's, by the long-run shape of the spectrum;
+* its **voice**, by the long-run shape of the spectrum: a score from -1 (the take's voice) to 1 (the voice
+  shown), which has to be above -0.5. The bar is low on purpose: the measure is rough (below), and it is
+  there to catch a rendition that stayed in the old voice;
 * its **onsets**, its level, clipping.
 
 What misses a limit is dropped, and of all the pairs the worst quarter by merit (`--teacher-drop`). The stage
@@ -1412,7 +1414,8 @@ Not tested:
 * anything on a GPU. The teacher runs in half precision there; the same kind of casts were made on the CPU
   on a small model, and the sound stayed what it was;
 * how fast the teacher is on a B300. On four CPU cores it made 65 pairs an hour, so the number of pairs a
-  run gets is not known, and neither is the disk they take (the stage stops making pairs under 5 GB free);
+  run gets is not known, and neither is the disk they take (the stage stops making pairs when the disk
+  holds no more than training needs for its checkpoints: 35 GB for ts-765m, from 2.8.1);
 * the pairs' way to the Hub and back against the Hub itself. It was tested against a folder standing in for
   the repo, and it sends each tar by the call the checkpoints go by;
 * whether the pairs make a better model. They are the one lesson with a real voice on one side and another
@@ -1421,3 +1424,102 @@ Not tested:
 * a voice shown by speech in a rendition: no judge here can check it (18.4);
 * how good a trained model is. The honest limits of section 16.8 stand, and the evaluation now says where a
   trained model slips, kind by kind.
+
+### 18.8 Seven reviews before the paid run (2.8.1)
+
+Before the first run on a B300, the package was read again by seven reviews at once, each given one part:
+the pitch tracker and the gates; the teacher; conversion; the program's life across restarts and machines;
+training and the evaluation; what only a GPU does; and the package as it installs. A finding counted only once
+a test or a measurement showed it on 2.8.0. About eighty did. The fixes have their tests in
+`tests/test_review_281_*.py`, and the reviews' own tests there fail on 2.8.0. These are the findings that
+would have cost the run something.
+
+**The data.**
+
+* Files at 44.1 or 48 kHz were brought to 24 kHz by a straight line between samples, which folds the top
+  octave back into the band as noise. Every VocalSet take is at 44.1 kHz. They are now resampled with a
+  band-limited filter (a windowed sinc). A folder prepared the old way is prepared again, and only the clips
+  that were resampled are measured again.
+* A clip measured before the tracker of 2.8 kept its old pitch: the record of a clip did not say which tracker
+  made it, and a record was read back as finished. Records say so now, and a record from an older tracker has
+  its pitch, range and breaths measured again from the prepared vocal, once.
+* Three of the fifteen VocalSet singers who are not benchmark singers were held out by a hash on top of the
+  benchmark split: a fifth of the singing that can be taught. They are taught now.
+
+**Training.**
+
+* A clip could be shown as its own voice prompt when its singer had other clips (one time in two for a
+  speaker with two clips). The model is then asked for what it was just shown, and learns to copy the
+  prompt. The prompt is another clip whenever there is one, in the lessons on pairs too.
+* After a resume, the AdamW half of the optimizer read every step counter back from the card: 1,180 waits a
+  step for ts-765m. The counters live on the CPU again.
+* The checkpoint a stage resumed from stayed on the card for the whole stage, a second copy of the model and
+  of its average that the batch sizer could not use. It is let go once read.
+* With few pairs from the teacher, two fifths of the conversion batches would have been drawn from those few.
+  Under 2,000 pairs the share falls with their number.
+* A cut of a clip that is all room noise, raised to a singing level, had every frame counted as a consonant.
+  A frame under -60 dB of full scale as recorded is not counted as one.
+* The workers that build batches are stopped however the stage ends, so a stage started again after an error
+  does not run a second set beside the first. The end of training pushes the last weights and `best.pt` at
+  once, not after the evaluation.
+* The content units were computed in TF32 on a GPU (the program turns it on for every product), and a few
+  frames in a hundred got another unit than the same sound gets in a conversion that never turned it on. They
+  are computed in full float32 now.
+
+**The teacher.**
+
+* On a GPU the converter's ear (Whisper's log-mel) ran in half precision. A silent row gave minus infinity, the
+  rendition was not a number, and the stage ended. It runs in full precision now. A group that still comes out
+  wrong is made again in full precision once, and left out if it fails again; five such groups in a row end
+  the stage.
+* A voice prompt shorter than six seconds was padded with silence. It is played again from its start.
+* The stage stopped making pairs at 5 GB free, which left training no room for its checkpoints. It now stops
+  at what training needs: 35 GB for ts-765m.
+* A pull of the pairs that failed on a new machine made them all again, and the first push then wrote over the
+  Hub's copy. Now the stage waits for a pull that works, a download is tried four times, and a push never sends
+  a shorter list than the Hub holds.
+* The plan drew the same take and voice twice now and then, and the run had fewer pairs than it asked for. The
+  judge's voice score could leave its range of -1 to 1. The draw of near and far voices fell back to the far
+  ones, so "half" was four in five on VocalSet. A pair whose merit was not a number turned others away.
+* No pairs are made once the singing model has trained. More teacher hours asked for on a later start would
+  have changed what the lessons draw from halfway through.
+
+**Conversion.**
+
+* A reference refilled in place (the same tensor holding a new sound) got the voice prompt of the one before:
+  the cache knew a reference by its address.
+* A chunk edge that moved to a later turn of the song could make a chunk longer than a chunk, and the
+  conversion cut it again around the same turn, without end. An edge now moves only to a turn within reach.
+* The intake cleaned the whole mix before separation; it now cleans the vocal after it. A hard-tuned line
+  moved by a fourth was retuned in the old key. A lead panned to one side was left in the backing. A key that
+  is not a finite number was taken.
+* `helix music swap --root DIR` with no model in DIR handed the song back unchanged. It now says so and stops,
+  and `--key` is checked before anything is loaded.
+
+**The program and the cell.**
+
+* The run's first pull from the Hub was not guarded: a download cut off on the way ended the run. It is tried
+  five times, and the run never goes on from an older state than the Hub's.
+* A failure that came back with other numbers in its text (the free memory, the free disk) counted as a new
+  one, and two failures that took turns were never counted: the run could try again a thousand times. Failures
+  are told apart without their numbers, and counted since a stage last finished.
+* A run lock left by a killed run, whose process number another process had taken since, stopped the next
+  run. The lock now checks what the process is.
+* The setup stage installed demucs when it was missing. That brings a torchaudio, and with it a torch other
+  than the one built for the machine. demucs is now installed only beside a torchaudio that is already there,
+  and the cell installs helix-lm without extras for the same reason.
+* A stopped cell no longer read the program's output while it saved and pushed: a full pipe held the push up
+  until the cell killed the program. A thread reads it to the end now.
+
+**The command line.** `helix train --size ...`, `helix sft train ... -- ...` and `helix tristream demo
+--steps ...` did not parse as the README shows them. They do now. The package ships its `py.typed` marker.
+
+**What was not changed.** The reading of a reference whose kind is not given (18.5) stays as it was. It is a
+guess, and it was measured again: of VocalSet's fourteen spoken takes it reads three as sung, and sixteen of
+sixty-five four-second cuts of them. `--reference-kind spoken` says what it is. The texture of the new voice
+is still given to the noise stream only in the lessons on pairs: in every other lesson the clip heard and the
+clip asked for are the same singer, and the noise stream has to describe what is asked for.
+
+Not tested, as before: anything on a GPU. The paths that only a GPU takes were run on the CPU with stand-ins:
+half precision by casts, out-of-memory errors raised by hand once in each place that catches them, and the
+waits on the card counted.

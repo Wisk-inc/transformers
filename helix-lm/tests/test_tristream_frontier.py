@@ -13,6 +13,7 @@ import math
 import os
 import shutil
 import struct
+from pathlib import Path
 
 import pytest
 import torch
@@ -669,7 +670,7 @@ def test_the_rehearsal_makes_pairs_with_the_teacher_and_teaches_from_them(tmp_pa
     text = run_check(tmp_path, monkeypatch, "--backend", "pretrained", "--teacher-hours", "0.01")
     assert "check: the teacher is fetched and converts here" in text
     assert "rehearsal: teacher" in text and "4 pairs made, 4 within every limit, 4 kept" in text
-    assert "4 pairs from the teacher; 40% of the conversion batches are pairs" in text
+    assert "4 pairs from the teacher; 0.1% of the conversion batches are pairs (40% once there are 2,000" in text
     assert "the first lesson on pairs from the teacher" in text
     assert "singers also read their words; 50% of their sung clips are taught with the spoken take" in text
     assert "clips of the hard kinds of singing are drawn 2 times as often" in text
@@ -758,6 +759,15 @@ class FolderHub:
 
     def files(self):
         return {str(p.relative_to(self.folder)) for p in self.folder.rglob("*") if p.is_file()}
+
+    def list_repo_files(self, repo_id):
+        return sorted(self.files())
+
+    def hf_hub_download(self, repo_id, filename, local_dir=None, **unused):
+        to = Path(local_dir) / filename
+        to.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(self.folder / filename, to)
+        return str(to)
 
     def fetch(self, cache):
         def get(name):

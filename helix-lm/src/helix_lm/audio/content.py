@@ -22,6 +22,7 @@ Three parts:
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass
 
 import torch
@@ -237,10 +238,25 @@ def load_hubert(device=None, layers: int = 9, repo: str = HUBERT_REPO, revision:
 
 # ------------------------------------------------------------------------------------------- units --
 @torch.no_grad()
+@contextlib.contextmanager
+def full_float32():
+    """Products of float32 tensors in float32 itself, whatever the program set: a GPU run switches every float32
+    product to TF32 (ten bits of mantissa), which moved a few frames in a hundred to another unit than the same
+    sound gets on a CPU, or in a conversion that never turned TF32 on."""
+    tf32, precision = torch.backends.cuda.matmul.allow_tf32, torch.get_float32_matmul_precision()
+    try:
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.set_float32_matmul_precision("highest")
+        yield
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = tf32
+        torch.set_float32_matmul_precision(precision)
+
+
 def nearest_units(features: torch.Tensor, centres: torch.Tensor, chunk: int = 32768) -> torch.Tensor:
     """The number of the nearest centre for each feature vector: ``(..., D)`` -> ``(...)``, in full precision
     and ``chunk`` vectors at a time, so two thousand centres against a whole batch never make one huge table."""
-    with torch.autocast(features.device.type, enabled=False):
+    with torch.autocast(features.device.type, enabled=False), full_float32():
         flat = features.reshape(-1, features.shape[-1]).float()
         centres = centres.float()
         norms = centres.pow(2).sum(-1)

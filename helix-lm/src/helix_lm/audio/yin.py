@@ -132,9 +132,15 @@ def best_path(cost: torch.Tensor, octave: torch.Tensor, jump: float = JUMP, most
     between[:, :, -1, -1] = 0.0
     steps = between + cost[:, 1:, None, :]                                        # a move and the frame it reaches
     reach = torch.cat([cost[:, :1], (cost[:, :1, :, None] + _scan(steps)).amin(-2)], dim=1)
-    onward = _scan(steps.flip(1).transpose(-1, -2)).transpose(-1, -2).flip(1).amin(-1)
-    onward = torch.cat([onward, cost.new_zeros(b, 1, s)], dim=1)
-    return (reach + onward).argmin(-1)
+    # each state's best way in from the frame before, followed back from the cheapest last state by pointer
+    # doubling: a frame-by-frame argmin of reach + onward mixes paths that cost the same
+    back = (reach[:, :-1, :, None] + between).argmin(-2)                          # frame i + 1's state -> frame i's
+    same = torch.arange(s, device=cost.device).expand(b, 1, s)
+    maps, span = torch.cat([back, same], dim=1), 1
+    while span < t:
+        maps = maps.gather(-1, torch.cat([maps[:, span:], same.expand(b, span, s)], dim=1))
+        span *= 2
+    return maps.gather(-1, reach[:, -1].argmin(-1)[:, None, None].expand(b, t, 1))[..., 0]
 
 
 def _presence(wave: torch.Tensor, lag: torch.Tensor, hop: int, centre: float, sample_rate: int) -> torch.Tensor:
@@ -197,8 +203,13 @@ def yin_f0(wave: torch.Tensor, sample_rate: int, frame_rate: float, f_min: float
     (:func:`steady`); they are there to compare against."""
     squeeze = wave.dim() == 1
     wave = wave[None] if squeeze else wave
+    if wave.dim() == 3 and wave.shape[1] == 1:  # (B, 1, N): one channel
+        wave = wave[:, 0]
     wave = wave.float()
     hop = int(round(sample_rate / frame_rate))
+    if wave.shape[0] == 0:  # no rows: nothing to track
+        empty = wave.new_zeros(0, wave.shape[-1] // hop + 1)
+        return (empty, empty.clone()) if return_confidence else empty
     max_lag = int(sample_rate / f_min)
     classic = max(2, int(sample_rate / f_max))
     min_lag = max(2, int(sample_rate / max(top, f_max)))

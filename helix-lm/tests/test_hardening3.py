@@ -114,9 +114,10 @@ def test_transitions_get_look_ahead_and_chunk_edges():
     song = analyze(synthetic_song(16.0, SR, bpm=120, key=7), SR)
     anchors = transition_frames(song, 25.0)
     assert anchors.numel() >= 1 and (anchors > 0).all()
-    chunks = plan_chunks(400, 150, 20, anchors=anchors, snap_frames=30)
+    chunks = plan_chunks(400, 150, 20, anchors=anchors, snap_frames=50)
     edges = {end for _, end in chunks[:-1]}
     assert any(int(a) in edges for a in anchors.tolist()), (anchors, chunks)
+    assert all(end - start <= 150 for start, end in chunks)  # an edge moves to a turn, a chunk never grows past 150
     # the two-block look-ahead switches on only where a transition is coming
     cfg = TriStreamConfig.named("ts-tiny")
     model = TriStreamForSinging(cfg).eval()

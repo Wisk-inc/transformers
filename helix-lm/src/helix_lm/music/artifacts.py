@@ -79,18 +79,23 @@ def frame_rate_buzz(
     is a baritone's pitch, and the envelope was sampled so coarsely that the pitch of any voice folded onto it:
     a faithful copy of 6 of 47 real takes (trills, a messa di voce, a straight tone) read as buzz, and 14
     takes of men could not be measured at all. A sung pitch at a whole multiple of the frame rate does put a
-    pulse at the same place in every frame, so with ``f0_hz`` given the frames where it sits within 6 % of
-    one (or of a half multiple) are left out; with less than a second left, nothing is measured."""
+    pulse at the same place in every frame, so with ``f0_hz`` given the frames where it sits within a tenth
+    of a whole multiple or a twentieth of a half one are left out; with less than a second left, nothing is
+    measured. (In 2.8.0 the margin was 6 % of the multiple, which grows with the pitch: every frame above
+    500 Hz was left out, and a buzzing output on a woman's take was never measured.) A sound that is not a
+    number fails."""
     wave = wave.flatten().float()
     hop = sample_rate / frame_rate
     n = wave.numel()
+    if not bool(torch.isfinite(wave).all()):
+        return {"buzz_db": float("inf"), "ok": False, "measured": False}
     if n < 0.4 * sample_rate:
-        return {"buzz_db": 0.0, "ok": True}
+        return {"buzz_db": 0.0, "ok": True, "measured": False}
     keep = torch.ones(n, device=wave.device)
     if f0_hz is not None and f0_hz.numel():
         ratio = f0_hz.flatten().float() / frame_rate
-        whole = (ratio - ratio.round()).abs() < 0.06 * ratio.round().clamp(min=1)
-        half = (2 * ratio - (2 * ratio).round()).abs() < 0.06 * ratio
+        whole = (ratio - ratio.round()).abs() < 0.1                        # within a tenth of a whole multiple
+        half = (2 * ratio - (2 * ratio).round()).abs() < 0.1               # or a twentieth of a half one
         locked = (ratio > 0) & (whole | half)
         index = (torch.arange(n, device=wave.device) / hop).long().clamp(max=locked.numel() - 1)
         keep = (~locked[index]).float()
@@ -125,6 +130,9 @@ def harmonic_coherence(
     """
     n_fft = 2048
     hop = int(sample_rate / frame_rate)
+    f0_hz = f0_hz.flatten()
+    if wave.numel() <= n_fft // 2:  # shorter than half a window: nothing to measure
+        return {"hnr_db": 0.0, "flicker_db": 0.0, "ok": True, "voiced_frames": 0}
     mag = _stft(wave, n_fft, hop)  # (bins, frames)
     frames = min(mag.shape[-1], f0_hz.shape[-1])
     mag, f0 = mag[:, :frames], f0_hz[:frames]
@@ -148,11 +156,8 @@ def harmonic_coherence(
     around = F.pad(held[None], (reach, reach), mode="replicate")[0].unfold(-1, 2 * reach + 1, 1)
     off = (around - log_f0[:, None]).abs()
     steady = voiced & ~around.isnan().any(-1) & (off.nan_to_num(0.0).amax(-1) < 0.5)
-    if steady.sum() >= 4:
-        s = hnr[steady]
-        flicker = float((s[1:] - s[:-1]).abs().mean())
-    else:
-        flicker = 0.0
+    pair = steady[1:] & steady[:-1]                                     # two held frames side by side
+    flicker = float((hnr[1:] - hnr[:-1]).abs()[pair].mean()) if pair.sum() >= 3 else 0.0
     mean = float(hnr_v.mean())
     # a very clean harmonic signal (HNR far above the floor) is not phasey whatever its flicker in dB
     return {
@@ -474,10 +479,12 @@ def own_report(
     if f0_hz is not None:
         report["coherence"] = harmonic_coherence(wave, f0_hz, sample_rate, frame_rate)
         report["sync"] = sync_lag(f0_hz, wave, sample_rate, frame_rate)
-    if f0_fine is not None:
-        report["robotic"] = robotic_score(f0_fine, fine_rate)
-    elif f0_hz is not None:
-        report["robotic"] = robotic_score(f0_hz, frame_rate)
+    if f0_fine is not None or f0_hz is not None:  # the pitch the sound has; the curve asked for is the same each try
+        from ..audio.singing import estimate_f0
+
+        rate = fine_rate if f0_fine is not None else frame_rate
+        sung = estimate_f0(wave.flatten().float()[None], sample_rate, frame_rate=rate)[0]
+        report["robotic"] = robotic_score(sung, rate)
     return report
 
 

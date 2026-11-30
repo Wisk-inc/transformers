@@ -108,12 +108,15 @@ def sinc_resample(wave: torch.Tensor, orig: int, new: int) -> torch.Tensor:
 def whisper_features(wave: torch.Tensor, basis: torch.Tensor) -> torch.Tensor:
     """``wave (B, N)`` at 16 kHz -> ``(B, mels, N // 160)``: Whisper's log-mel features, as its feature extractor
     makes them (power spectrum of 25 ms windows every 10 ms, a floor 8 below each clip's loudest value)."""
-    window = torch.hann_window(400, device=wave.device)
-    spec = torch.stft(wave.float(), 400, 160, window=window, return_complex=True)
-    power = spec[..., :-1].abs() ** 2
-    log = (basis.to(power) @ power).clamp(min=1e-10).log10()
-    log = torch.maximum(log, log.amax(dim=(1, 2), keepdim=True) - 8.0)
-    return (log + 4.0) / 4.0
+    # in full precision whatever the caller's autocast says: in float16 the clamp below is a clamp at 0, and a
+    # stretch of digital silence became log10(0), a rendition that is not a number, and the end of the stage
+    with torch.autocast(wave.device.type, enabled=False):
+        window = torch.hann_window(400, device=wave.device)
+        spec = torch.stft(wave.float(), 400, 160, window=window, return_complex=True)
+        power = spec[..., :-1].abs() ** 2
+        log = (basis.to(power) @ power).clamp(min=1e-10).log10()
+        log = torch.maximum(log, log.amax(dim=(1, 2), keepdim=True) - 8.0)
+        return (log + 4.0) / 4.0
 
 
 def fit_frames(values: torch.Tensor, frames: int) -> torch.Tensor:
@@ -504,38 +507,47 @@ class Teacher(nn.Module):
     def convert(self, source: torch.Tensor, prompt: torch.Tensor, source_f0: torch.Tensor, prompt_f0: torch.Tensor,
                 shift: torch.Tensor | int | None = None, steps: int | None = None, guidance: float | None = None,
                 noise: torch.Tensor | None = None, generator: torch.Generator | None = None,
-                ) -> tuple[torch.Tensor, torch.Tensor]:  # fmt: skip
+                half: bool | None = None) -> tuple[torch.Tensor, torch.Tensor]:  # fmt: skip
         """
-        ``source (B, N)`` sung in the voice of ``prompt (B, M)``, both at 24 kHz and shorter than 30 seconds,
-        with their pitch ``source_f0 (B, ceil(N / hop))`` and ``prompt_f0 (B, >= M // hop)``. ``shift`` is the
-        semitones to move the melody by (one number, or one for each row); without it each row is moved to where
-        its prompt's voice sits. Returns the sound ``(B, N)`` and the semitones used ``(B,)``.
+        ``source (B, N)`` sung in the voice of ``prompt (B, M)``, both at 24 kHz, at least a tenth of a second
+        and shorter than 30 seconds, with their pitch ``source_f0 (B, ceil(N / hop))`` and ``prompt_f0
+        (B, >= M // hop)``. ``shift`` is the semitones to move the melody by (one number, or one for each row,
+        rounded to whole semitones); without it each row is moved to where its prompt's voice sits. On a GPU the
+        networks run in half precision unless ``half`` is False. Returns the sound ``(B, N)`` and the semitones
+        used ``(B,)``.
         """
         c = self.config
         limit = int(c.max_seconds * c.sample_rate)
         if source.shape[-1] >= limit or prompt.shape[-1] >= limit:
             raise ValueError(f"the converter takes clips shorter than {c.max_seconds:.0f} seconds")
+        if min(source.shape[-1], prompt.shape[-1]) < c.sample_rate // 10:
+            raise ValueError("the converter takes clips of a tenth of a second or more (the take and the voice)")
+        if steps is not None and steps < 1:
+            raise ValueError(f"the converter needs one step or more, not {steps}")
         source, prompt = source.float(), prompt.float()
         prompt_mel = self.mel(prompt)
         p, frames = prompt_mel.shape[1], source_f0.shape[1]
         prompt_f0 = fit_frames(prompt_f0.float(), p)
         if shift is None:
             shift = self.shift_for(prompt_f0, source_f0)
-        shift = torch.as_tensor(shift, device=source.device).long().reshape(-1).expand(source.shape[0])
+        shift = torch.as_tensor(shift, device=source.device).float().round().long().reshape(-1)
+        shift = shift.expand(source.shape[0])
         bins = torch.cat([self.bins(prompt_f0), self.bins(source_f0, shift)], dim=1)
-        half = source.is_cuda
+        half = source.is_cuda and half is not False
         with torch.autocast("cuda", dtype=torch.float16, enabled=half):
             words = torch.cat([fit_frames(self.content(prompt, c.sample_rate), p),
                                fit_frames(self.content(source, c.sample_rate), frames)], dim=1)  # fmt: skip
             cond = self.cond_emb(words + self.f0_encoder(bins))
-            mel = self.sample(cond, prompt_mel, steps or c.steps, c.guidance if guidance is None else guidance,
-                              noise, generator)  # fmt: skip
+            mel = self.sample(cond, prompt_mel, c.steps if steps is None else steps,
+                              c.guidance if guidance is None else guidance, noise, generator)  # fmt: skip
         wave = self.vocoder(mel.float().transpose(1, 2))
         return fit_frames(wave, source.shape[-1]), shift
 
 
 # -------------------------------------------------------------------------------------- weights --
-_DTYPES = {"F64": torch.float64, "F32": torch.float32, "F16": torch.float16, "I64": torch.int64, "I32": torch.int32}
+_DTYPES = {"F64": torch.float64, "F32": torch.float32, "F16": torch.float16, "BF16": torch.bfloat16,
+           "I64": torch.int64, "I32": torch.int32, "I16": torch.int16, "I8": torch.int8, "U8": torch.uint8,
+           "BOOL": torch.bool}
 
 
 def read_safetensors(path: str, prefix: str = "") -> dict:
@@ -550,7 +562,8 @@ def read_safetensors(path: str, prefix: str = "") -> dict:
                 continue
             start, end = entry["data_offsets"]
             handle.seek(8 + size + start)
-            values = torch.frombuffer(bytearray(handle.read(end - start)), dtype=_DTYPES[entry["dtype"]])
+            dtype, raw = _DTYPES[entry["dtype"]], bytearray(handle.read(end - start))
+            values = torch.frombuffer(raw, dtype=dtype) if raw else torch.empty(0, dtype=dtype)  # an empty tensor
             out[name[len(prefix) :]] = values.reshape(entry["shape"]).clone()
     return out
 

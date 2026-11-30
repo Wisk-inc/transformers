@@ -274,7 +274,7 @@ def cmd_music(args: argparse.Namespace) -> None:
     from .music.frisson import frisson_peaks
 
     song = read_wave(args.inputs[0], args.sample_rate)
-    analysis = analyze(song, args.sample_rate)
+    analysis = analyze(song, args.sample_rate) if args.action != "swap" else None  # swap_voice analyses it itself
     if args.action == "analyze":
         print(analysis.describe())
         print("chills candidates (the critic's literature priors, not a measurement of any listener):")
@@ -299,16 +299,21 @@ def cmd_music(args: argparse.Namespace) -> None:
 
     if len(args.inputs) < 2:
         raise SystemExit("swap needs SONG REFERENCE [SINGER_TO_REPLACE] (wav files)")
-    reference = read_wave(args.inputs[1], args.sample_rate)
-    singer_reference = read_wave(args.inputs[2], args.sample_rate) if len(args.inputs) > 2 else None
-    converter = load_converter(args.root, args.size) if args.root else Converter()
-    from .audio.data import read_channels
-
-    both = read_channels(args.inputs[0], args.sample_rate)  # a stereo song: the lead is in the middle of it
     try:
         key = float(args.key)  # a number of semitones, as asked
     except ValueError:
         key = args.key
+    if not (math.isfinite(key) and abs(key) <= 48 if isinstance(key, float) else key in ("octave", "free", "none")):
+        raise SystemExit(f"--key {args.key!r}: octave, free, none, or a number of semitones from -48 to 48")
+    reference = read_wave(args.inputs[1], args.sample_rate)
+    singer_reference = read_wave(args.inputs[2], args.sample_rate) if len(args.inputs) > 2 else None
+    converter = load_converter(args.root, args.size) if args.root else Converter()
+    if args.root and converter.model is None:  # a folder was named: a song that comes back unchanged is no answer
+        raise SystemExit(f"no trained model in {args.root}: it needs codec/codec.pt and runs/{args.size}/best.pt "
+                         "or latest.pt (--size names the run)")  # fmt: skip
+    from .audio.data import read_channels
+
+    both = read_channels(args.inputs[0], args.sample_rate)  # a stereo song: the lead is in the middle of it
     mix, report = swap_voice(both[:2] if both.shape[0] >= 2 else song, reference, args.sample_rate,
                              converter=converter, singer_reference=singer_reference, key=key,
                              reference_kind=args.reference_kind, backing=args.backing)  # fmt: skip
@@ -560,7 +565,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     data.set_defaults(func=cmd_data)
 
-    train = sub.add_parser("train", help="pretrain (see `helix train --help`)")
+    # its options are helix-lm's trainer's own, passed through whole (main() routes them)
+    train = sub.add_parser("train", help="pretrain (see `helix train --help`)", add_help=False)
     train.add_argument("train_args", nargs=argparse.REMAINDER)
     train.set_defaults(func=cmd_train)
 
@@ -570,7 +576,7 @@ def main(argv: list[str] | None = None) -> int:
     sft.add_argument("--tokenizer", default="")
     sft.add_argument("--seq-len", type=int, default=32768)
     sft.add_argument("--max-conversations", type=int, default=300_000, help="per source")
-    sft.add_argument("train_args", nargs=argparse.REMAINDER, help="for `train`: passed to `helix train`")
+    sft.add_argument("train_args", nargs="*", help="for `train`: after `--`, passed to `helix train`")
     sft.set_defaults(func=cmd_sft)
 
     evaluate = sub.add_parser("eval", help="benchmarks and the comparison table")
@@ -672,7 +678,21 @@ def main(argv: list[str] | None = None) -> int:
     painter.add_argument("paint_args", nargs=argparse.REMAINDER, help="see `helix paint make --help`")
     painter.set_defaults(func=cmd_paint)
 
-    args = parser.parse_args(argv)
+    # `helix train --size a-1b ...`: argparse takes an option it does not know for an error, even where the rest
+    # is to be passed on whole; what it does not know goes to the trainer, which says itself what is wrong
+    args, extra = parser.parse_known_args(argv)
+    if extra and args.command == "train":
+        args.train_args = extra + args.train_args
+    elif extra:
+        parser.error(f"unrecognized arguments: {' '.join(extra)}")
+    if args.command == "tristream" and args.action in ("sizes", "demo") and args.molab_args:
+        # `helix tristream demo --steps 2`: the options after the action are the demo's, not the molab program's
+        own = argparse.ArgumentParser(prog=f"helix tristream {args.action}")
+        own.add_argument("--size", default=args.size)
+        own.add_argument("--steps", type=int, default=args.steps)
+        own.add_argument("--seed", type=int, default=args.seed)
+        own.parse_args([a for a in args.molab_args if a != "--"], namespace=args)
+        args.molab_args = []
     if getattr(args, "molab_args", None) and args.molab_args[:1] == ["--"]:
         args.molab_args = args.molab_args[1:]
     if getattr(args, "train_args", None) and args.train_args[:1] == ["--"]:

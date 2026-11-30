@@ -174,9 +174,11 @@ def synthesize_with_gates(
     # what the vocal being converted shows by the detectors that judge a sound on its own, measured once: an
     # output is not held to more than the real take it comes from (artifacts.as_bad)
     source_report = None
-    if source_wave is not None:
-        source_report = own_report(source_wave.to(device).float(), sample_rate, f0_hz, gates.frame_rate, fine,
-                                   gates.fine_rate)  # fmt: skip
+    if source_wave is not None:  # along the source's own pitch: the curve asked for may be moved by octaves
+        heard = source_wave.to(device).float()
+        sung = estimate_f0(heard[None], sample_rate, frame_rate=gates.frame_rate)[0][: f0_hz.numel()]
+        source_report = own_report(heard, sample_rate, sung, gates.frame_rate,
+                                   fine_from_frames(sung, gates.fine_rate, gates.frame_rate), gates.fine_rate)
 
     def render(frames_now: torch.Tensor) -> torch.Tensor:
         w = codec.decode_frames(frames_now)[0, 0]
@@ -203,8 +205,9 @@ def synthesize_with_gates(
         if (pitch["rmse_cents"] > gates.max_f0_rmse_cents or pitch["gross"] > gates.max_f0_gross
                 or pitch["missing"] > gates.max_f0_missing):  # fmt: skip
             rep["failed"].append("pitch")
-        if float(w.abs().max()) >= 4.0 or float(w.pow(2).mean()) < 1e-10:
-            rep["failed"].append("level")  # blown up or silent
+        if (not bool(torch.isfinite(w).all()) or float(w.abs().max()) >= 4.0
+                or float(w.pow(2).mean()) < 1e-10):  # fmt: skip
+            rep["failed"].append("level")  # not a number, blown up or silent
         if gates.min_similarity is not None and speaker_encoder is not None and reference_wave is not None:
             rep["similarity"] = voice_similarity(codec, speaker_encoder, w, reference_wave.to(device))
             if source_wave is not None:

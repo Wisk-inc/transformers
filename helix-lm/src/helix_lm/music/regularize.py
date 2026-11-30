@@ -221,10 +221,12 @@ def is_dry_enough(
 
 
 # ------------------------------------------------------------------------------------------ breath --
-def breath_events(wave: torch.Tensor, sample_rate: int, frame_rate: float = 25.0) -> list[float]:
+def breath_events(wave: torch.Tensor, sample_rate: int, frame_rate: float = 25.0,
+                  f0: torch.Tensor | None = None) -> list[float]:  # fmt: skip
     """
     Inhalations: frames that are quiet but not silent, noise-like (high spectral flatness), unvoiced, and
-    followed within a second by a voiced onset. Returns their times in seconds.
+    followed within a second by a voiced onset. Returns their times in seconds. ``f0`` is the clip's pitch at
+    ``frame_rate`` when it was tracked already.
     """
     hop = int(sample_rate / frame_rate)
     n_fft = 1024
@@ -233,17 +235,21 @@ def breath_events(wave: torch.Tensor, sample_rate: int, frame_rate: float = 25.0
     flatness = spec.log().mean(0).exp() / spec.mean(0)
     energy = spec.pow(2).mean(0)
     level = 10 * energy.log10()
-    f0 = estimate_f0(wave[None], sample_rate, frame_rate)[0]
+    f0 = estimate_f0(wave[None], sample_rate, frame_rate)[0] if f0 is None else f0.to(wave.device)
     frames = min(flatness.shape[0], f0.shape[0])
     peak = level[:frames].max()
+    # the tests for every frame at once: as a loop over the frames on a GPU (prepare measures there) it was two
+    # or three waits for the card in every 40 ms of audio, an hour of the run's prepare stage
+    lv = level[:frames]
+    t = torch.arange(frames, device=wave.device)
+    voiced = F.pad((f0 > 0).long().cumsum(0), (1, 0))  # voiced[i]: the voiced frames before frame i
+    lo, hi = (t + 1).clamp(max=f0.shape[0]), (t + int(frame_rate)).clamp(max=f0.shape[0])
+    upcoming = ((voiced[hi] - voiced[lo]) > 0) & (t + 1 < frames)  # a voiced frame within the next second
+    found = (lv > peak - 35) & (lv < peak - 12) & (flatness[:frames] > 0.3) & (f0[:frames] == 0) & upcoming
     events = []
-    for t in range(frames):
-        quiet = peak - 35 < level[t] < peak - 12
-        noisy = flatness[t] > 0.3
-        unvoiced = f0[t] == 0
-        upcoming = f0[t + 1 : t + int(frame_rate)].gt(0).any() if t + 1 < frames else False
-        if quiet and noisy and unvoiced and bool(upcoming) and (not events or t / frame_rate - events[-1] > 0.4):
-            events.append(t / frame_rate)
+    for i in found.nonzero().flatten().tolist():  # the few frames that pass, 0.4 s apart at least
+        if not events or i / frame_rate - events[-1] > 0.4:
+            events.append(i / frame_rate)
     return events
 
 
