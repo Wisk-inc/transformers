@@ -1,7 +1,7 @@
 # TriStream-V2-SVS: one cell, plain Python. Runs in Jupyter, in molab, or as "python tristream_molab_cell.py" on
 # a rented GPU (written for one B300 with 24 CPU cores). Paste your Hugging Face token below and run it.
 #
-# What it does, in order: stops any earlier run, installs helix-lm 2.9.0, pulls the latest checkpoints from the
+# What it does, in order: stops any earlier run, installs helix-lm 2.9.1, pulls the latest checkpoints from the
 # private repo, then checks the machine before anything long starts: the GPU does the work (a bf16 step, the
 # transforms, the batch augmentation, the pitch tracker), the pretrained parts are fetched and run, the disk has
 # room, the token reads the speech data and writes to the repo, the download sites answer, and every stage
@@ -44,7 +44,7 @@ BACKEND = "pretrained"                      # "pretrained": published vocoder an
 TEACHER = True                              # True: about a twentieth of the hours (half an hour to two) go to making
                                             # pairs of one take in two voices with a published converter first
                                             # (with BACKEND = "pretrained"; with "own" those hours go to training)
-HELIX = "2.9.0"
+HELIX = "2.9.1"
 
 import os
 import signal

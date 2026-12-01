@@ -209,6 +209,15 @@ def test_a_dry_voice_with_its_own_dynamics_has_no_colour_found():
     assert V.detect_color(sung(natural_line(seed=7)), SR) is None
 
 
+def test_a_band_no_lead_is_given_is_never_put_back():
+    # a bare tone reads as a low-pass at its own pitch (252 Hz): put back, the new voice would be muffled to nothing
+    tone = 0.4 * torch.sin(2 * math.pi * 220.0 * torch.arange(2 * SR) / SR)
+    found = V.detect_color(tone, SR)
+    assert found is None or (not found["low_pass"] and found["high_hz"] == 0.0)
+    assert V.plausible_color({"low_pass": True, "high_hz": 3400.0})["high_hz"] == 3400.0
+    assert V.plausible_color({"high_pass": True, "low_hz": 1900.0, "telephone": True})["telephone"] is False
+
+
 # ----------------------------------------------------------------------------------------- training --
 def test_production_batch_changes_every_chosen_clip_and_leaves_the_rest():
     waves = torch.stack([sung(natural_line(seed=i))[: 3 * SR] for i in range(6)])

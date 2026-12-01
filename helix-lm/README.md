@@ -265,6 +265,8 @@ and fallbacks (`docs/TRISTREAM.md` section 12):
   singing-only evaluation; round three (section 14): a sustain-aware alignment prior for melismas, a codebook
   register audit with high-register oversampling, rooms and EQ on every training input against dry targets,
   a per-frame formant curve with a pop detector, and a two-block look-ahead switched on before drops;
+* **2.9.1**: a band limit no lead is given (a low-pass under 2 kHz, a high-pass over 1.2 kHz) is taken for a
+  misreading and never put back on the new voice. A bare tone read as a 252 Hz low-pass in 2.9.0;
 * **2.9.0**: TriStream on a produced lead ([docs/TRISTREAM.md](docs/TRISTREAM.md) section 19). A vocal stem from
   a dancehall or trap song keeps its chain after separation: hard pitch correction, delay throws, a plate, a
   double, saturation, a telephone EQ, heavy compression. A conversion now measures that chain, takes off what

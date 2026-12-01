@@ -1745,7 +1745,9 @@ spoken ones, and no onset or tail is cut (the first version cut the onset of one
 another by 24 dB).
 
 **Putting it back.** On the whole vocal at once, so no seams: compression set to the measured level range,
-the drive, the band.
+the drive, the band. A band no mix engineer gives a lead (a low-pass under 2 kHz, a high-pass over 1.2 kHz) is
+taken for a misreading and not put back (2.9.1): a bare tone read as a low-pass at 252 Hz, which would have
+muffled the new voice to nothing.
 
 **Training.** Of the produced clips, half get heavy compression with the leftovers it lifts (a bleed bed,
 clicks, a breath before each line), 60 % saturation (soft, hard, tape or a bit crusher), 30 % a telephone band.

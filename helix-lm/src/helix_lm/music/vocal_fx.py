@@ -57,6 +57,9 @@ DETECT_RATE = 93.75
 LONG_REVERB = 0.8
 #: the most a produced reverb sits under the voice (dB): the training draws 0 to 12
 MOST_DRR = 12.0
+#: the band limits a lead is given at the most (Hz): no low-pass under, no high-pass over
+LOWEST_LOW_PASS = 2000.0
+HIGHEST_HIGH_PASS = 1200.0
 #: the colour flags that count as found (:func:`helix_lm.music.fx_color.detect_color` measures every vocal)
 COLOR_FLAGS = ("saturated", "high_pass", "low_pass", "compressed", "floor_lifted")
 #: how many columns of a draw each family reads in :func:`production_batch`, and where they start
@@ -172,7 +175,7 @@ def analyze_fx(vocal: torch.Tensor, sample_rate: int, f0_hz: torch.Tensor | None
         return found if found and found["t60"] >= LONG_REVERB and math.isfinite(drr) and drr <= MOST_DRR else None
 
     def color():
-        found = measure_color(vocal, sample_rate)
+        found = plausible_color(measure_color(vocal, sample_rate))
         return found if any(found.get(k) for k in COLOR_FLAGS) else None
 
     def measure(name, run):
@@ -359,9 +362,23 @@ def tuned_batch(waves: torch.Tensor, sample_rate: int, prob: float = 0.1,
         return out
 
 
+def plausible_color(found: dict) -> dict:
+    """``found`` (:func:`helix_lm.music.fx_color.detect_color`) without a band no mix engineer puts on a lead: a
+    low-pass under :data:`LOWEST_LOW_PASS` or a high-pass over :data:`HIGHEST_HIGH_PASS` is a misreading (a
+    telephone band is 200 to 600 Hz up to 2.5 to 4.5 kHz), and put back on a new voice it would muffle or thin it
+    to nothing."""
+    found = dict(found)
+    if found.get("low_pass") and float(found.get("high_hz") or 0.0) < LOWEST_LOW_PASS:
+        found.update(low_pass=False, high_hz=0.0, telephone=False)
+    if found.get("high_pass") and float(found.get("low_hz") or 0.0) > HIGHEST_HIGH_PASS:
+        found.update(high_pass=False, low_hz=0.0, telephone=False)
+    return found
+
+
 def detect_color(vocal: torch.Tensor, sample_rate: int, f0: torch.Tensor | None = None) -> dict | None:
-    """:func:`helix_lm.music.fx_color.detect_color`, or None when none of its flags is up."""
-    found = measure_color(vocal, sample_rate, f0)
+    """:func:`helix_lm.music.fx_color.detect_color` with an implausible band left out (:func:`plausible_color`), or
+    None when none of its flags is up."""
+    found = plausible_color(measure_color(vocal, sample_rate, f0))
     return found if any(found.get(k) for k in COLOR_FLAGS) else None
 
 
@@ -386,6 +403,7 @@ __all__ = [
     "detect_tuning",
     "doubling_batch",
     "for_the_tracker",
+    "plausible_color",
     "hard_tune",
     "hard_tune_batch",
     "melody_for_model",
