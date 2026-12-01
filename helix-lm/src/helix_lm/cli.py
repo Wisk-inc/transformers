@@ -691,6 +691,10 @@ def main(argv: list[str] | None = None) -> int:
     args, extra = parser.parse_known_args(argv)
     if extra and args.command == "train":
         args.train_args = extra + args.train_args
+    elif extra and args.command == "sft" and extra[0] == "--":
+        # `helix sft train --data D -- --size 1b`: before Python 3.13 argparse leaves all that follows `--` unparsed
+        # when the positional before it took nothing, and the documented command line was refused there
+        args.train_args = [*args.train_args, *extra]
     elif extra:
         parser.error(f"unrecognized arguments: {' '.join(extra)}")
     if args.command == "tristream" and args.action in ("sizes", "demo") and args.molab_args:
