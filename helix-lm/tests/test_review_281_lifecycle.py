@@ -219,9 +219,10 @@ def test_a_root_prepared_by_an_older_program_is_prepared_again(tmp_path):
     folder.mkdir(parents=True)
     molab.mark(tmp_path, "prepare")
     args = SimpleNamespace(root=str(tmp_path), train_on_noncommercial=False)
+    listed = [{"path": str(take), "accepted": True}]  # 2.9.2: a take the manifest does not list is not prepared
     for tracker, resampler, complete in (("yin", RESAMPLER, False), (None, RESAMPLER, False),
                                          (PITCH_TRACKER, None, False), (PITCH_TRACKER, RESAMPLER, True)):
-        (folder / "manifest.json").write_text(json.dumps({"clips": [], "rule": RULE, "pitch_tracker": tracker,
+        (folder / "manifest.json").write_text(json.dumps({"clips": listed, "rule": RULE, "pitch_tracker": tracker,
                                                           "resampler": resampler}))
         assert molab.complete(tmp_path, "prepare", args) is complete, tracker
 
@@ -393,7 +394,8 @@ def test_a_stopped_cell_still_reads_the_program_until_it_has_pushed(tmp_path):
     tree = ast.parse(source)
     run_src = next(ast.get_source_segment(source, n) for n in tree.body if getattr(n, "name", "") == "run")
     scope = {"os": os, "signal": signal, "subprocess": subprocess, "threading": threading}
-    exec(run_src.replace("timeout=600", "timeout=6"), scope)
+    assert "timeout=1800" in run_src and "start_new_session=True" in run_src
+    exec(run_src.replace("timeout=1800", "timeout=6"), scope)
     flag = tmp_path / "pushed"
     program = (
         "import signal, sys, time\n"

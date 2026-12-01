@@ -167,19 +167,27 @@ def error_text(error: BaseException) -> str:
 def transient(error: BaseException | None) -> bool:
     """A network fault that passes: a timeout, a cut connection, a 408, 429 or 5xx, anywhere in the chain of
     causes. A refused token (401, 403), a missing file (404), a full disk or a NaN are not."""
+    import urllib.error
+
+    passing = (408, 425, 429, 500, 502, 503, 504)
     for _ in range(10):
         if error is None:
             return False
+        if isinstance(error, urllib.error.HTTPError):  # zenodo.org and the other plain downloads
+            return int(error.code) in passing
         status = getattr(getattr(error, "response", None), "status_code", None)
         if status is not None:
-            return int(status) in (408, 425, 429, 500, 502, 503, 504)
-        if isinstance(error, (ConnectionError, TimeoutError)):
+            return int(status) in passing
+        if isinstance(error, (ConnectionError, TimeoutError, urllib.error.URLError)):
+            return True
+        if isinstance(error, OSError) and error.errno in (errno.ENETUNREACH, errno.EHOSTUNREACH, errno.ETIMEDOUT,
+                                                         errno.ENETDOWN, errno.ECONNABORTED):  # fmt: skip
             return True
         if type(error).__name__ in (
             "ConnectTimeout", "ReadTimeout", "Timeout", "ConnectError", "ReadError", "RemoteProtocolError",
             "ProtocolError", "URLError", "IncompleteRead", "ChunkedEncodingError", "MaxRetryError",
             "RemoteDisconnected", "SSLError", "SSLEOFError", "NewConnectionError", "NameResolutionError",
-            "PoolTimeout", "WriteTimeout", "WriteError", "NetworkError", "TimeoutException",
+            "PoolTimeout", "WriteTimeout", "WriteError", "NetworkError", "TimeoutException", "gaierror",
         ):  # fmt: skip
             return True
         error = error.__cause__ or error.__context__
@@ -493,7 +501,7 @@ def complete(root: Path, stage: str, args) -> bool:
     meta = checkpoint_meta(artifact)
     # more hours were asked for than this stage has trained: it continues where it stopped. Unless it ended early
     # by its own choice (the score on held-out singers stopped improving) with these very hours asked for
-    ended_early = stage == "train" and meta.get("finished_at", -1.0) + 0.02 >= (budget or 0.0)
+    ended_early = stage == "train" and hours_match(meta.get("finished_at", -1.0), budget or 0.0, at_least=True)
     if budget is not None and meta.get("hours", budget) + 0.02 < budget and not ended_early:
         return False
     if stage == "eval":
@@ -501,6 +509,15 @@ def complete(root: Path, stage: str, args) -> bool:
         trained = root / "runs" / args.size / "latest.pt"
         return not trained.exists() or artifact.stat().st_mtime >= trained.stat().st_mtime
     return True
+
+
+def hours_match(then: float, now: float, at_least: bool = False) -> bool:
+    """Whether hours asked for ``then`` and ``now`` are the same ones (``at_least``: or ``then`` the more), give or
+    take the rounding of a plan: a hundredth of them, 0.02 h at most. Until 2.9.2 it was 0.02 h whatever the hours,
+    and in a rehearsal of seconds one and a half times the hours counted as the same: a stage that had ended early
+    was never opened again, and the rehearsal failed."""
+    room = min(0.02, 0.01 * abs(now))
+    return then + room >= now if at_least else abs(then - now) <= room
 
 
 class Budget:
@@ -803,7 +820,8 @@ def loader_workers(requested: int = 0) -> int:
 
 #: what a feeder that is gone says (a worker killed, a worker that stopped answering): the feeder then goes on
 #: in threads. Any other error came from building a batch and is raised as it is
-FEEDER_GONE = ("DataLoader worker", "DataLoader timed out", "Pin memory thread exited")
+FEEDER_GONE = ("DataLoader worker", "DataLoader timed out", "Pin memory thread exited", "Too many open files",
+               "items of ancdata")  # the last two: the process ran out of file descriptors to receive chunks by
 #: seconds a feeder may give nothing before it counts as stuck: worker processes then give way to threads, and
 #: threads raise, so that the stage starts again (until 2.9.2 a stuck feeder held the run for ever, silently)
 FEED_PATIENCE = {"process": 300.0, "thread": 900.0}
@@ -1200,21 +1218,38 @@ def extract_archives(folder: Path, delete: bool = False) -> int:
                     handle.extractall(target)
             else:
                 with tarfile.open(archive) as handle:
-                    handle.extractall(target, filter="data")
+                    if hasattr(tarfile, "data_filter"):  # Python 3.10.12, 3.11.4, 3.12 and later
+                        handle.extractall(target, filter="data")
+                    else:  # before them the filter is not there, and asking for it deleted every good archive
+                        handle.extractall(target, members=safe_members(handle, target))
             marker.write_text(time.strftime("%Y-%m-%d %H:%M:%S"))
             count += 1
             if delete:
                 archive.unlink()
         except Exception as error:
             shutil.rmtree(target, ignore_errors=True)
-            if isinstance(error, OSError) and error.errno is not None:
-                # the disk or the machine (ENOSPC, EIO), not the archive: the file that passed its md5 is kept
+            if not isinstance(error, (tarfile.TarError, zipfile.BadZipFile, EOFError)):
+                # the disk or the machine (ENOSPC, EIO), or this Python, not the archive: the file is kept
                 log(f"!! could not extract {archive.name}: {type(error).__name__}: {str(error)[:80]}; kept")
                 continue
             log(f"  could not extract {archive.name}: {type(error).__name__}: {str(error)[:80]}; deleted")
             archive.unlink(missing_ok=True)
             _stamp(archive).unlink(missing_ok=True)
     return count
+
+
+def safe_members(handle, target: Path) -> list:
+    """The members of a tar that may be unpacked under ``target`` on a Python without tarfile's data filter: plain
+    files and folders whose path stays inside it, no links, no devices."""
+    base = Path(target).resolve()
+    keep = []
+    for member in handle.getmembers():
+        if not (member.isfile() or member.isdir()) or member.name.startswith(("/", "\\")):
+            continue
+        if ".." in Path(member.name).parts or not str((base / member.name).resolve()).startswith(str(base)):
+            continue
+        keep.append(member)
+    return keep
 
 
 # -------------------------------------------------------------------------------------------- hub --
@@ -1829,10 +1864,27 @@ def set_environment(root: Path | None = None) -> None:
     os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")  # measured: 138 MB/s against 14 MB/s on one connection
     os.environ.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
     os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    more_open_files()
+
+
+def more_open_files(want: int = 1 << 16) -> None:
+    """The soft limit on open files raised toward the hard one. Newer container runtimes start a process with
+    1,024; the batch workers pass every chunk through a file descriptor, and the Hub's transfers, the pinned
+    memory and the card hold their own, so a busy step could run out ("Too many open files")."""
+    try:
+        import resource
+
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        target = want if hard == resource.RLIM_INFINITY else min(want, hard)
+        if soft != resource.RLIM_INFINITY and soft < target:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+    except (ImportError, ValueError, OSError):
+        pass  # not on this system, or not allowed: the feeder falls back to threads if it runs out
 
 
 def machine() -> dict:
-    """CPU cores, RAM and shared memory of this machine (GB)."""
+    """CPU cores, RAM and shared memory this process may use (GB): in a container, its share of the host (its
+    cgroup's limits), not the host's own numbers, which /proc shows."""
     ram = 0.0
     try:
         with open("/proc/meminfo") as handle:
@@ -1841,7 +1893,15 @@ def machine() -> dict:
                     ram = int(line.split()[1]) / 1e6
     except OSError:
         pass
-    return {"cores": os.cpu_count() or 1, "ram_gb": ram, "shm_gb": shared_memory_gb()}
+    for limit in ("/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/memory/memory.limit_in_bytes"):
+        try:
+            value = Path(limit).read_text().strip()
+        except OSError:
+            continue
+        if value.isdigit() and int(value) < (1 << 60):  # "max", or v1's huge number: no limit
+            ram = min(ram, int(value) / 1e9) if ram > 0 else int(value) / 1e9
+        break
+    return {"cores": usable_cores(), "ram_gb": ram, "shm_gb": shared_memory_gb()}
 
 
 def disk_needed_gb(args, root: Path | None = None) -> float:
@@ -1864,7 +1924,8 @@ def disk_needed_gb(args, root: Path | None = None) -> float:
 
     raw = max(0.0, 2.2 * shards + 6.0 - here("raw/**/*"))
     prepared = max(0.0, 0.18 * (shards * EMILIA_SHARD_HOURS + 12) - here("prepared/**/*.wav"))
-    checkpoints = max(0.0, 40.0 - here("codec/*.pt", "refiner/*.pt", "air/*.pt", f"runs/{args.size}/*.pt"))
+    size = getattr(args, "size", "ts-765m")
+    checkpoints = max(0.0, 40.0 - here("codec/*.pt", "refiner/*.pt", "air/*.pt", f"runs/{size}/*.pt"))
     weights = max(0.0, 3.0 + (3.1 if teacher else 0.0) - here("hf/hub/**/blobs/*"))
     pairs = max(0.0, 12.9 - here("teacher/pairs/*.wav")) if teacher else 0.0
     return raw + prepared + checkpoints + weights + pairs
@@ -2275,7 +2336,7 @@ def stage_check(args) -> None:
     # passed. Until 2.9.2 a check that failed for another reason (a token, a disk) wrote it at once, the marker
     # went to the Hub with the next push, and every later start on every machine ran without the teacher
     no_teacher = None
-    trained = (root / "runs" / args.size / "latest.pt").exists()
+    trained = (root / "runs" / getattr(args, "size", "ts-765m") / "latest.pt").exists()
     if teacher_on(args) and not complete(root, "teacher", args) and not trained:
         began = time.time()
         try:
@@ -2504,7 +2565,11 @@ def alternate_url(info: dict) -> str | None:
 
 
 def file_md5(path: Path) -> str:
-    digest = hashlib.md5()  # noqa: S324 - integrity check against the publisher's own md5, not security
+    # integrity against the publisher's own md5, not security: a FIPS machine refuses md5 unless told so
+    try:
+        digest = hashlib.md5(usedforsecurity=False)
+    except TypeError:  # an older Python without the argument
+        digest = hashlib.md5()  # noqa: S324
     with open(path, "rb") as handle:
         for block in iter(lambda: handle.read(1 << 22), b""):
             digest.update(block)
@@ -2921,8 +2986,9 @@ def stage_data(args) -> None:
         if tries <= args.data_attempts or blocked:
             wait = 60 * DATA_RETRY_MINUTES[min(tries, len(DATA_RETRY_MINUTES)) - 1]
             log(f"!! data: {', '.join(missing)} not whole (try {tries}); the next try in {wait / 60:.0f} min")
-            until = time.monotonic() + wait
-            while time.monotonic() < until and not should_stop():
+            for _ in range(int(wait // 5)):  # in sleeps, not on a clock: a stop is seen within seconds
+                if should_stop():
+                    break
                 time.sleep(5)
             stop_if_session_ends(args, "data")
             raise RuntimeError(
@@ -4441,9 +4507,10 @@ def stage_teacher(args) -> None:
                     f"minutes; the program ends with code {RESTART_CODE} and starts again")  # fmt: skip
                 os._exit(RESTART_CODE)
 
-    threading.Thread(target=watchdog, daemon=True, name="teacher-watchdog").start()
     try:
-        teacher = new_teacher(device)
+        teacher = new_teacher(device)  # its 3.1 GB may take a while to come: the watchdog starts after it
+        beat[0] = time.monotonic()
+        threading.Thread(target=watchdog, daemon=True, name="teacher-watchdog").start()
         size = args.teacher_batch if args.teacher_batch > 0 else (16 if device.type == "cuda" else 2)
         began, made_now, at, bad, half_bad, gave_up = time.time(), 0, 0, 0, 0, False
         half = None
@@ -4797,7 +4864,7 @@ def stage_train(args) -> None:
         best["last"] = float(earlier["last_score"])
     if earlier.get("recent_scores"):
         best["recent"] = [float(v) for v in earlier["recent_scores"]][-3:]
-    same_hours = earlier.get("horizon") is not None and abs(float(earlier["horizon"]) - args.train_hours) <= 0.02
+    same_hours = earlier.get("horizon") is not None and hours_match(float(earlier["horizon"]), args.train_hours)
     ended = earlier.get("finished_at")  # an early end decided before a stop: not forgotten
     # the batch size measured on this card before: a restart does not search again (nor try a size that failed)
     card = torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu"
@@ -5251,7 +5318,9 @@ def stage_train(args) -> None:
         since = budget.elapsed - max(best["hours"], waited_from)
         recent = best.get("recent") or [best.get("last", best["score"])]
         line = best["score"] * (1.0 + args.patience_margin)
-        worse = len(recent) >= min(3, int(since * 3600 / SAVE_SECONDS)) and all(v > line for v in recent)
+        # the scores there was time for since the best (with a score after every step, the ones taken)
+        chances = int(since * 3600 / SAVE_SECONDS) if SAVE_SECONDS > 0 else len(recent)
+        worse = len(recent) >= min(3, chances) and all(v > line for v in recent)
         return worse and since >= args.patience_hours and budget.elapsed >= args.patience_after * budget.hours
 
     prefetch = Prefetcher(make_batch, lambda: sizer.size, chunk=8, workers=loader_workers(args.loader_workers),
@@ -5298,7 +5367,7 @@ def stage_train(args) -> None:
                                 "produced", "tuned"), 0)  # fmt: skip
         cycle_failures, reads, first_step, oom_in_a_row = 0, 0.0, step, 0
         # an early end decided before a stop or a session's end is kept, with these very hours asked for
-        finished_at = float(ended) if ended is not None and float(ended) + 0.02 >= budget.hours else None
+        finished_at = float(ended) if ended is not None and hours_match(float(ended), budget.hours, True) else None
         budget.restart()  # the hours count training, not the set-up above
         # the patience goes on from where it was when the hours asked for are the same; with more hours it starts
         # again (until 2.9.2 every restart gave it back whole: up to six hours past the best in each session)
@@ -6360,6 +6429,7 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         finish_push()
         restore_signals()
+        RUN_ROOT = LOG_FILE = None  # main() called from a notebook: a later call of these helpers is not this run's
 
 
 def log_traceback() -> None:

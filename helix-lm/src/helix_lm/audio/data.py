@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import struct
 import wave
 from dataclasses import dataclass
@@ -182,8 +183,10 @@ STANDARD_RATES = (8000, 11025, 16000, 22050, 24000, 32000, 44100, 48000, 88200, 
 def resample(audio: torch.Tensor, rate: int, target: int) -> torch.Tensor:
     if rate == target:
         return audio
+    if int(rate) <= 0:
+        raise ValueError(f"a sample rate of {rate} Hz in the file's header")
     if audio.shape[-1] == 0:
-        return audio.new_zeros(*audio.shape[:-1], 0)
+        return audio.float().new_zeros(*audio.shape[:-1], 0)
     whole = math.gcd(int(rate), int(target))
     if int(target) // whole > 1000 or int(rate) // whole > 1000:
         # the filter has (target / gcd) x (rate / gcd) taps: 44 099 Hz to 24 kHz asked for a billion of them
@@ -203,13 +206,19 @@ def resample(audio: torch.Tensor, rate: int, target: int) -> torch.Tensor:
 def write_wave(path: str | Path, audio: torch.Tensor, sample_rate: int = 24000) -> Path:
     """Mono float ``(samples,)`` -> 16-bit PCM WAV."""
     path = Path(path)
-    clipped = audio.detach().cpu().clamp(-1, 1).numpy()
+    clipped = audio.detach().cpu().float().nan_to_num(0.0).clamp(-1, 1).numpy()
     pcm = (clipped * 32767.0).astype("<i2")
-    with wave.open(str(path), "wb") as handle:
-        handle.setnchannels(1)
-        handle.setsampwidth(2)
-        handle.setframerate(sample_rate)
-        handle.writeframes(pcm.tobytes())
+    # whole or not at all: a kill or a full disk in the middle of a write left a short file, which read as a clip
+    spare = path.with_name(f"{path.name}.{os.getpid()}.{id(audio)}.tmp")
+    try:
+        with wave.open(str(spare), "wb") as handle:
+            handle.setnchannels(1)
+            handle.setsampwidth(2)
+            handle.setframerate(sample_rate)
+            handle.writeframes(pcm.tobytes())
+        os.replace(spare, path)
+    finally:
+        spare.unlink(missing_ok=True)
     return path
 
 

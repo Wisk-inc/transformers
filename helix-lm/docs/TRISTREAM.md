@@ -1776,3 +1776,91 @@ of the overlap, and faded by their measured correlation, so the level holds thro
 * Saturation before or after a band-pass is not knowable from the stem: after it, the drive is not found.
 * The backing vocals around the lead keep the old voice, its echoes and its plate's sides (11 dB under the
   lead in the joins test song): only the lead is converted.
+
+## 20. Eighteen reviews before the paid run (2.9.2)
+
+Before the run on a B300, eighteen reviews read the package at once, each given one part: the checkpoints, the
+Hub, the downloads, the check, the program's restarts, the batch feeders, training, the lessons, the model, the
+teacher, the pretrained backend, the prepare stage, audio input, the evaluation, conversion, the production
+effects, the cell, and one that tried to break the whole run. A finding counted once a script showed it on
+2.9.1. The tests are in `tests/test_review_292.py` and beside the tests they changed. These are the findings
+that would have cost the run something, and what the program does now.
+
+### 20.1 What would have stopped the run
+
+* **The trunk's attention on the card.** The first block of frames has no earlier block to read, and its row
+  reached the attention kernel with every key masked. On a GPU that row is NaN, bf16 turns the mask's minimum
+  into minus infinity anyway, and NaN times the zero meant to hide it is still NaN: the first training step
+  would have gone NaN. Such a row now reads its blocks evenly and is zeroed as before. The check runs the trunk
+  on the card in bf16 and in full precision before anything is downloaded.
+* **The glitch repair on the card.** The joins of 2.9 made one count on the CPU. The first evaluation clip with
+  a click would have stopped the evaluation after the 32 hours, three times, and the run. Every tensor of the
+  joins is made on the clip's device, a bridge near a clip's edge keeps its length, and a repair that fails is
+  left out and said.
+* **One unreadable clip.** A file cut short (a full disk, a kill) stopped the stage at its first draw after
+  every restart. Another clip is drawn in its place, and the log counts them. Files are written whole or not
+  at all.
+* **A repeated fault.** The same error three times ended the run, also when it came back hours apart and also
+  when its numbers changed (a worker's number, a pid). Faults are now told apart without their numbers and
+  counted while the run gets no further (no stage done, no checkpoint step). A network fault is waited out,
+  longer each time, before it counts.
+
+### 20.2 What would have wasted the paid hours
+
+* **The Hub.** A listing that failed (a 502, a timeout) read as an empty repo: a new machine trained from
+  nothing and its first push wrote over the Hub's checkpoints and squashed their history. Only a repo that is
+  not there is empty now; any other fault is tried again for half an hour. A push never writes over a
+  checkpoint the Hub holds further on, and the history is squashed only after the sizes and the hashes match.
+  A push in the background that stalls is left behind after an hour, and the last push fails loudly: the cell
+  says when the newest state is only on the disk (code 5).
+* **The GPU's context.** An illegal address or a device-side assert breaks every later call in the process.
+  The program pushes, ends with code 75, and the cell starts it again in a fresh process, three times at most.
+* **A loss that blows up.** It started again at the same rate and blew up the same way. It now starts again at
+  half the rate, from the backup the second time, and the push guard lets that backup replace the bad state.
+* **Out of memory.** The batch search reaches the card's limit, and cuFFT, cuBLAS and cuDNN say so as plain
+  errors that were not caught. They count as out of memory now, the memory is freed outside the handler (it
+  could not be inside), and the allocator keeps 5 % of the card for those libraries.
+* **The batch feeders.** A worker that died was raised inside a training step; one that hung held the run
+  without a word. Both now hand over to threads, and threads that stop raise, so the stage starts again.
+* **A stop of the cell.** A notebook's interrupt reaches the whole process group, and the cell passed it on: two
+  stops, the second one at once, before the last save. The program runs in a session of its own, and two
+  signals within five seconds are one stop.
+* **Restarts.** The early end, its patience, the batch size measured on this card and the learning rate after
+  a blow-up are saved with the checkpoint, so a restart does not search or wait again.
+* **A rented container.** It sees the host's boot time, cores and memory. The cell counted the machine's hours
+  from that boot (days earlier, so a run with MACHINE_HOURS set would have ended before it began); the program
+  now counts from the oldest process above it that started within those hours, the container's first. Newer
+  container runtimes also start a process with 1,024 open files, and the batch workers pass every chunk through
+  one: the limit is raised toward the hard one, and running out moves the feeder to threads.
+* **The check.** A failed check wrote `no-teacher`, which went to the Hub and turned the teacher off on every
+  machine. It is written only after a passed check, and only for a teacher that does not work on this machine.
+  The disk is checked first and counts what is already there. Network tests are asked again before they fail.
+* **The teacher.** A failed pull of the pairs ended the run on its third try, and a failed last push left the
+  next machine without the list of pairs. The list is made again from the pairs, pushes are tried three times,
+  a converter that hangs ends the process for a restart, and hours the teacher did not need go to training.
+
+### 20.3 What would have made a worse model
+
+* **The content units.** Nothing tied a model to the units it learned on. A disk from an earlier session, or a
+  refit, gave the model other meanings for the same numbers without a word. The codec file, the model and
+  best.pt carry a fingerprint of the units, a pull brings the codec the model learned with, a model is never
+  used with other units, and no refit happens under a trained model.
+* **The data.** A Zenodo outage of twenty minutes trained a model of speech (no VocalSet); one speech archive of
+  five counted as all of them. Both are insisted on now, and a run with no singing stops before training.
+  Folders licensed for non-commercial use that an earlier run left on the disk are never trained on.
+* **The score.** One failed score deleted best.pt here and not on the Hub, which handed the old file back. After
+  three failures best.pt follows the averaged weights. The early end needs three scores past the margin.
+* **The lessons.** The training reverb was 3 dB wetter than drawn, a compressor buried a short line, the
+  formant lesson compared two trunk depths, and the teacher's pairs cut the speech share to three quarters.
+* **Conversion.** A chunk that failed lost the song; the band moved 15 semitones where 3 give the same key; a
+  limiter clipped every mix softly; the new lead sat 3 dB low. Each is mended, and a chunk that fails is handed
+  back alone.
+
+### 20.4 What was not changed, and why
+
+* The pitch tracker's smoothing flattens breathy vibrato at 25 frames a second. A new tracker would mix two
+  kinds of pitch in one run: it waits for the run after this one.
+* The prepare stage's measurements are not pushed: a run on one machine does not need them, and a run that
+  moves to a new machine prepares again (about half an hour).
+* The flicker gate is about three times lenient at 93.75 frames a second. It reports and does not gate until
+  the 71 takes of section 18.3 are measured again with it.

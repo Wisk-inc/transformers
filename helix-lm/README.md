@@ -265,6 +265,11 @@ and fallbacks (`docs/TRISTREAM.md` section 12):
   singing-only evaluation; round three (section 14): a sustain-aware alignment prior for melismas, a codebook
   register audit with high-register oversampling, rooms and EQ on every training input against dry targets,
   a per-frame formant curve with a pop detector, and a two-block look-ahead switched on before drops;
+* **2.9.2**: eighteen reviews before the first paid run ([docs/TRISTREAM.md](docs/TRISTREAM.md) section 20). The
+  trunk's attention no longer goes NaN on the card, the glitch repair runs there, and an unreadable clip is
+  replaced. The Hub is never written over by an older state, a GPU fault restarts the program in a fresh
+  process, a loss that blows up starts again slower, the model is tied to the content units it learned on, and in
+  a rented container the machine's hours count from the container's start, not the host's;
 * **2.9.1**: a band limit no lead is given (a low-pass under 2 kHz, a high-pass over 1.2 kHz) is taken for a
   misreading and never put back on the new voice. A bare tone read as a 252 Hz low-pass in 2.9.0;
 * **2.9.0**: TriStream on a produced lead ([docs/TRISTREAM.md](docs/TRISTREAM.md) section 19). A vocal stem from

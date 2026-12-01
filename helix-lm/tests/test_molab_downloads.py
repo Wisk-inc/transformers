@@ -213,8 +213,12 @@ def test_prepare_is_redone_for_a_source_that_arrived_later(tmp_path):
     (tmp_path / "prepared" / "raw_vocalset").mkdir()
     (tmp_path / "prepared" / "raw_vocalset" / "manifest.json").write_text("{}")  # by an older program
     assert molab.complete(tmp_path, "prepare", args) is False
-    (tmp_path / "prepared" / "raw_vocalset" / "manifest.json").write_text(current)
+    take = tmp_path / "raw" / "vocalset" / "extracted" / "a.wav"
+    listed = json.dumps({**json.loads(current), "clips": [{"path": str(take), "accepted": True}]})
+    (tmp_path / "prepared" / "raw_vocalset" / "manifest.json").write_text(listed)
     assert molab.complete(tmp_path, "prepare", args) is True
+    (take.parent / "b.wav").write_bytes(b"RIFF")                   # a file that came after it was prepared
+    assert molab.complete(tmp_path, "prepare", args) is False
 
 
 def test_prepare_folders_match_the_prepare_stage():

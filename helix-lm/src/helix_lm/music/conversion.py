@@ -331,13 +331,16 @@ class Converter:
                 speaker_encoder=self.speaker_encoder, reference_wave=reference, source_wave=vocal, gates=gates,
             )  # fmt: skip
             self.last_report = report
-            how = f"converted with TriStream-2 through the fail-safe loop ({len(report.rounds)} round(s), "
-            how += f"{'passed' if report.ok else 'failed: ' + ', '.join(report.final.get('failed', []))})"
+            how = f"converted with TriStream-2 through the fail-safe loop ({len(report.rounds)} round(s)"
+            # a stand-in passes the gates where the model did not: "passed" would then say the opposite of what
+            # happened
             if report.final.get("fallback") == "source":
-                how += "; the model's singing failed its gates, so this is the vocal as it came in, unconverted"
+                how += "); the model's singing failed its gates, so this is the vocal as it came in, unconverted"
             elif any("sketch" in step for step in report.applied):
-                how += ("; the model's singing failed its gates, so the source-filter sketch on the melody asked "
+                how += ("); the model's singing failed its gates, so the source-filter sketch on the melody asked "
                         "for stands in for it")  # fmt: skip
+            else:
+                how += f", {'passed' if report.ok else 'failed: ' + ', '.join(report.final.get('failed', []))})"
             return fit_to(wave, vocal.shape[-1]).to(home), how
         how = f"converted with TriStream-2 in {steps} flow steps"
         if self.candidates > 1 and self.speaker_encoder is not None:

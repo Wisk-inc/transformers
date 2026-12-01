@@ -385,7 +385,8 @@ def measure_clip(
         wave = read_wave(path, sample_rate)
     except Exception as error:  # an unreadable file is a record with a reason, not a crash
         log(f"[clip] {path.name}: unreadable ({type(error).__name__}: {str(error)[:60]})")
-        return ClipRecord(str(path), 0.0, {}, {}, "", False, f"unreadable: {type(error).__name__}")
+        return ClipRecord(str(path), 0.0, {}, {}, "", False,
+                          f"unreadable: {type(error).__name__}: {str(error)[:60]}")  # fmt: skip
     seconds = wave.shape[-1] / sample_rate
     if seconds < 0.5:
         return ClipRecord(str(path), seconds, {}, {}, "", False, "shorter than half a second")

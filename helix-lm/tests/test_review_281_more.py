@@ -261,12 +261,16 @@ def test_the_setup_stage_does_not_bring_a_new_torch_with_the_separator(tmp_path,
     assert not [c for c in installs if "demucs" in c]
 
 
-def test_the_cell_installs_helix_lm_without_extras_and_the_separator_after_its_torchaudio():
+def test_the_cell_installs_helix_lm_without_extras_and_holds_the_cards_torch():
+    # 2.9.2: the run separates nothing, so the separator (and the torchaudio it needs) is not installed at all;
+    # the install of helix-lm holds this machine's torch where it is (a constraint), and never asks uv to upgrade
+    # every package; the fallback to the source is a commit, not a branch that moves on
     cell = CELL.read_text()
     assert "helix-lm[music]" not in cell
     assert 'f"helix-lm=={HELIX}"' in cell
-    assert cell.index('f"torchaudio=={torch_version}"') < cell.index('run(PIP + ["demucs"])')
-    assert 'if have("torchaudio") and not have("demucs")' in cell
+    assert 'run(PIP + ["demucs"])' not in cell and "torchaudio==" not in cell
+    assert 'held.write_text(f"torch=={TORCH}\\n")' in cell and 'PIP += ["-c", str(held)]' in cell
+    assert '"--upgrade", f"helix-lm' not in cell and "@claude/" not in cell
 
 
 # --------------------------------------------------------------------------------------------- the swap --
@@ -285,13 +289,22 @@ def test_a_swap_from_a_folder_without_a_model_stops_and_says_so(tmp_path, capsys
 
 
 def test_the_programs_swap_stage_checks_the_key_and_the_model_first(tmp_path, monkeypatch):
+    import helix_lm.music.separation as separation
+
     said = []
     monkeypatch.setattr(molab, "log", lambda *parts: said.append(" ".join(map(str, parts))))
-    args = SimpleNamespace(song="song.wav", reference="voice.wav", key="nan", root=str(tmp_path), size="ts-tiny")
-    molab.stage_swap(args)
+    monkeypatch.setattr(separation, "try_pretrained", lambda *a, **k: None)  # nothing fetched
+    song, voice = tmp_path / "song.wav", tmp_path / "voice.wav"
+    args = SimpleNamespace(song=str(song), reference=str(voice), key="nan", root=str(tmp_path), size="ts-tiny")
+    molab.stage_swap(args)                  # 2.9.2: a file that is not there is said first, before anything loads
+    assert "--song" in said[-1] and "is not a file" in said[-1]
+    for path in (song, voice):
+        write_wave(path, synthetic_voice(0.5, SR), SR)
+    molab.stage_swap(args)                  # (a note on the separator may come first: one is not always installed)
+    assert "is not octave, free, none" in said[-1]
     args.key = "octave"
     molab.stage_swap(args)
-    assert "is not octave, free, none" in said[0] and "no trained model" in said[1]
+    assert "no trained model" in said[-1]
 
 
 def test_the_singing_benchmark_leaves_out_a_singers_spoken_take(tmp_path):

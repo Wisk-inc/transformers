@@ -155,6 +155,7 @@ def estimate_key(chroma_frames: torch.Tensor) -> tuple[int, str, float]:
         for tonic in range(12):
             rotated = torch.roll(profile.to(mean.device), tonic)
             r = torch.corrcoef(torch.stack([mean, rotated]))[0, 1].item()
+            r = r if math.isfinite(r) else -1.0  # silence: a flat chroma has no key (it read as C major, sure)
             scores.append(r)
             if r > best[2]:
                 best = (tonic, mode, r)
