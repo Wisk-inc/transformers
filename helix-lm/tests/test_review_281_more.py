@@ -302,3 +302,35 @@ def test_the_singing_benchmark_leaves_out_a_singers_spoken_take(tmp_path):
         write_wave(tmp_path / name, synthetic_voice(0.2, SR), SR)
     assert sorted(item.path.name for item in vocalset.items(tmp_path)) == ["f2_arpeggios_belt_a.wav",
                                                                            "m3_scales_vibrato_e.wav"]
+
+
+# ------------------------------------------------------------------------------------------- the gates --
+def test_a_clip_that_ends_loud_and_begins_quiet_has_no_dropout_but_a_hole_in_the_middle_does():
+    # the level "20 ms before" was a circular shift: the loud end of a clip came round to its quiet start, and a
+    # faithful copy of 3 of 71 real takes failed the glitch gate at its first sample
+    from helix_lm.music.effects import detect_glitches
+
+    t = torch.arange(SR) / SR
+    note = 0.3 * torch.sin(2 * torch.pi * 220 * t)
+    clip = torch.cat([torch.zeros(SR // 5), note])
+    assert detect_glitches(clip, SR)["dropouts"].numel() == 0
+    holed = torch.cat([note[: SR // 2], torch.zeros(SR // 10), note[: SR // 2]])
+    assert detect_glitches(holed, SR)["dropouts"].numel() > 0
+
+
+def test_a_click_the_take_has_at_the_same_moment_is_not_held_against_the_output():
+    from helix_lm.music.artifacts import clicks_of_its_own
+    from helix_lm.music.effects import detect_glitches
+
+    g = torch.Generator().manual_seed(0)
+    t = torch.arange(SR) / SR
+    take = 0.2 * torch.sin(2 * torch.pi * 180 * t) + 0.01 * torch.randn(SR, generator=g)
+    take[12000] += 0.4  # a sharp transient of the performance itself
+    copy = take.clone()
+    found = detect_glitches(copy, SR)
+    assert found["clicks"].numel() and not found["ok"]
+    kept = clicks_of_its_own(found, copy, take, SR)
+    assert kept["clicks"].numel() == 0 and kept["ok"] and kept["the_takes_own"] == found["clicks"].numel()
+    smooth = take.clone()
+    smooth[12000] -= 0.4  # the take without it: the output's click is its own
+    assert clicks_of_its_own(found, copy, smooth, SR)["clicks"].numel() == found["clicks"].numel()

@@ -1466,6 +1466,22 @@ would have cost the run something.
   frames in a hundred got another unit than the same sound gets in a conversion that never turned it on. They
   are computed in full float32 now.
 
+**The tracker and the gates.**
+
+* Where two readings of the pitch cost the same, the tracker's path could take one in one frame and the other
+  in the next: an octave jump that the cheapest path never makes. It now follows its back-pointers.
+* The glitch gate compared each moment with the level 20 ms before it by a circular shift, so the loud end of
+  a clip came round to its quiet start and read as a dropout. With the band-limited reading, a faithful copy
+  of three of 71 real takes began a little quieter than the line and failed. The shift no longer wraps. A
+  click of the output that the take has as steeply within 2 ms is the take's own (an inhaled note did this)
+  and is not held against the output. On the 71 takes, a faithful copy now passes every gate.
+* The buzz gate left out every frame above 500 Hz (its margin grew with the pitch), so a buzzing output on a
+  woman's take was never measured. On the 71 takes it now measures all of them (66 before), finds a planted
+  1 dB frame pattern in 57 (32 before) and a 3 dB one in all, and reads a faithful copy at 7 dB at most,
+  under its line of 8. The coherence gate counted the change from one held note to the next as
+  flicker. The robotic gate read the curve the sound was asked to follow, the same in every try, and not the
+  sound.
+
 **The teacher.**
 
 * On a GPU the converter's ear (Whisper's log-mel) ran in half precision. A silent row gave minus infinity, the

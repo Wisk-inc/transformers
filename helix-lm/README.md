@@ -271,7 +271,8 @@ and fallbacks (`docs/TRISTREAM.md` section 12):
   its own voice prompt, which teaches copying; on a GPU the teacher's ear ran in half precision and a silent
   row ended the stage; the run's first pull from the Hub, and a pull of the teacher's pairs, ended or redid
   work on one cut download; the setup stage could replace the machine's torch while installing the song
-  separator; and a stopped cell stopped reading the program before it had pushed. Each has a test;
+  separator; a stopped cell stopped reading the program before it had pushed; and the glitch gate took the loud
+  end of a clip for a dropout at its quiet start. Each has a test;
 * **2.8.0**: TriStream on the hard kinds of singing, and between voices that are far apart
   ([docs/TRISTREAM.md](docs/TRISTREAM.md) section 18). The slips were looked for on real takes of belting,
   vibrato, trills and fast runs, and at the end the whole program was run on the CPU with the published

@@ -518,6 +518,30 @@ def as_bad(name: str, mine: dict, theirs: dict | None) -> bool:
     return False
 
 
+def clicks_of_its_own(glitches: dict, pred: torch.Tensor, ref: torch.Tensor, sample_rate: int) -> dict:
+    """``glitches`` (:func:`detect_glitches` of ``pred``) without the clicks the reference has too: a jump of the
+    output with a jump at least four fifths as steep, for its level, in ``ref`` within 2 ms is the performance's
+    own transient (an inhaled note, a hard consonant), not something the output added. The detector is not told
+    about the reference, and a take can sit just under its line where a faithful copy sits just over it: one of
+    71 real takes did so (2.8.1)."""
+    clicks = glitches.get("clicks")
+    n = min(pred.numel(), ref.numel()) - 1
+    if clicks is None or not clicks.numel() or n < 1:
+        return glitches
+    mine, theirs = pred.flatten().float(), ref.flatten().float().to(pred.device)
+    jump = lambda x: (x[1 : n + 1] - x[:n]).abs() / x[: n + 1].pow(2).mean().sqrt().clamp(min=1e-6)  # noqa: E731
+    reach = max(1, int(0.002 * sample_rate))
+    near = F.max_pool1d(jump(theirs)[None, None], 2 * reach + 1, 1, reach)[0, 0]
+    steep = jump(mine)
+    inside = clicks.clamp(max=n - 1)
+    kept = clicks[(clicks >= n) | (near[inside] < 0.8 * steep[inside])]
+    if kept.numel() == clicks.numel():
+        return glitches
+    ok = (kept.numel() == 0 and glitches["dropouts"].numel() == 0 and glitches["clipped_fraction"] < 1e-4
+          and abs(glitches["dc_offset"]) < 0.02)  # fmt: skip
+    return {**glitches, "clicks": kept, "ok": ok, "the_takes_own": int(clicks.numel() - kept.numel())}
+
+
 def artifact_report(
     pred: torch.Tensor,
     sample_rate: int,
@@ -545,6 +569,7 @@ def artifact_report(
         report["pre_echo"] = pre_echo_score(pred, ref, sample_rate)
         if sample_rate >= 44100:
             report["air"] = air_report(pred, ref, sample_rate)
+        report["glitches"] = clicks_of_its_own(report["glitches"], pred, ref, sample_rate)
         theirs = ref_report
         if theirs is None:
             theirs = own_report(ref, sample_rate, f0_hz, frame_rate, f0_fine, fine_rate)

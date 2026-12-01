@@ -502,8 +502,11 @@ def detect_glitches(x: torch.Tensor, sample_rate: int) -> dict:
     clicks = ((diff > 6 * local) & (diff > 0.05) & (diff > 2.5 * neighbour)).nonzero().flatten()
     env = rms_envelope(x, sample_rate, 5.0)
     quiet = env < 1e-4
-    loud_before = torch.roll(env, int(0.02 * sample_rate)) > 0.02
-    dropouts = (quiet & loud_before).nonzero().flatten()
+    # the level 20 ms before each point, and nothing before the start: a circular shift put the end of the clip
+    # there, and a clip that ends loud and begins quiet had a "dropout" at its first sample (2.8.1)
+    lag = int(0.02 * sample_rate)
+    earlier = F.pad(env[..., :-lag], (lag, 0)) if 0 < lag < env.shape[-1] else torch.zeros_like(env)
+    dropouts = (quiet & (earlier > 0.02)).nonzero().flatten()
     clipped = (x.abs() >= 0.999).float().mean().item()
     dc = x.mean().item()
     return {"clicks": clicks, "dropouts": dropouts, "clipped_fraction": clipped, "dc_offset": dc,
