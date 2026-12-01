@@ -156,6 +156,10 @@ def test_the_rehearsal_hears_a_second_voice_under_the_lead(tmp_path, monkeypatch
     code, text = run_check(tmp_path, monkeypatch, "--backend", "pretrained", "--backing-prob", "0.000001")
     assert code == 0, text[-3000:]
     assert "the first lesson with a second voice under the lead" in text
+    # 2.9: and the lessons of a produced lead (pitch correction, colour, a double, space) and of a voice that is
+    # itself pitch-corrected, each at a share the card's run may not draw in its first steps either
+    assert "the first lesson on a produced vocal" in text
+    assert "the first lesson in a pitch-corrected voice" in text
 
 
 def test_the_rehearsal_fails_when_training_did_not_go_on_from_its_checkpoint(tmp_path, monkeypatch):

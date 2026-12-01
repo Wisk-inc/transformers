@@ -1,7 +1,7 @@
 # TriStream-V2-SVS: one cell, plain Python. Runs in Jupyter, in molab, or as "python tristream_molab_cell.py" on
 # a rented GPU (written for one B300 with 24 CPU cores). Paste your Hugging Face token below and run it.
 #
-# What it does, in order: stops any earlier run, installs helix-lm 2.8.1, pulls the latest checkpoints from the
+# What it does, in order: stops any earlier run, installs helix-lm 2.9.0, pulls the latest checkpoints from the
 # private repo, then checks the machine before anything long starts: the GPU does the work (a bf16 step, the
 # transforms, the batch augmentation, the pitch tracker), the pretrained parts are fetched and run, the disk has
 # room, the token reads the speech data and writes to the repo, the download sites answer, and every stage
@@ -17,6 +17,12 @@
 # voice and consonants, the worst quarter is dropped, and the singing model learns conversion from the rest as
 # well as from recordings. The pairs go to the private repo as they are made, so a later session on another
 # machine does not make them again. If the converter cannot be fetched the run goes on without it.
+#
+# New in 2.9, for produced songs (dancehall, trap): about a third of the conversion clips are heard as a
+# produced lead (hard pitch correction, compression, saturation, a telephone band, a double, delays and throws,
+# a plate or a hall) while the model is still asked for the dry voice, and one clip in ten is sung
+# pitch-corrected, so a snap is something the model has sung. Nothing to set: the shares are --fx-share and
+# --tuned-share.
 #
 # While it trains: a checkpoint every 20 minutes and a backup of an earlier one, both pushed to the Hub in the
 # background and checked there; the averaged model is scored on singers it is not taught, the best is kept as
@@ -38,7 +44,7 @@ BACKEND = "pretrained"                      # "pretrained": published vocoder an
 TEACHER = True                              # True: about a twentieth of the hours (half an hour to two) go to making
                                             # pairs of one take in two voices with a published converter first
                                             # (with BACKEND = "pretrained"; with "own" those hours go to training)
-HELIX = "2.8.1"
+HELIX = "2.9.0"
 
 import os
 import signal

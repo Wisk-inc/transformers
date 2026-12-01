@@ -265,6 +265,20 @@ and fallbacks (`docs/TRISTREAM.md` section 12):
   singing-only evaluation; round three (section 14): a sustain-aware alignment prior for melismas, a codebook
   register audit with high-register oversampling, rooms and EQ on every training input against dry targets,
   a per-frame formant curve with a pop detector, and a two-block look-ahead switched on before drops;
+* **2.9.0**: TriStream on a produced lead ([docs/TRISTREAM.md](docs/TRISTREAM.md) section 19). A vocal stem from
+  a dancehall or trap song keeps its chain after separation: hard pitch correction, delay throws, a plate, a
+  double, saturation, a telephone EQ, heavy compression. A conversion now measures that chain, takes off what
+  misleads the pitch and the words (the echo's repeats, the reverb's tail, what compression lifted between the
+  lines), tracks a telephone line with its fundamental made again, and asks the model for the melody a singer
+  would sing: the corrector's snaps become glides, so the new voice does not inherit the old corrector's jitter.
+  Then it puts the chain back on the new voice: the corrector in the key the melody was moved to, the colour, the
+  delay, a long reverb by its measure (`fx="keep"`, the default; `"dry"` leaves the new voice dry; `"off"` is
+  2.8). In training, about a third of the conversion clips are heard through such a chain and one in ten is sung
+  pitch-corrected. Measured on 85 real takes: no natural take read as pitch-corrected, 73 % of 0 ms corrections
+  found; constant delays found on 17 to 22 of 22 takes each, 2 false echoes; under a hard telephone band the
+  tracker's frames off by 50 cents went from 35 % to 5 %. Joins between chunks, repairs and the ducked band hold
+  their level now (a dip of 8.1 dB at worst is 4.1, one of 3.2 dB is 0.06). No real dancehall stems were in the
+  tests, and nothing ran on a GPU;
 * **2.8.1**: fixes from seven reviews of 2.8.0 before its first paid run ([docs/TRISTREAM.md](docs/TRISTREAM.md)
   section 18.8). The ones that mattered most: files at 44.1 or 48 kHz (every VocalSet take) were resampled with
   their top octave folded back as noise; clips kept from an older pitch tracker kept its pitch; a clip could be

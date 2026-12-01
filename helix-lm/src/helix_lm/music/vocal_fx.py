@@ -26,14 +26,43 @@ has sung before.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 
 import torch
 
+from .analysis import scale_pitch_classes
+from .fx_color import COLOR_DRAWS, apply_color, color_batch, quiet_between_lines, restore_fundamental
+from .fx_color import detect_color as measure_color
 from .fx_doubling import DRAWS as DOUBLING_DRAWS
 from .fx_doubling import apply_doubling, doubling_batch
+from .fx_space import (
+    SPACE_DRAWS,
+    apply_echo,
+    apply_reverb,
+    detect_echo,
+    detect_reverb,
+    remove_echo,
+    remove_reverb,
+    space_batch,
+)
+from .fx_tuning import clean_snaps, detect_tuning, hard_tune, hard_tune_batch, natural_f0
 
 FAMILIES = ("tuning", "echo", "reverb", "doubling", "color")
+#: the frame rate snaps are read at: at 25 frames a second a 0 ms snap reads as 30 ms and a third fewer
+#: hard-tuned vocals are found (53 % against 73 % on hard-tuned VocalSet takes)
+DETECT_RATE = 93.75
+#: a reverb shorter than this is a room, not a produced plate or hall: :func:`helix_lm.music.effects.match_reverb`
+#: measures and puts back rooms as it did before 2.9
+LONG_REVERB = 0.8
+#: the colour flags that count as found (:func:`helix_lm.music.fx_color.detect_color` measures every vocal)
+COLOR_FLAGS = ("saturated", "high_pass", "low_pass", "compressed", "floor_lifted")
+#: how many columns of a draw each family reads in :func:`production_batch`, and where they start
+TUNE_DRAWS = 6
+_COLOR = 1 + TUNE_DRAWS
+_SPACE = _COLOR + COLOR_DRAWS
+_DOUBLE = _SPACE + SPACE_DRAWS
+PRODUCTION_DRAWS = _DOUBLE + DOUBLING_DRAWS
 
 
 @dataclass
@@ -59,45 +88,92 @@ class FxProfile:
         parts = []
         if self.tuning:
             t = self.tuning
-            parts.append(f"pitch correction ({t.get('share', 0):.0%} of the sung frames on a grid, snaps in "
-                         f"{t.get('speed_ms', 0):.0f} ms)")  # fmt: skip
+            key = t.get("key")
+            where = f"to {NOTE_NAMES[key[0]]} {key[1]}" if key else "to every semitone"
+            parts.append(f"pitch correction {where} ({t.get('on_grid', 0):.0%} of the sung frames held on its "
+                         f"notes, steps in {t.get('snap_ms', 0):.0f} ms)")  # fmt: skip
         if self.echo:
             e = self.echo
-            parts.append(f"{'delay throws' if e.get('throws') else 'echo'} ({1000 * e.get('delay_s', 0):.0f} ms, "
-                         f"feedback {e.get('feedback', 0):.2f})")  # fmt: skip
+            kind = {"throw": "delay throws", "slapback": "a slapback"}.get(e.get("kind", ""), "a delay")
+            note = f", a {e['note']} note" if e.get("note") else ""
+            parts.append(f"{kind} ({e.get('delay_ms', 0):.0f} ms{note}, feedback {e.get('feedback', 0):.2f})")
         if self.reverb:
-            parts.append(f"reverb ({self.reverb.get('t60', 0):.1f} s)")
+            parts.append(f"a long reverb ({self.reverb.get('t60', 0):.1f} s)")
         if self.doubling:
-            parts.append(f"chorus or double ({self.doubling.get('detune_cents', 0):.0f} cents)")
+            parts.append("a chorus or a double")
         if self.color:
             c = self.color
-            bits = [k for k in ("saturation", "band", "compression") if c.get(k)]
+            bits = []
+            if c.get("saturated"):
+                bits.append(f"saturation (about {c.get('drive_db', 0):.0f} dB of drive)")
+            if c.get("telephone"):
+                bits.append("a telephone band")
+            elif c.get("low_pass") or c.get("high_pass"):
+                bits.append("a band limit")
+            if c.get("compressed") or c.get("floor_lifted"):
+                bits.append("heavy compression")
             parts.append(" and ".join(bits) if bits else "colour")
         return "production on the lead: " + "; ".join(parts)
 
 
-# ------------------------------------------------------------------------------------------- analysis --
-def analyze_fx(vocal: torch.Tensor, sample_rate: int, f0_hz: torch.Tensor | None = None, frame_rate: float = 25.0,
-               tempo: float | None = None) -> FxProfile:  # fmt: skip
-    """The production on ``vocal (N,)``: every family's detector, each one free to find nothing. ``f0_hz`` is the
-    vocal's pitch at ``frame_rate`` when the caller has it (it is tracked here otherwise). A detector that fails
-    is said in ``notes`` and counts as nothing found: the conversion goes on as it would have without it."""
-    from ..audio.singing import estimate_f0
+NOTE_NAMES = ("C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B")
 
-    vocal = vocal.flatten().float()
+
+def retune_speed(snap_ms: float, frame_rate: float) -> float:
+    """The retune speed (ms, as a corrector is set) that steps between notes in ``snap_ms`` as a tracker at
+    ``frame_rate`` reads it (:func:`helix_lm.music.fx_tuning.tuning_evidence`). The tracker's window smears a step:
+    on hard-tuned VocalSet takes at 93.75 frames a second, speeds of 0, 10, 25, 50 and 100 ms read as 10, 16, 21,
+    32 and 57 ms (medians of 15 takes). At 25 frames a second a 0 ms snap reads as about 30 ms."""
+    floor = 10.0 if frame_rate >= 50 else 30.0
+    if not math.isfinite(snap_ms):
+        return 0.0
+    return float(min(100.0, max(0.0, 2.2 * (snap_ms - floor))))
+
+
+# ------------------------------------------------------------------------------------------- analysis --
+def _on_cpu(x: torch.Tensor) -> torch.Tensor:
+    return x.detach().flatten().float().cpu()
+
+
+def analyze_fx(vocal: torch.Tensor, sample_rate: int, f0_hz: torch.Tensor | None = None,
+               frame_rate: float = DETECT_RATE, tempo: float | None = None) -> FxProfile:  # fmt: skip
+    """The production on ``vocal (N,)``: every family's detector, each one free to find nothing. ``f0_hz`` is the
+    vocal's pitch at ``frame_rate`` when the caller has it at 50 frames a second or more (it is tracked here at
+    :data:`DETECT_RATE` otherwise). A reverb under :data:`LONG_REVERB` is a room, left to
+    :func:`helix_lm.music.effects.match_reverb` as before. A detector that fails is said in ``notes`` and counts
+    as nothing found: the conversion goes on as it would have without it. Runs on the CPU."""
+    from .inputs import pitch_track
+
+    vocal = _on_cpu(vocal)
     profile = FxProfile(tempo=tempo)
-    if vocal.numel() < sample_rate // 2:
+    if vocal.numel() < sample_rate // 2 or float(vocal.abs().max()) <= 0:
         return profile
-    if f0_hz is None:
-        f0_hz = estimate_f0(vocal[None], sample_rate, frame_rate=frame_rate)[0]
+    if f0_hz is None or frame_rate < 50:
+        f0_hz, frame_rate = pitch_track(vocal[None], sample_rate, DETECT_RATE)[0][0], DETECT_RATE
+    f0_hz = _on_cpu(f0_hz)
+
+    def tuning():
+        found = detect_tuning(f0_hz, frame_rate)
+        if found:
+            found["speed_ms"] = retune_speed(found["snap_ms"], frame_rate)
+        return found
+
+    def reverb():
+        found = detect_reverb(vocal, sample_rate)
+        return found if found and found["t60"] >= LONG_REVERB else None
+
+    def color():
+        found = measure_color(vocal, sample_rate)
+        return found if any(found.get(k) for k in COLOR_FLAGS) else None
+
     for name, run in (
-        ("tuning", lambda: detect_tuning(f0_hz, frame_rate)),
+        ("tuning", tuning),
         ("echo", lambda: detect_echo(vocal, sample_rate, tempo)),
-        ("reverb", lambda: detect_reverb(vocal, sample_rate)),
+        ("reverb", reverb),
         # no detector for a chorus or a double: a dry voice's own harmonics beat about as much as a realistic
         # copy makes them, so one would be found on dry voices and missed on doubled ones (fx_doubling). The model
         # is taught to hear through them instead, and a stereo double is mostly taken off by the lead split
-        ("color", lambda: detect_color(vocal, sample_rate)),
+        ("color", color),
     ):
         try:
             setattr(profile, name, run() or None)
@@ -108,14 +184,14 @@ def analyze_fx(vocal: torch.Tensor, sample_rate: int, f0_hz: torch.Tensor | None
 
 def clean_for_analysis(vocal: torch.Tensor, sample_rate: int, profile: FxProfile) -> tuple[torch.Tensor, list[str]]:
     """``vocal`` with what can be taken off before the pitch and the words are read: the repeats of an echo, the
-    late tail of a reverb, a static double, and the breaths, clicks and bleed that compression lifted between the
-    lines. What cannot be taken off (a modulated chorus, saturation, a telephone EQ) is left for the model, which
-    was taught to hear through it. Returns the cleaner vocal and what was done."""
+    late tail of a reverb, and the breaths, clicks and bleed that compression lifted between the lines. What
+    cannot be taken off (a chorus, saturation, a telephone EQ) is left for the model, which was taught to hear
+    through it. Returns the cleaner vocal (on the device it came on) and what was done."""
     done = []
-    out = vocal.flatten().float()
-    for name, step in (
-        ("echo", lambda x: remove_echo(x, sample_rate, profile.echo)),
-        ("reverb", lambda x: remove_reverb(x, sample_rate, profile.reverb)),
+    out = _on_cpu(vocal)
+    for name, step, said in (
+        ("echo", lambda x: remove_echo(x, sample_rate, profile.echo), "the echo's repeats taken off"),
+        ("reverb", lambda x: remove_reverb(x, sample_rate, profile.reverb), "the reverb's late tail lowered"),
     ):
         if getattr(profile, name):
             try:
@@ -125,49 +201,74 @@ def clean_for_analysis(vocal: torch.Tensor, sample_rate: int, profile: FxProfile
                 continue
             if cleaned is not None and cleaned.shape == out.shape and bool(torch.isfinite(cleaned).all()):
                 out = cleaned
-                done.append(f"{name} taken off")
-    if profile.color and profile.color.get("compression"):
+                done.append(said)
+    color = profile.color or {}
+    if color.get("compressed") or color.get("floor_lifted"):
         try:
             out = quiet_between_lines(out, sample_rate)
             done.append("breaths, clicks and bleed lifted by compression lowered between the lines")
         except Exception as error:
             profile.notes.append(f"between the lines: not done ({type(error).__name__})")
-    return out, done
+    return out.to(vocal.device), done
+
+
+def for_the_tracker(vocal: torch.Tensor, sample_rate: int, profile: FxProfile) -> torch.Tensor:
+    """What the pitch tracker reads: ``vocal`` itself, or, when a telephone high-pass took the voice's fundamental
+    away, the vocal with a fundamental made from its own harmonics added back
+    (:func:`helix_lm.music.fx_color.restore_fundamental`). Only for the tracker: the words and the sound are
+    read from the vocal as it is."""
+    color = profile.color or {}
+    if not color.get("high_pass") or float(color.get("low_hz") or 0.0) <= 0:
+        return vocal
+    try:
+        restored = restore_fundamental(_on_cpu(vocal), sample_rate, float(color["low_hz"]))
+    except Exception as error:
+        profile.notes.append(f"fundamental: not restored for the tracker ({type(error).__name__})")
+        return vocal
+    return restored.to(vocal.device) if bool(torch.isfinite(restored).all()) else vocal
 
 
 def melody_for_model(f0_hz: torch.Tensor, frame_rate: float, profile: FxProfile) -> torch.Tensor:
-    """The melody the model is asked to sing. From a pitch-corrected vocal, the notes are kept and each snap
-    becomes a glide as a singer makes it (:func:`natural_f0`): the model sings the line, not the first singer's
-    corrector, and the correction goes back on afterwards when it is kept (:func:`reapply_fx`)."""
+    """The melody the model is asked to sing. From a pitch-corrected vocal the tracker's jitter is taken off the
+    held notes first (:func:`clean_snaps`), then the notes are kept and each snap becomes a glide as a singer makes
+    it (:func:`natural_f0`): the model sings the line, not the first singer's corrector, and the correction goes
+    back on afterwards when it is kept (:func:`reapply_fx`)."""
     if not profile.tuning:
         return f0_hz
-    return natural_f0(f0_hz, frame_rate, profile.tuning)
+    return natural_f0(clean_snaps(f0_hz, frame_rate, profile.tuning), frame_rate, profile.tuning)
 
 
 def reapply_fx(converted: torch.Tensor, sample_rate: int, profile: FxProfile, semitones: float = 0.0,
-               frame_rate: float = 25.0) -> tuple[torch.Tensor, list[str]]:  # fmt: skip
-    """The production of the original lead on the converted (dry) vocal, in the order a vocal chain has it:
-    pitch correction, colour (band limits, saturation, compression), chorus or double, echo. The reverb is put
-    back by the caller (:func:`helix_lm.music.effects.match_reverb`, which measures the room per band).
-    ``semitones`` is how far the melody was moved for the new voice: the corrector's scale moves with it."""
-    from ..audio.singing import estimate_f0
+               frame_rate: float = DETECT_RATE) -> tuple[torch.Tensor, list[str]]:  # fmt: skip
+    """The production of the original lead on the converted (dry) vocal, in the order a vocal chain has it: pitch
+    correction, colour (compression, saturation, band limits), chorus or double, echo, a long reverb. Returns the
+    vocal (on the device it came on) and the families put back; a room shorter than :data:`LONG_REVERB` is left to
+    the caller (:func:`helix_lm.music.effects.match_reverb`). ``semitones`` is how far the melody was moved for
+    the new voice: the corrector's key moves with it, and its grid by what is not a whole semitone. The pitch of
+    the new voice is tracked at ``frame_rate`` for the corrector."""
+    from .inputs import pitch_track
 
-    out = converted.flatten().float()
+    out = _on_cpu(converted)
     done = []
-    if profile.tuning:
-        tuning = dict(profile.tuning)
-        if tuning.get("scale") is not None and semitones:
-            tuning["scale"] = sorted({(int(p) + round(semitones)) % 12 for p in tuning["scale"]})
-        f0 = estimate_f0(out[None], sample_rate, frame_rate=frame_rate)[0]
-        out = hard_tune(out, sample_rate, f0, frame_rate, scale=tuning.get("scale"),
-                        speed_ms=float(tuning.get("speed_ms", 0.0)),
-                        reference_hz=float(tuning.get("reference_hz", 440.0)),
-                        amount=float(tuning.get("amount", 1.0)))  # fmt: skip
-        done.append("pitch correction put back")
+
+    def tune(x):
+        t = profile.tuning
+        whole = round(semitones)
+        scale = None  # no key found: every semitone, which keeps each note the natural melody sang
+        if t.get("key"):
+            tonic, mode = t["key"]
+            scale = sorted({(p + whole) % 12 for p in scale_pitch_classes(int(tonic), str(mode))})
+        reference = float(t.get("reference_hz", 440.0)) * 2 ** ((semitones - whole) / 12)
+        f0 = pitch_track(x[None], sample_rate, frame_rate)[0][0]
+        return hard_tune(x, sample_rate, f0, frame_rate, scale=scale, speed_ms=float(t.get("speed_ms", 0.0)),
+                         reference_hz=reference)  # fmt: skip
+
     for name, step in (
+        ("tuning", tune),
         ("color", lambda x: apply_color(x, sample_rate, profile.color)),
         ("doubling", lambda x: apply_doubling(x, sample_rate, profile.doubling)),
         ("echo", lambda x: apply_echo(x, sample_rate, profile.echo)),
+        ("reverb", lambda x: apply_reverb(x, sample_rate, profile.reverb)),
     ):
         if getattr(profile, name):
             try:
@@ -177,8 +278,8 @@ def reapply_fx(converted: torch.Tensor, sample_rate: int, profile: FxProfile, se
                 continue
             if made is not None and made.shape == out.shape and bool(torch.isfinite(made).all()):
                 out = made
-                done.append(f"{name} put back")
-    return out, done
+                done.append(name)
+    return out.to(converted.device), done
 
 
 # ------------------------------------------------------------------------------------------- training --
@@ -186,9 +287,12 @@ def production_batch(waves: torch.Tensor, sample_rate: int, prob: float = 0.35,
                      generator: torch.Generator | None = None, frame_rate: float = 93.75,
                      return_chosen: bool = False):  # fmt: skip
     """What a model hears of a produced vocal, for a training batch ``waves (B, N)`` on its own device: each clip,
-    with probability ``prob``, goes through a random chain of pitch correction, colour, chorus or double, echo
-    and delay throws, and a hall or a plate, in the order a vocal chain has them. The target of the lesson stays
-    the dry clip. With ``return_chosen``, ``(waves, chosen (B,) bool)``."""
+    with probability ``prob``, goes through a random chain in the order a vocal chain has it: pitch correction
+    (45 %), colour (:func:`helix_lm.music.fx_color.color_batch`: heavy compression with the leftovers it lifts,
+    saturation, a telephone band), a chorus or a double (35 %), and space
+    (:func:`helix_lm.music.fx_space.space_batch`: slapback, tempo delays, ping-pong, throws; a plate or a hall).
+    The target of the lesson stays the dry clip. ``frame_rate`` is the rate the corrector tracks the pitch at.
+    With ``return_chosen``, ``(waves, chosen (B,) bool)``."""
     with torch.no_grad():
         waves = waves.float()
         b = waves.shape[0]
@@ -197,16 +301,17 @@ def production_batch(waves: torch.Tensor, sample_rate: int, prob: float = 0.35,
             return (waves, chosen) if return_chosen else waves
         rows = chosen.nonzero().flatten()
         part = waves[rows]
-        draw = torch.rand(rows.numel(), 61 + DOUBLING_DRAWS, generator=generator).to(waves.device)
-        from .inputs import pitch_track
+        draw = torch.rand(rows.numel(), PRODUCTION_DRAWS, generator=generator).to(waves.device)
+        tune = (draw[:, 0] < 0.45).nonzero().flatten()
+        if tune.numel():
+            from .inputs import pitch_track
 
-        tune = draw[:, 0] < 0.45
-        if bool(tune.any()):
-            f0 = pitch_track(part, sample_rate, frame_rate)[0]
-            part = torch.where(tune[:, None], hard_tune_batch(part, sample_rate, f0, frame_rate, draw[:, 1:9]), part)
-        part = color_batch(part, sample_rate, draw[:, 9:25])
-        part = doubling_batch(part, sample_rate, draw[:, 61 : 61 + DOUBLING_DRAWS], prob=0.35)
-        part = space_batch(part, sample_rate, draw[:, 37:61])
+            f0 = pitch_track(part[tune], sample_rate, frame_rate)[0]
+            part[tune] = hard_tune_batch(part[tune], sample_rate, f0, frame_rate, draw[tune, 1:_COLOR])
+        part = color_batch(part, sample_rate, draw[:, _COLOR:_SPACE])
+        part = doubling_batch(part, sample_rate, draw[:, _DOUBLE:PRODUCTION_DRAWS], prob=0.35)
+        part = space_batch(part, sample_rate, draw[:, _SPACE:_DOUBLE])
+        part = torch.nan_to_num(part, nan=0.0, posinf=0.0, neginf=0.0)
         peak = part.abs().amax(-1, keepdim=True)
         part = torch.where(peak > 0.95, part / peak.clamp(min=1e-9) * 0.95, part)
         out = waves.clone()
@@ -229,84 +334,51 @@ def tuned_batch(waves: torch.Tensor, sample_rate: int, prob: float = 0.1,
         from .inputs import pitch_track
 
         rows = chosen.nonzero().flatten()
-        draw = torch.rand(rows.numel(), 8, generator=generator).to(waves.device)
+        draw = torch.rand(rows.numel(), TUNE_DRAWS, generator=generator).to(waves.device)
         f0 = pitch_track(waves[rows], sample_rate, frame_rate)[0]
+        tuned = hard_tune_batch(waves[rows], sample_rate, f0, frame_rate, draw)
         out = waves.clone()
-        out[rows] = hard_tune_batch(waves[rows], sample_rate, f0, frame_rate, draw).to(out.dtype)
+        out[rows] = torch.where(torch.isfinite(tuned), tuned, waves[rows]).to(out.dtype)
         return out
 
 
-# ------------------------------------------------------------------------------------- the families --
-# Each family below: detect_<fx> (settings, or None), remove_<fx> (before analysis, where it helps), apply_<fx>
-# (back on the converted voice) and <fx>_batch (for training).
-
-
-def detect_tuning(f0_hz: torch.Tensor, frame_rate: float) -> dict | None:
-    return None
-
-
-def hard_tune(wave: torch.Tensor, sample_rate: int, f0_hz: torch.Tensor, frame_rate: float,
-              scale: list[int] | None = None, speed_ms: float = 0.0, reference_hz: float = 440.0,
-              amount: float = 1.0) -> torch.Tensor:  # fmt: skip
-    return wave
-
-
-def hard_tune_batch(waves: torch.Tensor, sample_rate: int, f0_hz: torch.Tensor, frame_rate: float,
-                    draw: torch.Tensor) -> torch.Tensor:  # fmt: skip
-    return waves
-
-
-def natural_f0(f0_hz: torch.Tensor, frame_rate: float, tuning: dict) -> torch.Tensor:
-    return f0_hz
-
-
-def detect_echo(vocal: torch.Tensor, sample_rate: int, tempo: float | None = None) -> dict | None:
-    return None
-
-
-def remove_echo(vocal: torch.Tensor, sample_rate: int, params: dict) -> torch.Tensor:
-    return vocal
-
-
-def apply_echo(vocal: torch.Tensor, sample_rate: int, params: dict) -> torch.Tensor:
-    return vocal
-
-
-def detect_reverb(vocal: torch.Tensor, sample_rate: int) -> dict | None:
-    return None
-
-
-def remove_reverb(vocal: torch.Tensor, sample_rate: int, params: dict) -> torch.Tensor:
-    return vocal
-
-
-def space_batch(waves: torch.Tensor, sample_rate: int, draw: torch.Tensor) -> torch.Tensor:
-    return waves
-
-
-def detect_color(vocal: torch.Tensor, sample_rate: int) -> dict | None:
-    return None
-
-
-def apply_color(vocal: torch.Tensor, sample_rate: int, params: dict) -> torch.Tensor:
-    return vocal
-
-
-def quiet_between_lines(vocal: torch.Tensor, sample_rate: int) -> torch.Tensor:
-    return vocal
-
-
-def color_batch(waves: torch.Tensor, sample_rate: int, draw: torch.Tensor) -> torch.Tensor:
-    return waves
+def detect_color(vocal: torch.Tensor, sample_rate: int, f0: torch.Tensor | None = None) -> dict | None:
+    """:func:`helix_lm.music.fx_color.detect_color`, or None when none of its flags is up."""
+    found = measure_color(vocal, sample_rate, f0)
+    return found if any(found.get(k) for k in COLOR_FLAGS) else None
 
 
 __all__ = [
+    "COLOR_FLAGS",
+    "DETECT_RATE",
     "FAMILIES",
+    "LONG_REVERB",
+    "PRODUCTION_DRAWS",
     "FxProfile",
     "analyze_fx",
+    "apply_color",
+    "apply_doubling",
+    "apply_echo",
+    "apply_reverb",
     "clean_for_analysis",
+    "clean_snaps",
+    "color_batch",
+    "detect_color",
+    "detect_echo",
+    "detect_reverb",
+    "detect_tuning",
+    "doubling_batch",
+    "for_the_tracker",
+    "hard_tune",
+    "hard_tune_batch",
     "melody_for_model",
+    "natural_f0",
     "production_batch",
+    "quiet_between_lines",
     "reapply_fx",
+    "remove_echo",
+    "remove_reverb",
+    "retune_speed",
+    "space_batch",
     "tuned_batch",
 ]

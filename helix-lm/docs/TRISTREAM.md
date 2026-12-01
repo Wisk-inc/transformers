@@ -1539,3 +1539,216 @@ clip asked for are the same singer, and the noise stream has to describe what is
 Not tested, as before: anything on a GPU. The paths that only a GPU takes were run on the CPU with stand-ins:
 half precision by casts, out-of-memory errors raised by hand once in each place that catches them, and the
 waits on the card counted.
+
+## 19. A produced lead: pitch correction, delay, reverb, doubles, colour (2.9)
+
+A vocal stem taken out of a dancehall or trap song is not a dry voice. The producer put a chain on it, and
+separation keeps the chain on the lead: a pitch corrector set to snap, delay throws on the last word of a
+line, a plate or a hall, a double or a chorus, saturation, a telephone EQ, and compression that takes 10 to
+20 dB off the peaks. 2.8 converted all of it as if it were the voice. The tracker read the repeats as notes,
+the content model read the tails as words, and the model was asked to sing the first singer's snaps, jitter
+and all.
+
+2.9 measures the chain, takes off what can be taken off before the pitch and the words are read, gives the
+model the melody a singer would sing, converts a dry voice, and puts the production back on it. Five lines of
+work measured one family each on real takes (VocalSet: 71 sung, 14 spoken) with the effect put on at known
+settings, so the clean take is the truth. A sixth measured the joins. No real dancehall stems are in the
+tests: every effect here is synthetic.
+
+### 19.1 What a conversion does now
+
+`swap_voice(..., fx="keep")` (the default, `helix music swap --fx keep`):
+
+1. `vocal_fx.analyze_fx` measures the lead: pitch correction (at 93.75 frames a second), echo and delay
+   (timed to the song's tempo when it is known), a long reverb, and colour;
+2. `clean_for_analysis` takes the echo's repeats off, lowers the reverb's late tail, and turns down what
+   compression lifted between the lines (breaths, clicks, bleed);
+3. the pitch is tracked on that, with the fundamental made again where a telephone EQ took it
+   (`for_the_tracker`), and `melody_for_model` turns the snaps into glides;
+4. the model sings it in the new voice, dry;
+5. `reapply_fx` puts the chain back in a vocal chain's order: the corrector (in the key the melody was
+   moved to), the colour, the delay, the long reverb. A short room is put back by `match_reverb` as before.
+
+`fx="dry"` stops after step 4: the new voice comes back with no production and no room. `fx="off"` is 2.8.
+
+### 19.2 Hard pitch correction (`fx_tuning`)
+
+**Finding it.** A hard-tuned voice sits on a grid: most voiced frames on held notes, each note flat to the
+tracker's own noise, every note's centre on the grid to a few cents, steps in a few tens of ms. A singer's
+notes wander 5 to 20 cents and sit 10 to 20 cents off the grid from note to note. Two steps at least are
+needed: one held note is on some grid whatever it is.
+
+| | found |
+|---|---|
+| natural takes (71 sung, 14 spoken) | 0 of 85 |
+| hard-tuned at 0 ms | 73 % of 15 takes (11) |
+| at 10, 25, 50, 100 ms | 67, 53, 40, 33 % |
+| at 0 ms with A4 moved 23 cents | 73 %, the grid read to 0.04 cents (worst 0.29) |
+
+The takes it misses at 0 ms are a messa di voce, two trills and a fast piano arpeggio: one long note, or notes
+too short to hold. At 25 frames a second it finds 53 % at 0 ms, which is why the lead is read at 93.75.
+
+**The steps, stair by stair.** A corrector at 0 ms takes a slide from C to D through C#, for as long as the
+slide is near C#: a stair of a few frames. 2.9's first timing went from C to D, read 37 ms on a test line, and
+would have put the corrector back at 44 ms: soft, where the source was hard. Each stair is timed now. Speeds of
+0, 10, 25, 50 and 100 ms read as 10, 16, 21, 32 and 57 ms (medians of 15 takes), and `retune_speed` maps them
+back. The melody given to the model does not keep a stair as a note either: a run of notes under 45 ms each,
+stepping one way between two notes held at least twice as long, is part of the slide. A fast run's notes are
+as short as their neighbours and stay notes. (A first rule, 60 ms with no look at the neighbours, took notes of
+fast runs for stairs and put one 71 cents off.)
+
+**The corrector** (`hard_tune`, TD-PSOLA in torch). It decides at 1 kHz (the nearest scale note to the pitch
+smoothed over 20 ms), with the retune speed, Humanize and Flex-Tune of a commercial corrector. Measured on 12
+takes at three settings:
+
+| | error to the intended staircase (median of takes, worst take) | clicks | HNR change (median) |
+|---|---|---|---|
+| chromatic, 0 ms | 0.69 cents (4.38) | 0 of 12 | -2.2 dB |
+| major key, 0 ms | 0.70 cents (2.15) | 0 of 12 | -0.8 dB |
+| chromatic, 25 ms | 1.78 cents (4.20) | 0 of 12 | -1.2 dB |
+
+Unvoiced sound 20 ms or more from the voice comes out sample for sample as it went in. The spectral envelope
+moves 1.4 dB on average at 0 ms (trills most, 2.3 to 2.8 dB, where it snaps six times a second). It takes 0.29 s
+for 10 s of audio on one CPU thread.
+
+**The melody the model sings** (`natural_f0`). The notes are kept, and each snap becomes a glide as a singer
+makes it: an S-curve of 40 to 150 ms by the interval, a slight overshoot that settles in 60 ms, a small scoop
+into a phrase's first note, drift on notes over 150 ms and a late vibrato on notes over 0.4 s. On 11 hard-tuned
+takes the glides take 23 ms (10 to 90 %, median; 20 to 53 ms by take). Of the 203 notes the singers held, the
+worst one's median in the melody is 7.4 cents from its plateau. Two stairs were glided through, both passed on
+a slide; no held note was. The robotic score of the melody is 0.09 (the natural takes: 0.06). Before it, `clean_snaps` takes the
+tracker's jitter off the held notes: 0.96 to 0.43 cents (median), 3.9 to 1.7 cents (95th percentile).
+
+**Back on the new voice.** The corrector goes back with the key it found, moved by the whole semitones the
+melody was moved for the new voice, and its grid by what is left over (a move of 2.3 semitones puts A4 30
+cents up). With no key found it corrects to every semitone, which keeps each note the natural melody sang.
+
+**Training.** One clip in ten (`--tuned-share 0.1`) is sung pitch-corrected, as the target: a model that only
+ever sang natural pitch has never made a step in an instant. Of the clips heard as a produced vocal, 45 % go
+through the corrector first (a third at 0 ms; chromatic, major or minor key; Humanize and Flex-Tune on some).
+
+### 19.3 Echo, delay and throws (`fx_space`)
+
+**Finding it.** A repeat `w` times the dry sound `D` later is a sharp peak of height `w` at quefrency `D` in the
+power cepstrum of the whole lead; feedback puts the next one at `2D`. Per band the peak gives the tone of the
+repeats. Whether it is thrown comes from a send measured along the lead: what is found again `D` later. At the
+shipped line (score 25, level 0.05), on 22 takes each:
+
+| delay | found | delay error (median, worst) |
+|---|---|---|
+| slapback 60, 110, 145 ms | 22, 21, 21 | 0.001, 0.002, 0.000 ms (worst 0.006) |
+| 1/8 at 120, 1/4T at 140, 1/8D at 95 | 19, 22, 22 | 0.001 to 0.002 ms (worst 0.007) |
+| 1/4 at 90, 1/4D at 100 (900 ms) | 22, 22 | 0.001 ms (worst 0.005) |
+| 1/4 at 120, 16 dB down | 17 | 0.004 ms |
+| ping-pong 1/4 + 1/8D at 110, mono | 22 (the first time) | 0.003 ms |
+| throws on phrase ends | 1 of 18 | |
+
+False echoes: 2 of the 85 dry takes. Throws are the weak point: an 8 s take has 0 to 2 phrase ends, so their
+evidence is a few hundred ms of sound. A song has dozens.
+
+A vibrato makes sidebands that read as an echo one vibrato period long, and twice that. The guard against them
+measured the vibrato rate on the pitch minus a running mean; in a line that moves, the mean ramps at every new
+note and the rate was not found, so the test line's 5.5 Hz vibrato read as a 180 ms throw. It is a running
+median now. The guard also barred three times the period, 430 to 600 ms, where a quarter-note delay of most
+tempos sits, and no false echo had been there; it bars once and twice the period.
+
+**Taking it off.** A constant delay is undone by its exact inverse; a thrown one by the measured send. Against
+the clean take (13 takes, tracker at 93.75 frames a second):
+
+| | phantom voiced frames | content units that agree |
+|---|---|---|
+| slapback 110 ms: as it is / taken off | 13 % / 2.7 % | 0.73 / 0.94 |
+| 1/4T at 140, feedback 0.5 | 42 % / 21 % | 0.62 / 0.84 |
+| 1/8D at 95, feedback 0.4 | 39 % / 16 % | 0.65 / 0.86 |
+
+**Putting it back.** A feedback delay with its tone filter in the loop (each repeat darker), ping-pong summed
+to mono, and throws sent on the new voice's own phrase ends through a gate with raised-cosine ramps.
+
+**Training.** 60 % of the produced clips get a delay: a slapback, a tempo delay from a sixteenth to a half
+note at 70 to 180 bpm (half of them ping-pong), or throws on the clip's own phrase ends.
+
+### 19.4 Long reverb
+
+Heavy reverb does more damage than echo: on 9 takes under a 2.5 s plate, 22 % of the content units agree with
+the clean take, against 62 to 78 % under the delays. 2.8's measure of the room missed long tails:
+`capture_effects` read 1.33, 1.75, 0.84 and 0 s for plates and halls of 1.3, 2.1, 3.0 and 3.8 s (1 to 4 kHz),
+so a long hall came back as a dry voice. `detect_reverb` reads 1.36, 1.71, 2.35 and 2.89 s for the same, but
+finds a free decay on few 8 s takes (8, 3, 2 and 1 of 17). When it finds one of 0.8 s or more, that reverb goes
+back on the new voice by its measure (decay per band, pre-delay, direct to reverberant). Otherwise the room is
+put back as in 2.8.
+
+Taking the tail off is conservative (a floor of -18 dB): with the reverb's true settings, content units agree
+0.08 to 0.10 more and pitch errors drop 15 to 20 %; with the settings read from the take, as little changes as
+the reading finds. Plates of 1.5 to 3 s and halls of 2 to 4.5 s, 0 to 60 ms pre-delay and 0 to 12 dB
+direct over the tail, are half of the produced clips in training.
+
+### 19.5 Chorus, flanger and doubles (`fx_doubling`)
+
+They pull a moving pitch by a few tens of cents more than they break it: at 93.75 frames a second, 2.0 %
+(chorus), 1.4 % (flanger) and 2.9 % (double) of the frames are 50 cents off, octave slips under 0.5 %.
+Smoothing the track does not help (a running median made it worse, a parabola fit changed nothing). A detector
+would be found on dry voices as often as on doubled ones: a dry voice's own harmonics beat about as much as a
+realistic copy makes them (at its best line: 5.6 % of dry sung takes, 2.8 % of chorused ones). So there is no
+detector and nothing is taken off. The model learns to hear through them: 35 % of the produced clips get a
+double (10 to 30 ms, 5 to 20 cents), a chorus (1 to 4 voices) or a flanger.
+
+### 19.6 Saturation, a telephone EQ, heavy compression (`fx_color`)
+
+What each does to what the model reads (29 takes; content units that agree with the clean take):
+
+| | units | frames 50 cents off |
+|---|---|---|
+| soft clip 6, 12, 20 dB | 76, 63, 42 % | 0.2, 0.3, 0.8 % |
+| hard clip 3, 6, 12 dB | 92, 77, 58 % | 0.0, 0.1, 0.3 % |
+| tape 10 dB | 67 % | 0.4 % |
+| phone 300 to 3400 Hz | 78 % | 3.9 % |
+| phone 500 to 2500 Hz, 48 dB an octave | 59 % | 46 % (45 % an octave) |
+
+**The telephone.** A high-pass over the voice's fundamental is found where it took the fundamental away (13
+of 15 takes under the hard phone band). For the tracker only, a fundamental is then made from the voice's
+own harmonics (a half-wave rectified copy holds every difference between neighbouring harmonics) and added
+back under the corner. Frames 50 cents off: 35 % to 5.0 %, octave slips 10.5 % to 1.8 %. Under the milder
+band it is found on 2 of 15 takes, and nothing was needed: 1.8 % of the frames off either way. The words and the sound are read from the
+vocal as it is.
+
+**Compression.** Found from the short-term level range (dry takes: 7.3 dB at the least; the line is 6.5) or
+a lifted floor between the lines. Then `quiet_between_lines` turns down what is between the lines by up to
+24 dB and leaves every line as it is: its onset consonant, its tail. Its first version turned a vocal with no
+gap for four seconds down by 24 dB everywhere (a held note, a dense verse raises the floor to its own level,
+and the lines read as gaps). A periodic frame within 12 dB of the loud level is now a line whatever the floor
+does, and a gate that would still turn down more than a fifth of what is sung changes nothing. Measured again
+on the takes cut into lines with breaths, clicks and bleed added: the gaps go from 23 to 31 dB under the lines
+(8:1) and from 16 to 22 dB (20:1); every line frame of the sung takes keeps its full level, 99.6 % of the
+spoken ones, and no onset or tail is cut (the first version cut the onset of one spoken take and the tail of
+another by 24 dB).
+
+**Putting it back.** On the whole vocal at once, so no seams: compression set to the measured level range,
+the drive, the band.
+
+**Training.** Of the produced clips, half get heavy compression with the leftovers it lifts (a bleed bed,
+clicks, a breath before each line), 60 % saturation (soft, hard, tape or a bit crusher), 30 % a telephone band.
+
+### 19.7 Seamless joins (`seams`)
+
+| join | 2.8 | 2.9 |
+|---|---|---|
+| chunks of a long song, 1 ms and 1 dB apart: worst dip | -8.1 dB | -4.1 dB |
+| chunks rendered with a new phase: worst dip | -3.2 dB | -0.06 dB |
+| a repaired dropout, against leaving the hole | 3.3 to 4.7 dB worse | bridged by the voice's own period |
+| the band ducked under a vocal onset | 1.9 to 2.4 dB in 10 ms | 0.97 dB in 10 ms |
+| the band moved for a new key, last 20 ms | cut | tapered |
+
+Two renders of the same notes are only partly alike, so an equal-gain fade between them loses up to 3 dB in
+the middle and is heard as a phasey swell. The chunks are now aligned (up to 2 ms), cut at the quietest point
+of the overlap, and faded by their measured correlation, so the level holds through the fade.
+
+### 19.8 What was not tested
+
+* No real dancehall or trap stems. Every effect is synthetic, on VocalSet takes (classical exercises, vowels).
+  A separator's own floor may hide a low-pass from the 11 kHz rule.
+* Nothing ran on a GPU. The training lessons ran on the CPU in the rehearsal, each forced once.
+* Throws on short takes, the second time of a ping-pong (it is left in), modulated tape delays, a delay on top
+  of a reverb, and the reverb's own detection on most takes.
+* Saturation before or after a band-pass is not knowable from the stem: after it, the drive is not found.
+* The backing vocals around the lead keep the old voice, its echoes and its plate's sides (11 dB under the
+  lead in the joins test song): only the lead is converted.
