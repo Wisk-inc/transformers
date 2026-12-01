@@ -273,9 +273,15 @@ def synthesize_with_gates(
         final = listen(wave)
     glitches = detect_glitches(wave, sample_rate)
     if not glitches["ok"]:
-        wave = repair_glitches(wave, sample_rate, glitches)
-        report.applied.append("glitch repair")
-        final = listen(wave)
+        try:  # a repair is a help: one that fails leaves the take as it is, never ends the conversion
+            repaired = repair_glitches(wave, sample_rate, glitches)
+        except Exception as error:
+            report.applied.append(f"glitch repair skipped ({type(error).__name__})")
+        else:
+            if repaired.shape == wave.shape and bool(torch.isfinite(repaired).all()):
+                wave = repaired
+                report.applied.append("glitch repair")
+                final = listen(wave)
     # the last rungs: nothing that fails its gates is shipped as it is. The sketch cannot phase, buzz or glitch
     # (its harmonics are arithmetic); and in a conversion the source vocal, unchanged, is a real voice, which
     # beats any synthetic noise. The report says which rung was reached.

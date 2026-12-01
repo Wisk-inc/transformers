@@ -49,6 +49,7 @@ from __future__ import annotations
 import argparse
 import atexit
 import contextlib
+import errno
 import hashlib
 import json
 import math
@@ -94,7 +95,7 @@ BAD_STEPS_LIMIT = 20                    # this many steps in a row with a loss t
 PAIRS_PER_SHARD = 2000                  # the teacher's renditions to one tar on the Hub: about 1.2 GB of 12 s clips
 #: the disk a training stage of each size needs at its peak (latest.pt, its backup, the copy being written and
 #: best.pt): what the teacher's pairs leave free
-CHECKPOINT_ROOM_GB = {"ts-765m": 35.0, "ts-300m": 15.0}
+CHECKPOINT_ROOM_GB = {"ts-765m": 46.0, "ts-300m": 19.0}  # 2.9.2: 35 left ts-765m 1.3 GB of margin at a save
 PULL_TRIES = 5                          # the run's first pull from the Hub, before it gives up
 PAIRS_FOR_FULL_SHARE = 2000             # train: fewer pairs than this get a smaller share of the batches
 
@@ -396,27 +397,90 @@ def keep_as(source: Path, target: Path) -> None:
     os.replace(spare, target)
 
 
+class CheckpointUnreadable(RuntimeError):
+    """A checkpoint and its backup are on the disk and neither loads."""
+
+
 def load_checkpoint(path: Path, device, what: str) -> dict | None:
     """The checkpoint at ``path``; when that file does not load (cut short, a bad disk block), its backup, which
-    then takes its place. None when there is nothing to go on from."""
+    then takes its place. None when there is nothing to go on from: no file at all. When there are files and none
+    loads, :class:`CheckpointUnreadable`: until 2.9.2 that also returned None, and the stage started again from
+    step 0, deleted best.pt and, at its first push, wrote over the Hub's good copies. Now the run's retry pulls
+    the Hub's copy instead. A file set aside takes its sidecar with it, so that no step is claimed for it and the
+    pull brings the Hub's copy back."""
     import torch
 
+    found = False
     for candidate in (path, backup_of(path)):
         if not candidate.exists():
             continue
+        found = True
         try:
             state = torch.load(candidate, map_location=device)
+        except (MemoryError, torch.cuda.OutOfMemoryError):
+            raise  # no room to read it is not a bad file
         except Exception as error:
             log(f"!! {what}: {candidate.name} does not load ({type(error).__name__}: {str(error)[:80]}); set aside")
-            os.replace(candidate, candidate.with_name(candidate.name + ".unreadable"))
+            for bad in (candidate, candidate.with_suffix(".json")):
+                if bad.exists():
+                    os.replace(bad, bad.with_name(bad.name + ".unreadable"))
             continue
         if candidate != path:
             log(f"!! {what}: going on from the backup (step {state.get('step', '?')})")
-            shutil.copy2(candidate, path)
-            if candidate.with_suffix(".json").exists():
-                shutil.copy2(candidate.with_suffix(".json"), path.with_suffix(".json"))
+            keep_as(candidate, path)  # a second name, not a copy of several GB
+            keep_as(candidate.with_suffix(".json"), path.with_suffix(".json"))
         return state
+    if found:
+        raise CheckpointUnreadable(f"{what}: {path.name} and its backup do not load; not starting again from nothing "
+                                   "over them (the run pulls the Hub's copy and tries again)")  # fmt: skip
     return None
+
+
+def load_or_pull(args, path: Path, device, what: str) -> dict | None:
+    """:func:`load_checkpoint`, and when a file here did not load, the Hub's copy: pushed within the hour, it is
+    often newer than the backup the run would otherwise go on from. Raises when there was something here and
+    nothing loads, here or from the Hub."""
+    try:
+        state = load_checkpoint(path, device, what)
+        unreadable = any(path.parent.glob(f"{path.stem}*.unreadable"))
+    except CheckpointUnreadable:
+        state, unreadable = None, True
+    if unreadable and getattr(args, "hf_repo", "") and token() and not getattr(args, "no_pull", False):
+        before = checkpoint_meta(path).get("step", -1)
+        try:
+            hub_pull(args)
+        except Exception as error:
+            log(f"!! {what}: the Hub's copy could not be pulled ({type(error).__name__}: {str(error)[:80]})")
+        if state is None or checkpoint_meta(path).get("step", -1) > before:
+            state = load_checkpoint(path, device, what)
+    if state is None and unreadable:
+        raise CheckpointUnreadable(f"{what}: the checkpoints here do not load and none came from the Hub; not "
+                                   "starting again from nothing over them")  # fmt: skip
+    for spent in path.parent.glob(f"{path.stem}*.unreadable"):  # nothing will read them, and they are GBs
+        spent.unlink(missing_ok=True)
+    return state
+
+
+def state_bytes(obj) -> int:
+    """The bytes of the tensors in a nested checkpoint dict: what saving it will write."""
+    import torch
+
+    if torch.is_tensor(obj):
+        return obj.numel() * obj.element_size()
+    if isinstance(obj, dict):
+        return sum(state_bytes(v) for v in obj.values())
+    if isinstance(obj, (list, tuple)):
+        return sum(state_bytes(v) for v in obj)
+    return 0
+
+
+def make_room(path: Path) -> None:
+    """Disk freed for a save: files set aside as unreadable, and the files a push in the background still holds
+    (it reads hard links of the checkpoints a save replaces, until it ends)."""
+    for stale in path.parent.glob("*.unreadable"):
+        log(f"!! disk: {stale.name} deleted to make room")
+        stale.unlink(missing_ok=True)
+    finish_push()
 
 
 def all_finite(*modules) -> bool:
@@ -474,12 +538,21 @@ def save_checkpoint(obj: dict, path: Path, backup: bool = True) -> None:
     import torch
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    need_gb = (path.stat().st_size if path.exists() else 0) * 1.2 / 1e9 + 0.5
+    tmp = path.with_suffix(".tmp")
+    tmp.unlink(missing_ok=True)  # a save cut short before (a kill, a full disk) is not room in use
+    need_gb = max(path.stat().st_size if path.exists() else 0, state_bytes(obj)) * 1.2 / 1e9 + 0.5
+    if shutil.disk_usage(path.parent).free / 1e9 < need_gb:
+        make_room(path)
     free_gb = shutil.disk_usage(path.parent).free / 1e9
     if free_gb < need_gb:
         raise OSError(f"{free_gb:.1f} GB free on the disk and {path.name} needs {need_gb:.1f} GB: not saved")
-    tmp = path.with_suffix(".tmp")
-    torch.save(obj, tmp)
+    try:
+        torch.save(obj, tmp)
+        with open(tmp, "rb") as handle:  # on the disk before it takes the name: a machine lost just after keeps it
+            os.fsync(handle.fileno())
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     earlier = backup_of(path)
     if path.exists() and backup:
         behind = checkpoint_meta(path).get("hours", 0.0) - checkpoint_meta(earlier).get("hours", 0.0)
@@ -840,7 +913,7 @@ def extract_archives(folder: Path, delete: bool = False) -> int:
     """Unpack every zip / tar under ``folder`` into ``folder/extracted/<name>`` once (a marker per archive)."""
     count = 0
     for archive in sorted(folder.rglob("*")):
-        if archive.is_dir() or "extracted" in archive.parts:
+        if archive.is_dir() or "extracted" in archive.relative_to(folder).parts:
             continue
         lower = archive.name.lower()
         if not lower.endswith((".zip", ".tar", ".tar.gz", ".tgz")):
@@ -856,6 +929,10 @@ def extract_archives(folder: Path, delete: bool = False) -> int:
         if not valid:
             log(f"{archive.name} is not a whole archive ({size / 1e6:.1f} MB); deleted, to be downloaded again")
             archive.unlink()
+            continue
+        free = shutil.disk_usage(folder).free
+        if free < 1.1 * size + (1 << 28):  # unpacked, audio takes about what its archive takes
+            log(f"!! {archive.name}: {size / 1e9:.1f} GB to unpack and {free / 1e9:.1f} GB free; kept, not unpacked")
             continue
         target.mkdir(parents=True, exist_ok=True)
         log(f"extracting {archive.name} ({size / 1e9:.2f} GB)")
@@ -874,9 +951,14 @@ def extract_archives(folder: Path, delete: bool = False) -> int:
             if delete:
                 archive.unlink()
         except Exception as error:
-            log(f"  could not extract {archive.name}: {type(error).__name__}: {str(error)[:80]}; deleted")
             shutil.rmtree(target, ignore_errors=True)
+            if isinstance(error, OSError) and error.errno is not None:
+                # the disk or the machine (ENOSPC, EIO), not the archive: the file that passed its md5 is kept
+                log(f"!! could not extract {archive.name}: {type(error).__name__}: {str(error)[:80]}; kept")
+                continue
+            log(f"  could not extract {archive.name}: {type(error).__name__}: {str(error)[:80]}; deleted")
             archive.unlink(missing_ok=True)
+            _stamp(archive).unlink(missing_ok=True)
     return count
 
 
@@ -1746,6 +1828,9 @@ NONCOMMERCIAL_SOURCES = {
 }
 #: one Emilia-YODAS EN archive: 68.1 h in 25,482 clips of 820 speakers (EN-B000000.tar, measured), 1.09 GB each
 EMILIA_SHARD_HOURS = 68.0
+#: minutes between the data stage's tries: an outage of an hour or two is waited out, not counted out in ten
+#: minutes (tests set zeros)
+DATA_RETRY_MINUTES = (2, 4, 8, 16, 30)
 
 
 def emilia_shards(hours: float) -> int:
@@ -1759,8 +1844,15 @@ RESEARCH_SOURCES = {
 def zenodo_files(record: str) -> list[dict]:
     import urllib.request
 
-    with urllib.request.urlopen(f"https://zenodo.org/api/records/{record}", timeout=60) as response:
-        payload = json.load(response)
+    for attempt in range(4):  # the API answers 429/502/504 now and then: tried again 15, 30 and 60 s later
+        try:
+            with urllib.request.urlopen(f"https://zenodo.org/api/records/{record}", timeout=60) as response:
+                payload = json.load(response)
+            break
+        except (OSError, ValueError) as error:  # ValueError: a maintenance page where the JSON should be
+            if attempt == 3:
+                raise
+            time.sleep(retry_after(error) or 15 * 2**attempt)
     licence = str(((payload.get("metadata") or {}).get("license") or {}).get("id", "")).lower()
     return [
         {
@@ -1901,6 +1993,8 @@ def _fetch_parallel(url: str, tmp: Path, size: int, log=log, connections: int = 
     spans = [(a, min(size, a + step) - 1) for a in range(0, size, step)]
     pieces = [tmp.with_name(f"{tmp.name}.{i:02d}") for i in range(len(spans))]
     errors: list[str] = []
+    reasons: dict[int, str] = {}  # the last error of each piece: said when a pass ends unfinished
+    halt = threading.Event()  # ranges refused or the disk full: every connection stops at once
     if tmp.exists() and not any(piece.exists() for piece in pieces):
         # a one-connection download was interrupted: cut what it got into the pieces instead of starting over
         have = tmp.stat().st_size
@@ -1921,31 +2015,39 @@ def _fetch_parallel(url: str, tmp: Path, size: int, log=log, connections: int = 
     def worker(i: int) -> None:
         start, end = spans[i]
         want, stalls = end - start + 1, 0
-        while stalls < attempts:
+        while stalls < attempts and not halt.is_set():
             have = piece_size(i)
             if have >= want:
                 return
             request = urllib.request.Request(
                 url, headers={"User-Agent": "helix-lm tristream_molab", "Range": f"bytes={start + have}-{end}"}
             )
+            wait = 0.0
             try:
                 with urllib.request.urlopen(request, timeout=60) as response:
+                    kind = (response.headers.get("Content-Type") or "").lower()
+                    if "text/html" in kind or "application/json" in kind:  # an error page: tried again
+                        raise OSError(f"the server answered with {kind.split(';')[0]}")
                     if getattr(response, "status", 200) != 206:
                         raise OSError("ranges refused")
+                    got = have
                     with open(pieces[i], "ab") as handle:
-                        while True:
-                            block = response.read(1 << 18)
+                        while got < want:
+                            block = response.read(min(1 << 18, want - got))  # never past its own span
                             if not block:
                                 break
                             handle.write(block)
+                            got += len(block)
             except OSError as error:
-                if "ranges refused" in str(error):
-                    errors.append("ranges refused")
+                if "ranges refused" in str(error) or error.errno == errno.ENOSPC:
+                    errors.append("disk full" if error.errno == errno.ENOSPC else "ranges refused")
+                    halt.set()
                     return
+                reasons[i] = f"{type(error).__name__}: {str(error)[:80]}"
+                wait = retry_after(error)  # 429/503: the pause the server asks for
             stalls = 0 if piece_size(i) > have else stalls + 1
             if piece_size(i) < want:
-                time.sleep(min(30, 2 * stalls))
-        errors.append(f"piece {i} stalled")
+                time.sleep(max(wait, min(30, 2 * stalls)))
 
     threads = [threading.Thread(target=worker, args=(i,), daemon=True) for i in range(len(spans))]
     for thread in threads:
@@ -1964,12 +2066,18 @@ def _fetch_parallel(url: str, tmp: Path, size: int, log=log, connections: int = 
                 f"{rate / 1e6:.1f} MB/s, about {left:.0f} min left"
             )
             last_log = time.time()
+    if "disk full" in errors:
+        raise OSError(errno.ENOSPC, f"no space left on the disk for {tmp.name}")
     if "ranges refused" in errors:
         for piece in pieces:
             piece.unlink(missing_ok=True)
         raise OSError("ranges refused")
     if any(piece_size(i) < spans[i][1] - spans[i][0] + 1 for i in range(len(spans))):
+        if reasons:
+            log(f"  {tmp.stem}: pieces not finished; last errors: {'; '.join(sorted(set(reasons.values())))[:300]}")
         return sum(piece_size(i) for i in range(len(spans)))  # the caller tries again; the pieces stay
+    if shutil.disk_usage(tmp.parent).free < size + (1 << 28):  # the join writes a second copy of the file
+        raise OSError(errno.ENOSPC, f"{size / 1e9:.1f} GB more are needed on the disk to join {tmp.name}")
     with open(tmp, "wb") as out:
         for piece in pieces:
             with open(piece, "rb") as handle:
@@ -2028,12 +2136,12 @@ def download(
     problem, stalls, attempt, ranges_refused, limited = "not started", 0, 0, False, 0
     while stalls < attempts:
         route = routes[attempt % len(routes)]
-        before = tmp.stat().st_size if tmp.exists() else 0
+        before = bytes_on_disk(tmp)  # the pieces of a parallel download too: tmp does not exist meanwhile
         attempt += 1
         try:
             if size >= parallel_from and not ranges_refused:
                 try:
-                    have = _fetch_parallel(route, tmp, size, log)
+                    have = _fetch_parallel(route, tmp, size, log, attempts=8)  # a dead pass ends in minutes
                 except OSError as error:
                     if "ranges refused" not in str(error):
                         raise
@@ -2043,7 +2151,9 @@ def download(
             else:
                 have = _fetch(route, tmp, size, log)
         except Exception as error:
-            have = tmp.stat().st_size if tmp.exists() else 0
+            if getattr(error, "errno", None) == errno.ENOSPC:
+                raise  # a full disk does not empty itself: said now, and what is on disk is kept
+            have = bytes_on_disk(tmp)
             log(f"  pass {attempt}: {type(error).__name__}: {str(error)[:100]} ({have / 1e6:.0f} MB on disk)")
             wait = retry_after(error)
             if wait and limited < 10:  # the server's rate limit: wait as long as it says, then go on
@@ -2060,7 +2170,8 @@ def download(
             mark_verified(target, checksum)
             return target
         if size and have < size:
-            log(f"  pass {attempt}: cut short at {have / 1e6:.0f} of {size / 1e6:.0f} MB; resuming")
+            problem = f"cut short at {have / 1e6:.0f} of {size / 1e6:.0f} MB"
+            log(f"  pass {attempt}: {problem}; resuming")
             stalls = 0 if have > before else stalls + 1
             continue
         log(f"  pass {attempt}: {problem}; starting over")
@@ -2136,22 +2247,29 @@ def stage_data(args) -> None:
                     f"downloading {len(todo)} ({len(todo) * 1.09:.1f} GB), all at once")  # fmt: skip
                 stop_if_session_ends(args, "data (emilia-yodas)")
                 began = time.time()
-                snapshot_download(  # one call, every shard at once: a call a shard listed the whole set each time
-                    "amphion/Emilia-Dataset",
-                    repo_type="dataset",
-                    allow_patterns=[f"Emilia-YODAS/EN/{shard}.tar" for shard in todo],
-                    local_dir=str(emilia),
-                    token=token(),
-                    max_workers=min(16, len(todo)),
-                )
+                try:
+                    snapshot_download(  # one call, every shard at once: a call a shard listed the whole set each time
+                        "amphion/Emilia-Dataset",
+                        repo_type="dataset",
+                        allow_patterns=[f"Emilia-YODAS/EN/{shard}.tar" for shard in todo],
+                        local_dir=str(emilia),
+                        token=token(),
+                        max_workers=min(16, len(todo)),
+                    )
+                finally:  # the shards that did arrive are unpacked even when another one failed
+                    extract_archives(emilia, delete=True)
                 took = max(1e-3, time.time() - began)
                 log(f"emilia-yodas: {len(todo)} shards in {took:.0f} s ({len(todo) * 1090 / took:.0f} MB/s)")
             else:
                 log(f"emilia-yodas: all {len(shards)} shards already on disk, not downloaded again")
             stop_if_session_ends(args, "data (emilia-yodas)")
             extract_archives(emilia, delete=True)  # the tar is gone once its clips are out
-            found["emilia-yodas"] = sum(archive_extracted(emilia, s + ".tar") for s in shards)
-            log(f"emilia-yodas: {found['emilia-yodas']} of {len(shards)} shards unpacked (CC BY 4.0 half only)")
+            unpacked = sum(archive_extracted(emilia, s + ".tar") for s in shards)
+            # every shard asked for, or the source is not whole (an older huggingface_hub returns local_dir without a
+            # word when the Hub cannot be reached, and 1 of 5 shards counted as the 300 h asked for)
+            found["emilia-yodas"] = unpacked if unpacked == len(shards) else 0
+            log(f"{'' if unpacked == len(shards) else '!! '}emilia-yodas: {unpacked} of {len(shards)} shards "
+                "unpacked (CC BY 4.0 half only)")  # fmt: skip
         except Exception as error:
             log(f"emilia-yodas: not fetched ({type(error).__name__}: {str(error)[:80]})")
     if args.include_research and token():
@@ -2174,11 +2292,28 @@ def stage_data(args) -> None:
         counter = root / "markers" / "data.attempts"
         tries = (int(counter.read_text()) if counter.exists() else 0) + 1
         counter.write_text(str(tries))
-        if tries <= args.data_attempts:
+        # a singing set is missing and no singing is on disk: the model would learn speech alone. Wait for it, then
+        # stop; never go on without it
+        sings = has_audio(root / "uploads") or any(
+            source_on_disk(raw / n) for n in sources if n != "slakh2100" and n not in missing and n not in args.skip
+        )
+        blocked = not sings and any(n in sources and n != "slakh2100" for n in missing)
+        if blocked and tries > args.data_attempts + 6:  # about 4.5 h of tries in all
+            raise CheckFailed(f"no singing could be fetched ({', '.join(missing)}) in {tries} data attempts; "
+                              "nothing was trained. Run the cell again when zenodo.org answers")  # fmt: skip
+        if tries <= args.data_attempts or blocked:
+            pause = 60 * DATA_RETRY_MINUTES[min(tries, len(DATA_RETRY_MINUTES)) - 1]
+            log(f"!! data: {', '.join(missing)} not whole (try {tries}); the next try in {pause / 60:.0f} min")
+            until = time.time() + pause
+            while time.time() < until and not should_stop():
+                time.sleep(5)
+            stop_if_session_ends(args, "data")
             raise RuntimeError(
                 f"sources not whole yet: {', '.join(missing)}; data attempt {tries} of {args.data_attempts}"
             )
         log(f"!! continuing without {', '.join(missing)} after {tries - 1} attempts; they are retried on each run")
+    else:
+        (root / "markers" / "data.attempts").unlink(missing_ok=True)  # a later shortfall is insisted on again
     mark(root, "data")
 
 
@@ -2888,7 +3023,8 @@ def load_codec(root: Path, device):
     ckpt = root / "codec" / "codec.pt"
     if not ckpt.exists():
         return None
-    return codec_from_state(torch.load(ckpt, map_location="cpu"), device)
+    state = load_checkpoint(ckpt, torch.device("cpu"), "codec")  # one that does not load is set aside and pulled again
+    return codec_from_state(state, device) if state is not None else None
 
 
 # ----------------------------------------------------------------------------------------- refiner --
@@ -3724,7 +3860,7 @@ def stage_train(args) -> None:
     run = root / "runs" / args.size
     run.mkdir(parents=True, exist_ok=True)
     ckpt, best_file = run / "latest.pt", run / "best.pt"
-    state = load_checkpoint(ckpt, device, "singing model")
+    state = load_or_pull(args, ckpt, device, "singing model")
     block = 8 * max(1, round(rate / 25.0))  # the trunk's block covers the same third of a second at any rate
     recipe = {
         "noise_input": "measured",

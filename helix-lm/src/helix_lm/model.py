@@ -1160,11 +1160,19 @@ class HelixBraid(nn.Module):
         # Feeding the routing score back in as an additive logit is what makes the discrete top-k
         # differentiable: gradients reach the landmark poolers through the blocks that were chosen.
         logit_bias = F.logsigmoid(scores.float()).to(query_blocks.dtype).repeat_interleave(block_size, dim=-1)
+        # A query block with nothing to read (always the first: there is no earlier block) must never reach SDPA
+        # as a row with every key masked. The CUDA kernels answer such a row with NaN, under bf16 autocast the
+        # float mask's minimum becomes -inf as well, and NaN times the `live` zero below is still NaN, which then
+        # spreads through the recurrence to every frame. The row reads its (clamped) blocks evenly instead; `live`
+        # zeroes its output exactly as before, so nothing it reads reaches the result or the gradients.
+        live_rows = selected_valid.any(-1, keepdim=True)
+        selected_valid = selected_valid | ~live_rows
+        logit_bias = logit_bias.masked_fill(~live_rows, 0.0)
 
         index_out = self._blocked_attention(
             query_blocks, selected_keys, selected_values, selected_valid, None, logit_bias
         )
-        live = selected_valid.any(-1).view(batch_size, kv_heads, num_query_blocks, 1, 1)
+        live = live_rows.view(batch_size, kv_heads, num_query_blocks, 1, 1)
         live = live.repeat_interleave(self.num_key_value_groups, dim=1).expand(-1, -1, -1, block_size, 1)
         return index_out, live
 

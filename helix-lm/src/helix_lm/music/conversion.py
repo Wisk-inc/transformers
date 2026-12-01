@@ -42,7 +42,16 @@ from .lead import split_lead
 from .seams import taper_end
 from .separation import BandSplitSeparator, bleed_report, harmonic_gate, try_pretrained
 from .tristream import resample_pitch, stretch_known
-from .vocal_fx import FxProfile, analyze_fx, clean_for_analysis, for_the_tracker, melody_for_model, reapply_fx
+from .vocal_fx import (
+    FxProfile,
+    analyze_fx,
+    clean_for_analysis,
+    for_the_tracker,
+    melody_for_model,
+    move_voice,
+    reapply_fx,
+    source_mask,
+)
 
 
 @dataclass
@@ -91,6 +100,9 @@ class Converter:
         self._texture: tuple | None = None  # (the new voice's texture, the whole vocal's), for every chunk
         self._prompt: tuple | None = None  # the voice prompt of the last reference, kept across chunks
         self.anchors: torch.Tensor | None = None  # frames where the song turns: chunk edges snap to them
+        # where the last conversion handed back the vocal as it came in (no model, or the model's singing failed
+        # its gates), as (start, end) samples: the caller must not treat those stretches as the new voice
+        self.source_spans: list[tuple[int, int]] = []
 
     def device(self) -> torch.device:
         """Where the model runs. Audio comes in on any device (read from disk: the CPU) and is moved here; until
@@ -219,7 +231,9 @@ class Converter:
         """``vocal (N,)`` sung in the voice of ``speaker`` (and of ``reference``, as the voice prompt), on the
         pitch ``f0_hz`` (any frame rate; it is brought to the codec's). A model taught on clips at a set level
         hears the vocal at that level, and the result is given back at the vocal's own."""
+        self.source_spans = []
         if self.model is None or self.codec is None:
+            self.source_spans = [(0, vocal.shape[-1])]
             return vocal, "no model: the vocal was passed through unchanged"
         gain, top = 1.0, float(vocal.abs().max()) if vocal.numel() else 0.0
         if self.level() > 0 and top > 1e-4:
@@ -230,6 +244,8 @@ class Converter:
                                      tract_ratio)  # fmt: skip
         finally:
             textured, self._texture = self._texture is not None, None
+        if "unconverted" in how and not self.source_spans:  # the whole vocal, in one piece
+            self.source_spans = [(0, vocal.shape[-1])]
         if textured:
             how += ", breath and roughness set to the new voice's"
         return out / gain, how
@@ -336,6 +352,8 @@ class Converter:
             out, how = self._convert(seg, f0[start:end], speaker, sample_rate, steps, reference, quality, ratio,
                                      whole=True)
             hows.append(how)
+            if "unconverted" in how:  # the last chunk reaches the vocal's end, the part of a frame past it too
+                self.source_spans.append((start * hop, vocal.shape[-1] if end >= total_frames else end * hop))
             return out
 
         overlap = min(int(2 * frame_rate), int(self.chunk_seconds * frame_rate) // 4)
@@ -686,6 +704,17 @@ def swap_voice(
         vocal, f0, speaker, sample_rate, reference=reference, quality=intake["quality"], tract_ratio=tract_ratio
     )
     notes.append(how)
+    # where the vocal was handed back as it came in (no model, or the model's singing failed its gates): read now,
+    # before the backing vocals are converted with the same converter
+    handed_back = source_mask(list(getattr(converter, "source_spans", None) or []), converted.shape[-1], sample_rate)
+    if handed_back is not None:
+        handed_back = handed_back.to(converted.device)
+        if semitones % 12:
+            # the accompaniment is moved with the melody below, and the vocal as it came in would sing in the old
+            # key against it: it is moved too, its formants kept
+            converted = converted * (1 - handed_back) + move_voice(converted, sample_rate, semitones) * handed_back
+            notes.append(f"where the vocal was handed back unconverted, it was moved {semitones:+g} semitones with "
+                         "the accompaniment (formants kept)")  # fmt: skip
     # 5b. the vocals around the lead, and an accompaniment that has to follow a move that is not whole octaves
     bed = torch.zeros_like(song)
     if rest is not None and backing != "drop":
@@ -712,15 +741,27 @@ def swap_voice(
     if vocal_db_above is None:  # the new voice sits against the band where the old one sat
         vocal_db_above = 10 * math.log10((float(as_produced.pow(2).mean()) + 1e-12)
                                          / (float(instrumental.pow(2).mean()) + 1e-12))
-    put_back = []
+    put_back: list[str] = []
     if fx == "keep":  # the production of the original lead, on the new voice
-        converted, put_back = reapply_fx(converted, sample_rate, profile, semitones=semitones)
+        full = None
+        if handed_back is None or float(handed_back.min()) < 1.0:
+            full, put_back = reapply_fx(converted, sample_rate, profile, semitones=semitones)
+        if handed_back is not None:
+            # the vocal handed back still has its colour and its corrector: only what was taken off goes back on it
+            kept, put_kept = reapply_fx(converted, sample_rate, profile, semitones=semitones, only=("echo", "reverb"))
+            converted = kept if full is None else full * (1 - handed_back) + kept * handed_back
+            put_back = [name for name in FX_SAID if name in set(put_back) | set(put_kept)]
+            if profile.found():
+                notes.append("where the vocal was handed back unconverted, only what was taken off it (the delay, "
+                             "the reverb) went back on: its colour and its corrector are its own")  # fmt: skip
+        else:
+            converted = full
         if put_back:
             notes.append("on the new voice, put back: " + ", ".join(FX_SAID[name] for name in put_back))
-    if fx != "dry" and "reverb" not in put_back:  # a room, or a long reverb the measure could not read
-        converted = match_reverb(converted, sample_rate, captured["reverb"], 0.0, room=captured.get("room"))
-    else:
+    if fx == "dry":
         notes.append("the new voice is left dry (fx='dry'): no production and no room put on it")
+    elif "reverb" not in put_back:  # a room, or a long reverb the measure could not read
+        converted = match_reverb(converted, sample_rate, captured["reverb"], 0.0, room=captured.get("room"))
     before = detect_glitches(converted, sample_rate)
     converted = repair_glitches(converted, sample_rate, before)
     after = detect_glitches(converted, sample_rate)

@@ -158,6 +158,12 @@ def test_a_conversion_that_hands_back_the_take_says_so(mel):
         out, how = converter.convert(vocal, torch.full((int(seconds * RATE),), 330.0), converter.embed(reference, SR),
                                      SR, reference=reference)  # fmt: skip
         assert converter.last_report.final.get("fallback") == "source"    # the tiny model fails its gates
+        # 2.9.2: and it says where, so the swap neither puts the lead's colour on it twice nor leaves it in the old
+        # key against a moved accompaniment
+        from helix_lm.music.vocal_fx import source_mask
+
+        covered = source_mask(converter.source_spans, vocal.shape[-1], SR)
+        assert covered is not None and float(covered.min()) > 0.99
         assert "unconverted" in how                                 # 2.8.0: "converted with TriStream-2 ..." only
 
 

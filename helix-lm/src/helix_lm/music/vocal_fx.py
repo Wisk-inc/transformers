@@ -259,13 +259,16 @@ def melody_for_model(f0_hz: torch.Tensor, frame_rate: float, profile: FxProfile)
 
 
 def reapply_fx(converted: torch.Tensor, sample_rate: int, profile: FxProfile, semitones: float = 0.0,
-               frame_rate: float = DETECT_RATE) -> tuple[torch.Tensor, list[str]]:  # fmt: skip
+               frame_rate: float = DETECT_RATE, only: tuple[str, ...] | None = None
+               ) -> tuple[torch.Tensor, list[str]]:  # fmt: skip
     """The production of the original lead on the converted (dry) vocal, in the order a vocal chain has it: pitch
     correction, colour (compression, saturation, band limits), chorus or double, echo, a long reverb. Returns the
     vocal (on the device it came on) and the families put back; a room shorter than :data:`LONG_REVERB` is left to
     the caller (:func:`helix_lm.music.effects.match_reverb`). ``semitones`` is how far the melody was moved for
     the new voice: the corrector's key moves with it, and its grid by what is not a whole semitone. The pitch of
-    the new voice is tracked at ``frame_rate`` for the corrector."""
+    the new voice is tracked at ``frame_rate`` for the corrector. ``only`` limits it to those families: the
+    original vocal handed back where the model failed still has its colour and its corrector, and only what
+    :func:`clean_for_analysis` took off (the echo, the reverb) goes back on it."""
     from .inputs import pitch_track
 
     out = _on_cpu(converted)
@@ -290,7 +293,7 @@ def reapply_fx(converted: torch.Tensor, sample_rate: int, profile: FxProfile, se
         ("echo", lambda x: apply_echo(x, sample_rate, profile.echo)),
         ("reverb", lambda x: apply_reverb(x, sample_rate, profile.reverb)),
     ):
-        if getattr(profile, name):
+        if getattr(profile, name) and (only is None or name in only):
             try:
                 made = step(out)
             except Exception as error:
@@ -300,6 +303,45 @@ def reapply_fx(converted: torch.Tensor, sample_rate: int, profile: FxProfile, se
                 out = made
                 done.append(name)
     return out.to(converted.device), done
+
+
+def move_voice(wave: torch.Tensor, sample_rate: int, semitones: float,
+               frame_rate: float = DETECT_RATE) -> torch.Tensor:  # fmt: skip
+    """``wave (N,)`` sung ``semitones`` higher (lower when negative) with its formants and its timing kept: the
+    pitch shifter of :func:`helix_lm.music.fx_tuning.psola` at one ratio. For the original vocal handed back where
+    the model failed, when the melody was moved by more than whole octaves for the new voice: the accompaniment
+    was moved too, and the vocal as it came in would sing in the old key against it."""
+    from .fx_tuning import psola
+    from .inputs import mend_octaves, pitch_track
+
+    x = _on_cpu(wave)
+    if not semitones or x.numel() < sample_rate // 10:
+        return wave
+    f0 = mend_octaves(pitch_track(x[None], sample_rate, frame_rate)[0])
+    n = x.numel()
+    at = ((torch.arange(n, dtype=torch.float32) / sample_rate * frame_rate - 0.5).clamp(0, f0.shape[-1] - 1)).long()
+    voiced = (f0 > 0)[:, at]
+    filled = torch.where(f0 > 0, f0, f0[f0 > 0].median() if bool((f0 > 0).any()) else torch.tensor(200.0))
+    log2f = torch.log2(filled.clamp(min=1.0))[:, at]
+    ratio = torch.full((1, n), 2.0 ** (float(semitones) / 12.0))
+    moved = psola(x[None], sample_rate, log2f, voiced, ratio)[0]
+    return moved.to(wave.device) if bool(torch.isfinite(moved).all()) else wave
+
+
+def source_mask(spans: list[tuple[int, int]], n: int, sample_rate: int, fade_ms: float = 40.0) -> torch.Tensor | None:
+    """1 on the samples of ``spans`` (the original vocal handed back), 0 elsewhere, with ``fade_ms`` ramps at their
+    edges, as long as the vocal (``n``); None when there are none."""
+    if not spans or n <= 0:
+        return None
+    mask = torch.zeros(n)
+    for a, b in spans:
+        mask[max(0, int(a)) : min(n, int(b))] = 1.0
+    if not bool(mask.any()):
+        return None
+    width = max(1, int(fade_ms / 1000 * sample_rate)) | 1
+    ramp = torch.nn.functional.avg_pool1d(torch.nn.functional.pad(mask[None, None], (width // 2, width // 2),
+                                                                  mode="replicate"), width, 1)[0, 0]
+    return ramp[:n].clamp(0, 1)
 
 
 # ------------------------------------------------------------------------------------------- training --
@@ -407,6 +449,7 @@ __all__ = [
     "hard_tune",
     "hard_tune_batch",
     "melody_for_model",
+    "move_voice",
     "natural_f0",
     "production_batch",
     "quiet_between_lines",
@@ -414,6 +457,7 @@ __all__ = [
     "remove_echo",
     "remove_reverb",
     "retune_speed",
+    "source_mask",
     "space_batch",
     "tuned_batch",
 ]

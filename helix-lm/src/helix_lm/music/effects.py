@@ -528,9 +528,13 @@ def repair_glitches(x: torch.Tensor, sample_rate: int, report: dict | None = Non
     from .seams import bridge, runs
 
     report = report or detect_glitches(x, sample_rate)
-    out = x - report["dc_offset"]
-    if out.dim() != 1:
-        return limit(out)
+    if x.dim() != 1:
+        return limit(x - report["dc_offset"])
+    # the mending walks the level sample by sample: on the CPU, where that is not a wait on the card per sample
+    home = x.device
+    on_cpu = {k: (v.detach().cpu() if torch.is_tensor(v) else v) for k, v in report.items()}
+    out = x.detach().cpu() - on_cpu["dc_offset"]
+    report = on_cpu
     n = out.numel()
     pad = int(0.001 * sample_rate)
     for a, b in runs(report["clicks"], int(0.002 * sample_rate)):
@@ -554,4 +558,4 @@ def repair_glitches(x: torch.Tensor, sample_rate: int, report: dict | None = Non
         else:  # an end: continue what was sounding and let it go
             release = int(release_ms / 1000 * sample_rate)
             out = bridge(out, max(0, a - pad), min(n, a + release), sample_rate, edge=pad)
-    return limit(out)
+    return limit(out).to(home)

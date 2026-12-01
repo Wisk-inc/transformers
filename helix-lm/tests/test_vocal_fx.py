@@ -263,3 +263,51 @@ def test_swap_voice_takes_the_snaps_off_and_puts_them_back_or_leaves_the_new_voi
     assert "tuning" in reports["keep"].captured["fx"]
     assert "left dry" in " ".join(reports["dry"].notes)
     assert "fx" not in reports["off"].captured
+
+
+# ------------------------------------------------------------------------------- handed back as it came in --
+def test_move_voice_moves_the_pitch_and_keeps_the_length():
+    x = sung(natural_line(seed=8))
+    up = V.move_voice(x, SR, 5.0)
+    assert up.shape == x.shape and bool(torch.isfinite(up).all())
+    a, b = pitch_track(x[None], SR, RATE)[0][0], pitch_track(up[None], SR, RATE)[0][0]
+    both = (a > 0) & (b > 0)
+    assert abs(float(1200 * torch.log2(b[both] / a[both]).median()) - 500.0) < 20.0
+    assert V.move_voice(x, SR, 0.0) is x
+
+
+def test_source_mask_covers_the_spans_with_soft_edges():
+    mask = V.source_mask([(SR, 2 * SR)], 3 * SR, SR)
+    assert float(mask[: SR - SR // 20].max()) == 0.0 and float(mask[SR + SR // 20 : 2 * SR - SR // 20].min()) == 1.0
+    assert 0.0 < float(mask[SR]) < 1.0                            # a ramp, not a step
+    assert V.source_mask([], 100, SR) is None
+
+
+def test_a_vocal_handed_back_keeps_its_own_colour_and_moves_with_a_moved_accompaniment(monkeypatch):
+    import helix_lm.music.conversion as conversion
+
+    dry = sung(natural_line(seed=2))
+    tuned = hard_tune(dry, SR, pitch_track(dry[None], SR, RATE)[0][0], RATE)
+    lead = band_limit(tuned, SR, 500.0, 2500.0, 8.0, 8.0)        # a telephone line, hard-tuned
+    band = 0.03 * torch.sin(2 * math.pi * 110.0 * torch.arange(lead.numel()) / SR)
+    monkeypatch.setattr(conversion, "try_pretrained", lambda *a, **k: lambda w, sr, stereo=False: {
+        "vocals": w - band, "other": band})  # fmt: skip
+    placed = {}
+    real_place = conversion.place_in_mix
+
+    def place(vocal, instrumental, *a, **k):
+        placed["vocal"] = vocal.clone()
+        return real_place(vocal, instrumental, *a, **k)
+
+    monkeypatch.setattr(conversion, "place_in_mix", place)
+    reference = sung(natural_line(notes=(55, 57, 59, 60, 62, 60, 59, 57), seed=5))
+    _, report = conversion.swap_voice(lead + band, reference, SR, converter=conversion.Converter(), key=-5,
+                                      fx="keep")  # fmt: skip
+    notes = " ".join(report.notes)
+    assert "passed through unchanged" in notes                    # no model: the vocal is handed back
+    assert "the colour" not in notes.split("put back:")[-1]       # 2.9.1 put the telephone band on it twice
+    assert "left dry" not in notes                                # 2.9.1 said so whenever a reverb went back
+    assert "moved -5 semitones with the accompaniment" in notes
+    before, after = pitch_track(lead[None], SR, RATE)[0][0], pitch_track(placed["vocal"][None], SR, RATE)[0][0]
+    both = (before > 0) & (after > 0)
+    assert abs(float(1200 * torch.log2(after[both] / before[both]).median()) + 500.0) < 30.0

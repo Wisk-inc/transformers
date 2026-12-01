@@ -57,7 +57,7 @@ def best_lag(a: torch.Tensor, b: torch.Tensor, max_lag: int) -> tuple[int, float
     a, b = a[:n].double(), b[:n].double()
     size = 1 << (2 * n - 1).bit_length()
     cc = torch.fft.irfft(torch.fft.rfft(a, size) * torch.fft.rfft(b, size).conj(), size)
-    lags = torch.arange(-max_lag, max_lag + 1)
+    lags = torch.arange(-max_lag, max_lag + 1, device=a.device)
     values = cc[lags % size]
     # the overlap shrinks with the shift: normalize by the energy of the parts that meet
     ea, eb = F.pad(a.pow(2).cumsum(0), (1, 0)), F.pad(b.pow(2).cumsum(0), (1, 0))
@@ -67,7 +67,7 @@ def best_lag(a: torch.Tensor, b: torch.Tensor, max_lag: int) -> tuple[int, float
             norms.append(float((ea[n] - ea[lag]) * eb[n - lag]))
         else:
             norms.append(float(ea[n + lag] * (eb[n] - eb[-lag])))
-    norm = torch.tensor(norms, dtype=torch.float64).clamp(min=1e-18).sqrt()
+    norm = torch.tensor(norms, dtype=torch.float64, device=a.device).clamp(min=1e-18).sqrt()
     # of lags that line the two up equally well (a steady tone, a silence), the smallest: a shift nobody needs
     # only moves the render off the grid
     score = values / norm - 1e-9 * lags.abs().double()
@@ -130,7 +130,7 @@ def period_of(x: torch.Tensor, sample_rate: int, f_min: float = 70.0, f_max: flo
     size = 1 << (2 * x.numel() - 1).bit_length()
     spec = torch.fft.rfft(x, size)
     ac = torch.fft.irfft(spec * spec.conj(), size)[: hi + 1]
-    counts = torch.arange(x.numel(), x.numel() - hi - 1, -1, dtype=torch.float64)
+    counts = torch.arange(x.numel(), x.numel() - hi - 1, -1, dtype=torch.float64, device=x.device)
     ac = ac / counts / (ac[0] / x.numel() + 1e-18)
     k = int(ac[lo : hi + 1].argmax()) + lo
     return k if float(ac[k]) > 0.3 else max(1, lo)
@@ -140,8 +140,10 @@ def extend(context: torch.Tensor, length: int, period: int) -> torch.Tensor:
     """``length`` samples continuing ``context`` by repeating its last ``period`` samples (a periodic voice is
     continued in phase; the first sample follows the context's last as its own next sample would)."""
     last = context[-period:]
-    reps = -(-length // period)
-    return last.repeat(reps)[:length]
+    if last.numel() == 0:
+        return context.new_zeros(length)
+    # a context shorter than the period gives fewer samples than the period: repeat what there is
+    return last.repeat(-(-length // last.numel()))[:length]
 
 
 def bridge(x: torch.Tensor, a: int, b: int, sample_rate: int, edge: int | None = None,
