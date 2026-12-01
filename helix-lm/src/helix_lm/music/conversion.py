@@ -39,8 +39,10 @@ from .inputs import (
 )
 from .key import moved, plan_for_reference, transpose
 from .lead import split_lead
+from .seams import taper_end
 from .separation import BandSplitSeparator, bleed_report, harmonic_gate, try_pretrained
 from .tristream import resample_pitch, stretch_known
+from .vocal_fx import FxProfile, analyze_fx, clean_for_analysis, melody_for_model, reapply_fx
 
 
 @dataclass
@@ -347,6 +349,7 @@ class Converter:
             chunk_frames=int(self.chunk_seconds * frame_rate) - overlap // 2,
             overlap_frames=overlap,
             anchors=self.anchors,
+            sample_rate=sample_rate,
         )
         times, lags, reliable = drift_curve(f0, wave, sample_rate, frame_rate)
         drift = drift_rate(times, lags, reliable)
@@ -495,6 +498,7 @@ def swap_voice(
     key: str | int | float = "octave",
     reference_kind: str = "auto",
     backing: str = "keep",
+    fx: str = "keep",
 ) -> tuple[torch.Tensor, SwapReport]:
     """
     ``song``: a full mix, mono ``(N,)`` or stereo ``(2, N)``; ``reference``: the voice to put on it;
@@ -511,9 +515,17 @@ def swap_voice(
     harmonies, doubles (:mod:`helix_lm.music.lead`). ``backing`` says what becomes of those: ``"keep"`` lays
     them under the new lead as they are, ``"drop"`` leaves them out, ``"convert"`` sings each side in the new
     voice as well.
+
+    ``fx`` is what becomes of the production on the lead (echo and delay throws, reverb, chorus or double, pitch
+    correction, saturation, EQ, compression: :mod:`helix_lm.music.vocal_fx`). It is measured and, where it can
+    be, taken off before the pitch and the words are read, and a pitch-corrected line is sung as a singer would
+    sing it. ``"keep"`` then puts the same production on the new voice, ``"dry"`` leaves the new voice dry, and
+    ``"off"`` does none of this (2.8).
     """
     if backing not in ("keep", "drop", "convert"):
         raise ValueError(f"backing is 'keep', 'drop' or 'convert', not {backing!r}")
+    if fx not in ("keep", "dry", "off"):
+        raise ValueError(f"fx is 'keep', 'dry' or 'off', not {fx!r}")
     if song.dim() == 2 and song.shape[0] > 2 and song.shape[1] <= 2:  # (N, channels), as soundfile gives it
         song = song.T
     if reference.dim() == 2 and reference.shape[0] > 2 and reference.shape[1] <= 2:
@@ -593,9 +605,19 @@ def swap_voice(
         vocal = singers[0]
         instrumental = instrumental + other
         notes.append("duet: the referenced singer was extracted; the other voice stays in the mix")
-    # 3. capture the effects, track the pitch, keep the harmonics clean
+    # 3. capture the effects; take off the production that would mislead the pitch and the words; track the pitch
     captured = capture_effects(vocal, sample_rate, analysis)
-    f0 = estimate_f0(vocal[None], sample_rate, frame_rate=25)[0]
+    profile = FxProfile()
+    if fx != "off":
+        profile = analyze_fx(vocal, sample_rate, tempo=float(analysis.tempo) if analysis is not None else None)
+        if profile.found():
+            vocal, removed = clean_for_analysis(vocal, sample_rate, profile)
+            notes.append(profile.describe() + (f"; {', '.join(removed)} before the pitch and the words were read"
+                                               if removed else ""))  # fmt: skip
+        notes.extend(profile.notes)
+        captured["fx"] = profile.found()
+    # a pitch-corrected line is sung as a singer would sing it: the notes stay, the snaps become glides
+    f0 = melody_for_model(estimate_f0(vocal[None], sample_rate, frame_rate=25)[0], 25.0, profile)
     tracked = f0.clone()  # the melody as sung, before it is moved for the new voice
     rate = float(converter.codec.config.frame_rate) if converter.codec is not None else 25.0
     if gate_harmonics and separator is not None:
@@ -614,7 +636,7 @@ def swap_voice(
     range_action = f"moved {semitones:+g} semitones" if semitones else "as is"
     if semitones or plan["after"]["above"] > 0.02 or plan["after"]["below"] > 0.02:
         notes.append(plan["how"])
-    if captured["autotuned"] and analysis is not None:  # to the song's own key, where the line was sung
+    if fx == "off" and captured["autotuned"] and analysis is not None:  # 2.8: the model sang the snaps itself
         f0 = retune(f0, analysis.key[0], analysis.key[1], speed=0.9)
     f0 = moved(f0, semitones)
     # 4b. register: what the new voice can do with this melody where it now sits, and the bounded formant move
@@ -642,7 +664,7 @@ def swap_voice(
     if rate != 25.0 and vocal.shape[-1] >= sample_rate // 10:
         # a codec with finer frames gets the pitch tracked at its own rate (every turn of a run, every cycle
         # of a vibrato), with the moves made above (octaves for the range, the retune) laid on it as a ratio
-        fine = estimate_f0(vocal[None], sample_rate, frame_rate=rate)[0]
+        fine = melody_for_model(estimate_f0(vocal[None], sample_rate, frame_rate=rate)[0], rate, profile)
         both = (f0 > 0) & (tracked > 0)  # where the move is known; it is carried through the gaps between
         f0 = fine * stretch_known(f0 / tracked.clamp(min=1.0), both, fine.numel())
     speaker = converter.embed(reference, sample_rate)
@@ -671,7 +693,8 @@ def swap_voice(
                                                quality=intake["quality"])[0])  # fmt: skip
             bed = torch.stack(sides).mean(0)
     if semitones % 12 and float(instrumental.abs().max()) > 0:
-        instrumental = transpose(instrumental, semitones, sample_rate)
+        # the phase vocoder's band stops a few ms before the end: let it go, not cut it (seams.taper_end)
+        instrumental = taper_end(transpose(instrumental, semitones, sample_rate), sample_rate)
         if rest is not None and backing == "keep":
             bed = transpose(bed, semitones, sample_rate)
         notes.append(f"the accompaniment was moved {semitones:+g} semitones with the melody (a phase vocoder: "
@@ -681,7 +704,14 @@ def swap_voice(
     if vocal_db_above is None:  # the new voice sits against the band where the old one sat
         vocal_db_above = 10 * math.log10((float(vocal.pow(2).mean()) + 1e-12)
                                          / (float(instrumental.pow(2).mean()) + 1e-12))
-    converted = match_reverb(converted, sample_rate, captured["reverb"], 0.0, room=captured.get("room"))
+    if fx == "keep":  # the production of the original lead, on the new voice
+        converted, put_back = reapply_fx(converted, sample_rate, profile, semitones=semitones)
+        if put_back:
+            notes.append("on the new voice: " + ", ".join(put_back))
+    if fx != "dry":
+        converted = match_reverb(converted, sample_rate, captured["reverb"], 0.0, room=captured.get("room"))
+    else:
+        notes.append("the new voice is left dry (fx='dry'): no production and no room put on it")
     before = detect_glitches(converted, sample_rate)
     converted = repair_glitches(converted, sample_rate, before)
     after = detect_glitches(converted, sample_rate)

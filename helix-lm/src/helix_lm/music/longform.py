@@ -147,28 +147,46 @@ def render_long(
     overlap_frames: int = 50,
     anchors: torch.Tensor | None = None,
     log=None,
+    sample_rate: int = 24000,
+    fade_ms: float = 40.0,
+    max_shift_ms: float = 2.0,
 ) -> torch.Tensor:
     """
     ``synth(start, end) -> wave`` renders the frames ``[start, end)`` and returns ``(end - start) * hop`` samples (or
-    fewer; the rest is padded). Chunks are pasted at ``start * hop`` on the global grid and overlaps are
-    crossfaded with raised cosines. Returns ``(total_frames * hop,)``.
+    fewer; the rest is padded). Chunks are pasted at ``start * hop`` on the global grid. Each overlap is joined by
+    :func:`helix_lm.music.seams.splice`: the new chunk is lined up with the old one (by at most ``max_shift_ms``,
+    measured from the grid, so shifts never add up), cut at the overlap's quietest point, and crossfaded there over
+    ``fade_ms`` by the law of how alike the two renders are. Returns ``(total_frames * hop,)``.
+
+    Until 2.9 the whole overlap was one equal-gain raised cosine: two renders of a note in different phases lost up
+    to 3 dB in the middle of it and were heard as a phasey swell, a second long, often in a held vowel.
     """
+    from .seams import extend, period_of, shift, splice
+
     out = torch.zeros(total_frames * hop)
-    weight = torch.zeros(total_frames * hop)
+    written = 0  # samples of ``out`` that hold audio
     for k, (start, end) in enumerate(plan_chunks(total_frames, chunk_frames, overlap_frames, anchors)):
-        wave = synth(start, end)
         n = (end - start) * hop
+        wave = synth(start, end).flatten().float().cpu()
         wave = F.pad(wave[:n], (0, max(0, n - wave.shape[-1])))
-        fade = torch.ones(n)
-        ramp = min(overlap_frames * hop, n // 2)
-        if ramp > 0:
-            edge = 0.5 - 0.5 * torch.cos(torch.linspace(0, torch.pi, ramp))
-            if start > 0:
-                fade[:ramp] = edge
-            if end < total_frames:
-                fade[-ramp:] = edge.flip(0)
-        out[start * hop : end * hop] += wave * fade
-        weight[start * hop : end * hop] += fade
+        at = start * hop
+        said = f"[longform] chunk {k}: frames {start}-{end}"
+        if at >= written:
+            out[at : at + n] = wave
+        else:
+            over = written - at
+            joined, info = splice(out[at:written].clone(), wave[:over], sample_rate, fade_ms, max_shift_ms)
+            out[at:written] = joined
+            moved = shift(wave, info["lag"])
+            if info["lag"] < 0:  # moved earlier: its last samples are continued by its own period, not left at zero
+                gap = -info["lag"]
+                body = moved[: n - gap]
+                if body.numel() > gap:
+                    moved[n - gap :] = extend(body, gap, period_of(body[-int(0.045 * sample_rate) :], sample_rate))
+            tail = moved[over:]
+            out[written : written + tail.numel()] = tail
+            said += f", shifted {info['lag']}, cut at {at + info['cut']}, correlation {info['rho']:.2f}"
         if log:
-            log(f"[longform] chunk {k}: frames {start}-{end}")
-    return out / weight.clamp(min=1e-6)
+            log(said)
+        written = max(written, at + n)
+    return out

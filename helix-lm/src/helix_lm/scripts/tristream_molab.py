@@ -3674,6 +3674,7 @@ def stage_train(args) -> None:
         speech_share_at,
     )
     from helix_lm.music.tristream import TriStreamConfig, TriStreamForSinging, source_features
+    from helix_lm.music.vocal_fx import production_batch, tuned_batch
     from helix_lm.optim import build_optimizer
 
     root = Path(args.root)
@@ -4157,11 +4158,16 @@ def stage_train(args) -> None:
             "what is asked for is a recording")  # fmt: skip
     elif args.distill_share > 0 and teacher_on(args):
         log("train: no pairs from the teacher on this machine; every lesson is from recordings")
+    if args.fx_share > 0 or args.tuned_share > 0:
+        log(f"train: in the conversion batches, {args.fx_share:.0%} of the clips are heard as a produced vocal (pitch "
+            "correction, saturation, telephone EQ, compression, chorus or double, echoes and throws, a hall or a "
+            f"plate) and still asked for dry; {args.tuned_share:.0%} are sung pitch-corrected, snaps and "
+            "all")  # fmt: skip
     try:  # the batch workers are stopped however the loop ends: a stage tried again starts its own
         last_share = -1.0
         watch = Watch("train", device)
-        counts = {"convert": 0, "prompt": 0, "transposed": 0, "cycled": 0, "heard": 0, "pairs": 0, "forward": 0,
-                  "backed": 0}  # fmt: skip
+        counts = dict.fromkeys(("convert", "prompt", "transposed", "cycled", "heard", "pairs", "forward", "backed",
+                                "produced", "tuned"), 0)  # fmt: skip
         cycle_failures, reads, first_step = 0, 0.0, step
         finished_at = None
         budget.start = time.time()  # the hours count training, not the set-up above
@@ -4213,6 +4219,13 @@ def stage_train(args) -> None:
                         references = fit_length(shift_timbre(references, transpose), reference_samples)
                         if heard_as is not None:  # what is heard of a pair moves with what is asked for
                             heard_as = fit_length(shift_timbre(heard_as, transpose), need)
+                    tuned = 0
+                    if convert and not paired and (each or args.tuned_share > 0):
+                        # a voice that is itself pitch-corrected: the model has to have sung a snap before one is
+                        # asked of it (vocal_fx.tuned_batch)
+                        before_tune = wave
+                        wave = tuned_batch(wave, args.sample_rate, 1.0 if each else args.tuned_share, frame_rate=rate)
+                        tuned = int((wave != before_tune).flatten(1).any(-1).sum())
                     gains = torch.ones(rows, 1, device=device)
                     if level > 0:  # every clip at a level of its own, up to the vocoder's full level
                         peaks = level * (0.3 + 0.7 * torch.rand(rows, 1, device=device))
@@ -4236,6 +4249,14 @@ def stage_train(args) -> None:
                         quieter = 10 ** (-(4.0 + 10.0 * torch.rand(rows, 1, device=device)) / 20)
                         heard = heard + quieter * under
                         backed = True
+                    produced = 0
+                    if convert and (each or args.fx_share > 0):
+                        # what a produced song's lead is heard as: pitch correction, colour, a chorus or double,
+                        # echoes and throws, a hall or a plate; the dry voice is still what is asked for
+                        heard, chosen_fx = production_batch(heard, args.sample_rate, 1.0 if each else args.fx_share,
+                                                            frame_rate=rate, return_chosen=True)  # fmt: skip
+                        touched = touched | chosen_fx
+                        produced = int(chosen_fx.sum())
                     made = hear(wave, references, factor, heard)
                     frames, f0, semantic, said, voice = (made[k] for k in ("frames", "f0", "semantic", "said",
                                                                            "voice"))  # fmt: skip
@@ -4360,9 +4381,16 @@ def stage_train(args) -> None:
                     "asked for the teacher's rendition and the others for the real take")  # fmt: skip
             if backed and not counts["backed"]:
                 log("train: the first lesson with a second voice under the lead")
+            if produced and not counts["produced"]:
+                log(f"train: the first lesson on a produced vocal: {produced} of {rows} clips heard through pitch "
+                    "correction, colour, chorus, echoes or a hall, and asked for dry")  # fmt: skip
+            if tuned and not counts["tuned"]:
+                log(f"train: the first lesson in a pitch-corrected voice: {tuned} of {rows} clips sung with snaps")
             counts["pairs"] += int(paired)
             counts["forward"] += int(sum(forwards))
             counts["backed"] += int(backed)
+            counts["produced"] += produced
+            counts["tuned"] += tuned
             sizer.tick(rows)
             if step % 20 == 0:
                 log(
@@ -4380,7 +4408,8 @@ def stage_train(args) -> None:
                     f"conversion steps, {counts['prompt']} with a prompt, {counts['transposed']} transposed, "
                     f"{counts['cycled']} clips heard in another voice, {counts['pairs']} steps on the teacher's "
                     f"pairs ({counts['forward']} clips of them asked for the teacher's rendition), "
-                    f"{counts['backed']} steps with a second voice under the lead)")  # fmt: skip
+                    f"{counts['backed']} steps with a second voice under the lead, {counts['produced']} clips heard "
+                    f"as a produced vocal, {counts['tuned']} sung pitch-corrected)")  # fmt: skip
                 hub_push(args, reason=f"train step {step}")
                 if past_its_best():
                     finished_at = budget.hours
@@ -4569,10 +4598,13 @@ def stage_eval(args) -> None:
             "sketch on the melody asked for on the rest); the pitch, voice and glitch numbers above are then not "
             "the model's. What the model sang itself:")  # fmt: skip
     for kind, row in by_kind.items():
+        # no frame of the model's own singing near the melody: there is no pitch error to give, not 0 cents
+        cents = row["own_f0_rmse_cents"]
+        pitch = f"pitch {cents:.0f} cents" if math.isfinite(cents) else "no pitch near the melody to measure"
         log(f"eval, {kind}: {row['clips']} clips; the model's own singing passed the gates on "
-            f"{row['own_passed']:.0%}, pitch {row['own_f0_rmse_cents']:.0f} cents with {row['own_f0_gross']:.1%} of "
-            f"frames far off and {row['own_f0_missing']:.0%} without the pitch asked for, onsets kept "
-            f"{row['own_onsets']:.2f}; the take handed back on {row['handed_back']:.0%}")
+            f"{row['own_passed']:.0%}, {pitch} with {row['own_f0_gross']:.1%} of frames far off and "
+            f"{row['own_f0_missing']:.0%} without the pitch asked for, onsets kept {row['own_onsets']:.2f}; the "
+            f"take handed back on {row['handed_back']:.0%}")
     # the benchmark suite against the baselines, the change from the last run, results to the Hub; never stops
     # the run (a benchmark that cannot run is said, and the model is still pushed)
     try:
@@ -4674,7 +4706,8 @@ def stage_swap(args) -> None:
     song = song[:2] if song.shape[0] >= 2 else song[0]
     reference = read_wave(args.reference, args.sample_rate)
     mix, report = swap_voice(song, reference, args.sample_rate, converter=converter, key=key,
-                             reference_kind=args.reference_kind, backing=args.backing)  # fmt: skip
+                             reference_kind=args.reference_kind, backing=args.backing,
+                             fx=getattr(args, "fx", "keep"))  # fmt: skip
     out = Path(args.out or (root / "swap.wav"))
     write_wave(out, mix, args.sample_rate)
     log(f"written {out}\n{report.summary()}")
@@ -4819,6 +4852,15 @@ def main(argv: list[str] | None = None) -> int:
         help="train: share of the conversion batches that are pairs from the teacher (the rest are recordings)",
     )
     parser.add_argument(
+        "--fx-share", type=float, default=0.35,
+        help="train: share of the clips of a conversion batch heard through a produced vocal chain (pitch correction, "
+             "colour, chorus, echoes, reverb) while the dry voice is asked for",
+    )  # fmt: skip
+    parser.add_argument(
+        "--tuned-share", type=float, default=0.1,
+        help="train: share of the clips of a conversion batch whose voice is pitch-corrected, snaps and all",
+    )  # fmt: skip
+    parser.add_argument(
         "--distill-forward", type=float, default=0.5,
         help="train: share of a pair batch asked for the teacher's rendition; the rest are asked for the real take",
     )
@@ -4843,6 +4885,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--backing", default="keep", choices=["keep", "drop", "convert"],
         help="swap: what becomes of the vocals around the lead in a stereo song (harmonies, doubles)",
+    )  # fmt: skip
+    parser.add_argument(
+        "--fx", default="keep", choices=["keep", "dry", "off"],
+        help="swap: the production on the lead (echo, reverb, chorus, pitch correction, saturation, compression) is "
+             "taken off before the pitch and the words are read; keep puts it back on the new voice, dry does not",
     )  # fmt: skip
     args = parser.parse_args(argv)
     root = Path(args.root)

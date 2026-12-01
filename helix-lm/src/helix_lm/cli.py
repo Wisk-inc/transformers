@@ -316,7 +316,7 @@ def cmd_music(args: argparse.Namespace) -> None:
     both = read_channels(args.inputs[0], args.sample_rate)  # a stereo song: the lead is in the middle of it
     mix, report = swap_voice(both[:2] if both.shape[0] >= 2 else song, reference, args.sample_rate,
                              converter=converter, singer_reference=singer_reference, key=key,
-                             reference_kind=args.reference_kind, backing=args.backing)  # fmt: skip
+                             reference_kind=args.reference_kind, backing=args.backing, fx=args.fx)  # fmt: skip
     out = Path(args.out or "swap.wav")
     write_wave(out, mix, args.sample_rate)
     print(f"written {out}\n{report.summary()}")
@@ -664,6 +664,10 @@ def main(argv: list[str] | None = None) -> int:
     music.add_argument("--backing", default="keep", choices=["keep", "drop", "convert"],
                        help="swap, a stereo song: the voices spread around the lead are kept as they are, left out, "
                             "or sung in the new voice too")  # fmt: skip
+    music.add_argument("--fx", default="keep", choices=["keep", "dry", "off"],
+                       help="swap: the production on the lead (echo, reverb, chorus, pitch correction, saturation, "
+                            "compression) is measured and taken off before the pitch and words are read; keep puts it "
+                            "back on the new voice, dry leaves the new voice dry, off does neither")  # fmt: skip
     music.set_defaults(func=cmd_music)
 
     tristream = sub.add_parser("tristream", help="TriStream-2: sizes, a toy demo, the 96 GB molab program, benchmarks")

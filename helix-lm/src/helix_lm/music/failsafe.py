@@ -122,14 +122,20 @@ def frames_from_samples(positions: torch.Tensor, sample_rate: int, frame_rate: f
     return mask
 
 
-def crossfade_in(base: torch.Tensor, patch: torch.Tensor, span: torch.Tensor, sample_rate: int, frame_rate: float):
-    """Replace ``base`` by ``patch`` where the frame mask ``span`` is set, with 10 ms raised-cosine edges."""
+def crossfade_in(base: torch.Tensor, patch: torch.Tensor, span: torch.Tensor, sample_rate: int, frame_rate: float,
+                 edge_ms: float = 25.0) -> torch.Tensor:  # fmt: skip
+    """Replace ``base`` by ``patch`` where the frame mask ``span`` is set, with ``edge_ms`` edges by the law of
+    how alike the two are (:func:`helix_lm.music.seams.fade_gains`): a re-render and the take it replaces are
+    unrelated in phase, and an equal-gain switch between them lost level in the middle of every edge."""
+    from .seams import correlation, smooth_gate
+
     n = min(base.numel(), patch.numel())
-    gate = F.interpolate(span.float()[None, None], size=n, mode="nearest")[0, 0]
-    k = max(1, int(0.01 * sample_rate)) | 1
-    gate = F.avg_pool1d(F.pad(gate[None, None], (k // 2, k // 2), mode="replicate"), k, stride=1)[0, 0]
+    gate = F.interpolate(span.float().flatten()[None, None], size=n, mode="nearest")[0, 0]
+    gate = smooth_gate(gate, sample_rate, edge_ms)
+    rho = min(1.0, max(0.0, correlation(base[:n], patch[:n])))
+    norm = (gate.pow(2) + (1 - gate).pow(2) + 2 * rho * gate * (1 - gate)).sqrt()
     out = base.clone()
-    out[:n] = base[:n] * (1 - gate) + patch[:n] * gate
+    out[:n] = (base[:n] * (1 - gate) + patch[:n] * gate) / norm
     return out
 
 
