@@ -96,30 +96,134 @@ PAIRS_PER_SHARD = 2000                  # the teacher's renditions to one tar on
 #: the disk a training stage of each size needs at its peak (latest.pt, its backup, the copy being written and
 #: best.pt): what the teacher's pairs leave free
 CHECKPOINT_ROOM_GB = {"ts-765m": 46.0, "ts-300m": 19.0}  # 2.9.2: 35 left ts-765m 1.3 GB of margin at a save
-PULL_TRIES = 5                          # the run's first pull from the Hub, before it gives up
+PULL_TRIES = 8                          # the run's first pull from the Hub: 1, 2, 4, 8, 15, 15, 15 minutes apart
 PAIRS_FOR_FULL_SHARE = 2000             # train: fewer pairs than this get a smaller share of the batches
+#: a network fault (a timeout, a 429 or 5xx, a cut connection) is waited out this many times, from --retry-wait
+#: doubling up to half an hour (about an hour and a half in all), before it counts as a failure of the stage
+NETWORK_WAITS = 6
+#: the program ends with this code when the GPU's context broke (an illegal address, a device-side assert, an
+#: ECC error): no call to the card can work again in this process, and the cell starts a fresh one
+RESTART_CODE = 75
+#: the program ends with this code when its newest state could not be pushed to the Hub: it is only on the disk
+UNPUSHED_CODE = 5
+#: how long a forced push waits for one still on its way in the background; the library's uploads have no timeout
+PUSH_WAIT_SECONDS = 3600.0
+#: the texts of CUDA faults that leave the process's context unusable
+STICKY_CUDA = ("illegal memory access", "an illegal instruction", "misaligned address", "unspecified launch failure",
+               "device-side assert", "uncorrectable ECC", "CUBLAS_STATUS_EXECUTION_FAILED",
+               "CUDNN_STATUS_EXECUTION_FAILED", "AcceleratorError", "CUDA error: unknown error",
+               "CUDA error: an illegal", "CUDA error: launch failure")  # fmt: skip
 
 #: set by SIGTERM or the first Ctrl-C: every loop stops at its next step, saves, and the run pushes and ends
 STOP = threading.Event()
+#: when the first stop signal came (time.monotonic())
+STOP_AT = [0.0]
+#: the run's folder, set by main(): its ``stop`` file is a stop asked for, wherever the program is
+RUN_ROOT: Path | None = None
 
 
 def on_stop_signal(signum, frame) -> None:
-    """The first signal asks for a clean stop (finish the step, save, push); a second one stops at once."""
+    """The first signal asks for a clean stop (finish the step, save, push); a second one, 5 seconds or more
+    later, stops at once. A notebook's interrupt and a terminal's Ctrl-C reach a whole process group and the cell
+    passes the stop on as well: those come milliseconds apart and are one stop. Until 2.9.2 the second of them
+    ended the run in the middle of a step, before its last save."""
     if STOP.is_set():
+        if time.monotonic() - STOP_AT[0] < 5.0:
+            return
         raise KeyboardInterrupt
+    STOP_AT[0] = time.monotonic()
     STOP.set()
-    log(f"stop asked for (signal {signum}): finishing this step, then saving and pushing; again to stop at once")
+    with contextlib.suppress(Exception):  # the signal fell into a print: "reentrant call"
+        log(f"stop asked for (signal {signum}): finishing this step, then saving and pushing; again to stop at once")
 
 
 def stop_asked(root: Path | None = None) -> bool:
+    root = root if root is not None else RUN_ROOT
     return STOP.is_set() or (root is not None and (root / "stop").exists())
 
 
-def log(*parts) -> None:
+def pause(seconds: float, root: Path | None = None) -> bool:
+    """Wait ``seconds``, or less when a stop is asked for (a signal or the stop file); True when one was. A
+    plain sleep answered a stop only when it ended, after the cell that asked had given up and killed."""
+    whole = int(max(0.0, seconds))
+    for _ in range(whole):  # counted in sleeps of a second, not on a clock: a test's sleep returns at once
+        if stop_asked(root):
+            return True
+        time.sleep(1.0)
+    if seconds > whole and not stop_asked(root):
+        time.sleep(seconds - whole)
+    return stop_asked(root)
+
+
+def error_text(error: BaseException) -> str:
+    """``str(error)``, also for an error that cannot say itself: soundfile's error rebuilt by a batch worker from
+    its message wants a number in ``__str__`` and raised a TypeError there instead of naming the file."""
     try:
-        print(time.strftime("[%H:%M:%S]"), *parts, flush=True)
-    except (BrokenPipeError, ValueError):  # the cell that read the output is gone: the run still saves and pushes
-        quiet = os.open(os.devnull, os.O_WRONLY)
+        return str(error)
+    except Exception:
+        return " ".join(map(str, getattr(error, "args", ())))
+
+
+def transient(error: BaseException | None) -> bool:
+    """A network fault that passes: a timeout, a cut connection, a 408, 429 or 5xx, anywhere in the chain of
+    causes. A refused token (401, 403), a missing file (404), a full disk or a NaN are not."""
+    for _ in range(10):
+        if error is None:
+            return False
+        status = getattr(getattr(error, "response", None), "status_code", None)
+        if status is not None:
+            return int(status) in (408, 425, 429, 500, 502, 503, 504)
+        if isinstance(error, (ConnectionError, TimeoutError)):
+            return True
+        if type(error).__name__ in (
+            "ConnectTimeout", "ReadTimeout", "Timeout", "ConnectError", "ReadError", "RemoteProtocolError",
+            "ProtocolError", "URLError", "IncompleteRead", "ChunkedEncodingError", "MaxRetryError",
+            "RemoteDisconnected", "SSLError", "SSLEOFError", "NewConnectionError", "NameResolutionError",
+            "PoolTimeout", "WriteTimeout", "WriteError", "NetworkError", "TimeoutException",
+        ):  # fmt: skip
+            return True
+        error = error.__cause__ or error.__context__
+    return False
+
+
+def patiently(call, what: str, tries: int = 3, wait: float = 30.0):
+    """``call()``, tried again after ``wait``, then twice as long, when it fails with a network fault that passes
+    (:func:`transient`); any other fault, or the last one, is raised. For the checks and the stages that reach
+    the network once and would otherwise give up on a minute's outage."""
+    for attempt in range(tries):
+        try:
+            return call()
+        except Exception as error:
+            if attempt == tries - 1 or not transient(error):
+                raise
+            log(f"{what}: {type(error).__name__} ({error_text(error)[:80]}); tried again in "
+                f"{wait * 2**attempt:.0f} s")  # fmt: skip
+            if pause(wait * 2**attempt):
+                raise
+    return None
+
+
+#: every line the run logs also goes to this file (``<root>/run.log``, set by main()): a run that outlives the
+#: cell that started it can still be followed (``tail -f``), and the Hub keeps a copy with each push
+LOG_FILE: Path | None = None
+LOG_FILE_LIMIT = 100_000_000  # bytes; the file is then moved to run.log.1 and a new one begun
+
+
+def log(*parts) -> None:
+    line = " ".join([time.strftime("[%H:%M:%S]"), *map(str, parts)])
+    if LOG_FILE is not None:
+        with contextlib.suppress(Exception):
+            if LOG_FILE.exists() and LOG_FILE.stat().st_size > LOG_FILE_LIMIT:
+                os.replace(LOG_FILE, LOG_FILE.with_name(LOG_FILE.name + ".1"))
+            with open(LOG_FILE, "a", encoding="utf-8", errors="backslashreplace") as handle:
+                handle.write(line + "\n")
+    try:
+        print(line, flush=True)
+    except UnicodeEncodeError:  # a file name the output's encoding cannot show: shown escaped, the run goes on
+        with contextlib.suppress(Exception):
+            print(line.encode("ascii", "backslashreplace").decode("ascii"), flush=True)
+    except (BrokenPipeError, ValueError, OSError):  # the cell that read the output is gone: the run still saves
+        quiet = os.open(os.devnull, os.O_WRONLY)  # and pushes (until 2.9.2 a name it could not encode did this too)
         os.dup2(quiet, 1)
         os.dup2(quiet, 2)
 
@@ -168,21 +272,30 @@ def stops(say):
 
 
 def should_stop() -> bool:
-    """For the long loops of the data and prepare stages: the session is about to end, or a stop was asked for."""
-    return STOP.is_set() or session().wrap_up()
+    """For the long loops of the data and prepare stages: the session is about to end, or a stop was asked for
+    (a signal, or the stop file)."""
+    return stop_asked() or session().wrap_up()
 
 
 def stop_if_session_ends(args, what: str) -> None:
     """After a stage saved its checkpoint: when the session is about to end, push everything and stop the run.
-    The next session pulls it back and goes on. When a stop was asked for (SIGTERM, Ctrl-C), the same, as an
-    interruption: the checkpoint just saved holds every step done."""
+    The next session pulls it back and goes on. A push that fails is tried again while the session has more than
+    six minutes left, and the run says truly whether it went (until 2.9.2 it said "pushed" either way). When a
+    stop was asked for (SIGTERM, Ctrl-C, the stop file), the same, as an interruption: the checkpoint just saved
+    holds every step done."""
     from helix_lm.molab import SessionEnding
 
-    if STOP.is_set():
+    if stop_asked():
         raise KeyboardInterrupt(f"{what}: saved; stopping as asked")
     if session().wrap_up():
-        hub_push(args, force=True, reason="session end")
-        raise SessionEnding(f"{what}: saved and pushed before the session ends", pushed=True)
+        pushed = hub_push(args, force=True, reason="session end")
+        while not pushed and getattr(args, "hf_repo", "") and token() and session().left_hours() * 60.0 > 6.0:
+            log("!! hub: the push before the session ends did not go through; tried again in a minute")
+            if pause(60.0):
+                break
+            pushed = hub_push(args, force=True, reason="session end")
+        said = "saved and pushed" if pushed else "saved here, NOT pushed"
+        raise SessionEnding(f"{what}: {said} before the session ends", pushed=pushed)
 
 
 def benchmark_singer(singer: str) -> bool:
@@ -241,9 +354,20 @@ def wanted_sources(root: Path, args) -> list[str]:
 
 
 def missing_sources(root: Path, args) -> list[str]:
+    """The sources the run wants that are not whole on the disk. The speech counts by its archives: one of five
+    on the disk (a Hub blip during the others) was the whole source until 2.9.2, and the run kept a fifth of its
+    speech without a word."""
     found_file = root / "data_found.json"
-    found = json.loads(found_file.read_text()) if found_file.exists() else {}
-    return [n for n in wanted_sources(root, args) if found.get(n, 0) <= 0 or not source_on_disk(root / "raw" / n)]
+    try:
+        found = json.loads(found_file.read_text()) if found_file.exists() else {}
+    except (OSError, ValueError):  # cut short by a kill: everything is looked at again
+        found = {}
+    wanted = wanted_sources(root, args)
+    gone = [n for n in wanted if found.get(n, 0) <= 0 or not source_on_disk(root / "raw" / n)]
+    speech = "emilia-yodas"
+    if speech in wanted and speech not in gone and found.get(speech, 0) < emilia_shards(args.emilia_hours):
+        gone.append(speech)
+    return gone
 
 
 def pid_alive(pid: int) -> bool:
@@ -259,21 +383,27 @@ def pid_alive(pid: int) -> bool:
 def take_lock(root: Path) -> bool:
     """One run per root. A notebook cell stopped and started again leaves the first process alive: two runs on
     one folder race on the same downloads and checkpoints, so the second refuses to start while the first lives."""
+    from helix_lm.molab import command_line, process_start
+
     lock = root / "run.lock"
     if lock.exists():
         try:
             holder = json.loads(lock.read_text())
             pid = int(holder.get("pid", 0))
         except Exception:
-            pid = 0
-        from helix_lm.molab import command_line
-
-        mine = not Path("/proc").is_dir() or "tristream_molab" in command_line(pid)  # not a pid reused since
+            holder, pid = {}, 0
+        since, began = holder.get("since"), process_start(pid) if pid else None
+        if since is not None and began is not None:
+            mine = abs(began - float(since)) < 2.0  # the very process that took the lock, not a pid reused since
+        else:  # a lock from before 2.9.2, or no /proc: the program's own command line (not the cell's file name)
+            line = command_line(pid)
+            mine = not Path("/proc").is_dir() or bool(re.search(r"tristream_molab(\.py)?(\s|$)", line))
         if pid and pid != os.getpid() and pid_alive(pid) and mine:
             log(f"!! another run (pid {pid}, started {holder.get('started', '?')}) holds {root}")
             log("   stop it first (restart the notebook kernel, or kill that pid), or delete run.lock")
             return False
-    lock.write_text(json.dumps({"pid": os.getpid(), "started": time.strftime("%Y-%m-%d %H:%M:%S")}))
+    lock.write_text(json.dumps({"pid": os.getpid(), "since": process_start(os.getpid()),
+                                "started": time.strftime("%Y-%m-%d %H:%M:%S")}))  # fmt: skip
 
     def release() -> None:
         try:
@@ -363,11 +493,15 @@ class Budget:
     not 48 again."""
 
     def __init__(self, hours: float, elapsed: float = 0.0) -> None:
-        self.hours, self.before, self.start = hours, elapsed, time.time()
+        self.hours, self.before, self.start = hours, elapsed, time.monotonic()
+
+    def restart(self) -> None:
+        """The hours count from now: training, not the set-up before it."""
+        self.start = time.monotonic()
 
     @property
-    def elapsed(self) -> float:
-        return self.before + (time.time() - self.start) / 3600
+    def elapsed(self) -> float:  # a clock set back or forward (NTP on a new machine) changes no budget
+        return self.before + (time.monotonic() - self.start) / 3600
 
     @property
     def remaining(self) -> float:
@@ -481,6 +615,11 @@ def make_room(path: Path) -> None:
         log(f"!! disk: {stale.name} deleted to make room")
         stale.unlink(missing_ok=True)
     finish_push()
+    for thread in STALLED:  # a push left behind holds hard links of checkpoints replaced since: GBs each
+        folder = getattr(thread, "folder", None)
+        if folder is not None and Path(folder).exists():
+            log(f"!! disk: the files of a push left behind ({Path(folder).name}) deleted to make room")
+            shutil.rmtree(folder, ignore_errors=True)
 
 
 def all_finite(*modules) -> bool:
@@ -504,6 +643,9 @@ class Watch:
     def __init__(self, what: str, device) -> None:
         self.what, self.device, self.bad, self.skipped = what, device, 0, 0
         self.bf16 = device.type == "cuda" or os.environ.get("HELIX_FORCE_BF16") == "1"
+        # full precision is a cure, not a sentence: bf16 is tried again after this many good steps (0: not now),
+        # twice as many after each fall back. Until 2.9.2 one burst of bad steps halved the speed until a restart
+        self.good, self.retry_bf16, self.fallbacks = 0, 0, 0
 
     def cast(self):
         import torch
@@ -516,17 +658,29 @@ class Watch:
 
         if bool(torch.isfinite(value).all()):
             self.bad = 0
+            self.good += 1
+            if self.retry_bf16 and self.good >= self.retry_bf16:
+                log(f"{self.what}: {self.good:,} good steps in full precision; trying bf16 again")
+                self.bf16, self.good, self.retry_bf16 = True, 0, 0
             return True
+        self.good = 0
         self.bad += 1
         self.skipped += 1
         if self.bad == 1 or self.bad % 5 == 0:
             log(f"!! {self.what}: a loss or gradient that is not a number; step skipped ({self.bad} in a row)")
         if self.bad >= BAD_STEPS_LIMIT:
-            raise RuntimeError(f"{self.what}: {self.bad} steps in a row gave a loss that is not a number")
+            raise Diverged(f"{self.what}: {self.bad} steps in a row gave a loss that is not a number")
         if self.bf16 and self.bad >= BAD_STEPS_LIMIT // 2:
             self.bf16 = False
-            log(f"!! {self.what}: {self.bad} such steps in a row in bf16; going on in full precision")
+            self.retry_bf16 = 2000 * 2 ** min(self.fallbacks, 4)
+            self.fallbacks += 1
+            log(f"!! {self.what}: {self.bad} such steps in a row in bf16; going on in full precision (bf16 is tried "
+                f"again after {self.retry_bf16:,} good steps)")  # fmt: skip
         return False
+
+
+class Diverged(RuntimeError):
+    """A training stage whose loss stopped being a number for BAD_STEPS_LIMIT steps in a row."""
 
 
 def save_checkpoint(obj: dict, path: Path, backup: bool = True) -> None:
@@ -569,6 +723,13 @@ def save_checkpoint(obj: dict, path: Path, backup: bool = True) -> None:
         side["backend"] = obj["backend"]
     if obj.get("finished_at") is not None:  # the stage ended before its hours did, at this many hours asked for
         side["finished_at"] = float(obj["finished_at"])
+    for key in ("units_id", "supersedes", "score"):  # the units a model learned on; a step gone back from; a score
+        if obj.get(key) is not None:
+            side[key] = obj[key]
+    with contextlib.suppress(Exception):  # who wrote it: a resumed state says what it was made by
+        import helix_lm
+
+        side["version"] = helix_lm.__version__
     side_tmp = path.with_suffix(f".json.{os.getpid()}.tmp")
     side_tmp.write_text(json.dumps(side))
     os.replace(side_tmp, path.with_suffix(".json"))
@@ -595,11 +756,42 @@ def warn_if_codec_moved(root: Path, ckpt: Path, what: str) -> None:
         )
 
 
+def usable_cores() -> int:
+    """The CPUs this process may really use: its affinity mask, and a cgroup CPU quota when there is one. In a
+    container os.cpu_count() is the host's count (a 24-CPU slice of a 224-core node says 224), and a feeder
+    sized by it starves the thread that feeds the GPU."""
+    try:
+        cores = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        cores = os.cpu_count() or 4
+    try:  # cgroup v2: "max 100000" or "2400000 100000"
+        quota, period = Path("/sys/fs/cgroup/cpu.max").read_text().split()[:2]
+        if quota != "max":
+            cores = min(cores, max(1, int(quota) // int(period)))
+    except (OSError, ValueError):
+        try:  # cgroup v1
+            quota = int(Path("/sys/fs/cgroup/cpu/cpu.cfs_quota_us").read_text())
+            period = int(Path("/sys/fs/cgroup/cpu/cpu.cfs_period_us").read_text())
+            if quota > 0:
+                cores = min(cores, max(1, quota // period))
+        except (OSError, ValueError):
+            pass
+    return max(1, cores)
+
+
 def loader_workers(requested: int = 0) -> int:
     """CPU threads that build batches: every core but two (one feeds the GPU, one is for the system)."""
     if requested > 0:
         return requested
-    return max(2, min(32, (os.cpu_count() or 4) - 2))
+    return max(2, min(32, usable_cores() - 2))
+
+
+#: what a feeder that is gone says (a worker killed, a worker that stopped answering): the feeder then goes on
+#: in threads. Any other error came from building a batch and is raised as it is
+FEEDER_GONE = ("DataLoader worker", "DataLoader timed out", "Pin memory thread exited")
+#: seconds a feeder may give nothing before it counts as stuck: worker processes then give way to threads, and
+#: threads raise, so that the stage starts again (until 2.9.2 a stuck feeder held the run for ever, silently)
+FEED_PATIENCE = {"process": 300.0, "thread": 900.0}
 
 
 def _pin(data):
@@ -706,7 +898,12 @@ class Prefetcher:
                 mode = "process"
         self.mode = mode
         if mode == "process":
-            self._start_processes()
+            try:
+                self._start_processes()
+            except Exception as error:  # fork refused (memory, a process limit): threads do the same work
+                self.log(f"  batch worker processes could not start ({error_text(error)[:80]}); threads instead")
+                self._stop_processes()
+                self._start_threads(self.workers)
         else:
             self._start_threads(self.workers if on_gpu or mode == "thread-forced" else 1)
 
@@ -732,8 +929,16 @@ class Prefetcher:
             pin_memory=self.device is not None and self.device.type == "cuda",
             prefetch_factor=4,
             persistent_workers=False,
+            timeout=FEED_PATIENCE["process"],  # a worker that stops answering: threads take over
         )
         self.it = iter(loader)
+        # torch's SIGCHLD handler raises a worker's death wherever the main thread is at that moment: inside a
+        # training step, a score or a save, where nothing expects it. Without it next() notices within seconds
+        # and the feeder goes on in threads, as it was meant to
+        import signal
+
+        with contextlib.suppress(ValueError, OSError, AttributeError):
+            signal.signal(signal.SIGCHLD, signal.SIG_DFL)
 
     # -- threads
     def _start_threads(self, n: int) -> None:
@@ -770,13 +975,25 @@ class Prefetcher:
         if self.mode == "process":
             try:
                 return next(self.it).data
-            except RuntimeError as error:
-                if "DataLoader worker" not in str(error):
-                    raise
-                self.log(f"  a batch worker process died ({str(error)[:100]}); switching to threads")
+            except Exception as error:
+                text = error_text(error)
+                if not any(sign in text for sign in FEEDER_GONE):
+                    # an error inside make(), rebuilt by torch from its text: raised plain and printable (a
+                    # soundfile error rebuilt that way could not even say its own message)
+                    raise RuntimeError(f"{type(error).__name__}: {text}") from None
+                self.log(f"  the batch worker processes stopped ({text[:100]}); switching to threads")
                 self._stop_processes()
                 self._start_threads(self.workers)
-        item = self.queue.get()
+        began = time.monotonic()
+        while True:
+            try:
+                item = self.queue.get(timeout=5.0)
+                break
+            except queue.Empty:
+                waited = time.monotonic() - began
+                if not any(thread.is_alive() for thread in self.threads) or waited > FEED_PATIENCE["thread"]:
+                    raise RuntimeError(f"no batch from the {len(self.threads)} batch threads in {waited:.0f} s; "
+                                       "the stage starts again") from None  # fmt: skip
         if isinstance(item, Exception):
             raise item
         return item
@@ -821,7 +1038,8 @@ class Prefetcher:
     def _stop_processes(self) -> None:
         it, self.it = self.it, None
         if it is not None and hasattr(it, "_shutdown_workers"):
-            it._shutdown_workers()
+            with contextlib.suppress(Exception):  # workers already gone
+                it._shutdown_workers()
 
     def close(self) -> None:
         """Stop every worker and wait for it: a thread killed mid-computation at exit aborts the program."""
@@ -899,7 +1117,10 @@ class BatchSizer:
 
 
 def gpu_max() -> None:
-    """The settings that let a Blackwell card run flat out: TF32 matmuls, cuDNN autotuning, high precision mode."""
+    """The settings that let a Blackwell card run flat out: TF32 matmuls, cuDNN autotuning, high precision mode.
+    And room kept for the libraries: PyTorch's allocator may take 95 % of the card, so cuFFT plans, cuBLAS and
+    cuDNN workspaces (allocated beside it) never find it full; on a full card they fail with a plain
+    RuntimeError ("CUFFT_ALLOC_FAILED") that no out-of-memory handler caught."""
     import torch
 
     if torch.cuda.is_available():
@@ -907,6 +1128,25 @@ def gpu_max() -> None:
         torch.backends.cudnn.allow_tf32 = True
         torch.backends.cudnn.benchmark = True
         torch.set_float32_matmul_precision("high")
+        with contextlib.suppress(Exception):
+            torch.cuda.set_per_process_memory_fraction(0.95)
+        with contextlib.suppress(Exception):  # a plan may hold card memory: the cache is kept small
+            torch.backends.cuda.cufft_plan_cache.max_size = 256
+
+
+#: what a CUDA library says when it ran out of card memory: an out-of-memory too, though not raised as one
+OOM_SIGNS = ("out of memory", "CUFFT_ALLOC_FAILED", "CUBLAS_STATUS_ALLOC_FAILED", "CUDNN_STATUS_ALLOC_FAILED",
+             "CUDNN_STATUS_NOT_ENOUGH_WORKSPACE", "cudaErrorMemoryAllocation")  # fmt: skip
+
+
+def out_of_memory(error: BaseException) -> bool:
+    """An out-of-memory error, also when a CUDA library (cuFFT, cuBLAS, cuDNN) ran out and said so as a plain
+    RuntimeError."""
+    import torch
+
+    if isinstance(error, (torch.cuda.OutOfMemoryError, MemoryError)):
+        return True
+    return isinstance(error, RuntimeError) and any(sign in error_text(error) for sign in OOM_SIGNS)
 
 
 def extract_archives(folder: Path, delete: bool = False) -> int:
@@ -1012,6 +1252,15 @@ def hub_api():
     return HfApi(token=tok)
 
 
+def repo_missing(error: BaseException) -> bool:
+    """The Hub says the repo is not there (or not there for this token): a new run, nothing to pull."""
+    try:
+        from huggingface_hub.errors import RepositoryNotFoundError
+    except ImportError:  # an older huggingface_hub
+        from huggingface_hub.utils import RepositoryNotFoundError
+    return isinstance(error, RepositoryNotFoundError)
+
+
 def checkpoint_files(root: Path, size: str, backups: bool = True) -> list[tuple[Path, str]]:
     """``(file on disk, path on the Hub)`` of every checkpoint, each followed by its backup; then ``best.pt``,
     the averaged weights that scored best on held-out clips (a kept copy itself: it has no backup)."""
@@ -1042,23 +1291,52 @@ def hub_pull(args) -> None:
     try:
         files = set(api.list_repo_files(args.hf_repo))
     except Exception as error:
-        log(f"hub: nothing to pull ({type(error).__name__}: {str(error)[:80]})")
+        if not repo_missing(error):
+            # a timeout, a 429 or a 5xx: main() waits and tries again. Until 2.9.2 any fault here read as an empty
+            # repo: the run started from nothing, and its first push wrote over the Hub's newer checkpoints and
+            # squashed their history, which cannot be undone
+            raise
+        log(f"hub: nothing to pull ({args.hf_repo} does not exist yet, or this token cannot see it)")
         return
     cache = root / "hf" / "pull"
+    sides: dict[str, dict] = {}
+
+    def remote_meta_of(remote: str) -> dict:
+        side = remote[:-3] + ".json"
+        if side not in files:
+            return {"step": 0, "hours": 0.0}
+        if side not in sides:
+            got = hf_hub_download(args.hf_repo, side, token=token(), local_dir=str(cache))
+            sides[side] = json.loads(Path(got).read_text())
+        return sides[side]
+
+    # a singing model goes with the content units it learned on: the codec comes from the Hub when the model the
+    # run goes on from (the Hub's or this machine's, whichever has more steps) was trained on the units of the
+    # Hub's codec and not on those of the codec here (a disk kept from an earlier session, a refit). A codec of
+    # the pretrained backend is always step 1: compared by steps alone, the one here was kept (2.9.2)
+    model = f"checkpoints/runs/{args.size}/latest.pt"
+    here = checkpoint_meta(root / "runs" / args.size / "latest.pt")
+    there = remote_meta_of(model) if model in files else {"step": -1}
+    trained_on = (there if there.get("step", -1) > here.get("step", -1) else here).get("units_id")
     pulled = 0
     for local, remote in checkpoint_files(root, args.size):
         if remote not in files:
             continue
-        remote_meta = {"step": 0, "hours": 0.0}
-        side = remote[:-3] + ".json"
-        if side in files:
-            remote_meta = json.loads(
-                Path(hf_hub_download(args.hf_repo, side, token=token(), local_dir=str(cache))).read_text()
-            )
+        remote_meta = remote_meta_of(remote)
         local_meta = checkpoint_meta(local)
-        if local.exists() and local_meta.get("step", 0) >= remote_meta.get("step", 0):
+        newer = not local.exists() or (local_meta.get("step", 0) < remote_meta.get("step", 0)
+                                        and remote_meta.get("step", 0) > local_meta.get("supersedes", -1))  # fmt: skip
+        units = (
+            remote == "checkpoints/codec/codec.pt" and trained_on is not None and local.exists()
+            and local_meta.get("units_id") != trained_on and remote_meta.get("units_id") == trained_on
+        )  # fmt: skip
+        if not newer and not units:
             continue
-        log(f"hub: pulling {remote} (step {remote_meta.get('step')}, {remote_meta.get('hours', 0):.1f} h)")
+        if units:
+            log("hub: the singing model learned on the content units of the Hub's codec.pt, not on this one's: the "
+                "Hub's comes in its place")  # fmt: skip
+        log(f"hub: pulling {remote} (step {remote_meta.get('step')}, {remote_meta.get('hours', 0):.1f} h, saved "
+            f"{remote_meta.get('saved', '?')} by helix-lm {remote_meta.get('version', 'before 2.9.2')})")  # fmt: skip
         got = Path(hf_hub_download(args.hf_repo, remote, token=token(), local_dir=str(cache)))
         local.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(got), str(local))
@@ -1208,11 +1486,12 @@ def model_card(root: Path, args) -> str:
     )
 
 
-def push_snapshot(root: Path, size: str) -> list[tuple[Path, str]] | None:
-    """Hard links of every checkpoint (and its sidecar) under ``root/push``: an upload in the background reads
-    these while training replaces the real files. None on a disk without hard links."""
-    folder = root / "push"
-    shutil.rmtree(folder, ignore_errors=True)
+def push_snapshot(root: Path, size: str) -> tuple[Path, list[tuple[Path, str]]] | None:
+    """Hard links of every checkpoint (and its sidecar) in a folder of their own under ``root/push``: an upload
+    in the background reads these while training replaces the real files. Each push has its own folder, so a
+    stalled upload left behind never has its files taken away by the next one. None on a disk without hard
+    links."""
+    folder = root / "push" / f"{time.time():.3f}"
     files = []
     try:
         for local, remote in checkpoint_files(root, size):
@@ -1225,7 +1504,7 @@ def push_snapshot(root: Path, size: str) -> list[tuple[Path, str]] | None:
     except OSError:
         shutil.rmtree(folder, ignore_errors=True)
         return None
-    return files
+    return folder, files
 
 
 def push_files(root: Path, size: str) -> list[tuple[Path, str]]:
@@ -1244,24 +1523,93 @@ def remote_size(info) -> int:
     return int(size or getattr(info, "size", 0) or 0)
 
 
-def push_problem(api, repo: str, files: list[tuple[Path, str]]) -> str | None:
-    """None when every checkpoint just pushed is on the Hub with the size it has on disk, else what is wrong."""
+def remote_sha256(info) -> str | None:
+    """The sha256 of a large file on the Hub from its listing entry, when the listing gives one."""
+    lfs = getattr(info, "lfs", None)
+    found = (lfs.get("sha256") if isinstance(lfs, dict) else getattr(lfs, "sha256", None)) if lfs else None
+    return str(found) if found else None
+
+
+def push_problem(api, repo: str, files: list[tuple[Path, str]], sums: dict | None = None) -> str | None:
+    """None when every checkpoint just pushed is on the Hub with the size it has on disk, and with the sha256
+    the upload computed when the listing gives one (every checkpoint of a model has the same size, so an older
+    file passed a check of sizes alone), else what is wrong."""
     want = {name: path.stat().st_size for path, name in files if name.endswith(".pt") and path.exists()}
     if not want:
         return None
     try:
-        have = {info.path: remote_size(info) for info in api.get_paths_info(repo, list(want))}
+        infos = {info.path: info for info in api.get_paths_info(repo, list(want))}
     except Exception as error:
-        return f"the pushed files could not be checked ({type(error).__name__}: {str(error)[:60]})"
+        return f"the pushed files could not be checked ({type(error).__name__}: {error_text(error)[:60]})"
     for name, size in want.items():
-        if have.get(name) != size:
-            return f"{name} has {have.get(name, 0):,} bytes on the Hub and {size:,} on disk"
+        info = infos.get(name)
+        have = remote_size(info) if info is not None else 0
+        if have != size:
+            return f"{name} has {have:,} bytes on the Hub and {size:,} on disk"
+        theirs, ours = remote_sha256(info), (sums or {}).get(name)
+        if theirs and ours and theirs != ours:
+            return f"{name} on the Hub is not the file pushed (sha256 {theirs[:12]} there, {ours[:12]} here)"
     return None
 
 
-def push_now(args, root: Path, reason: str, files: list[tuple[Path, str]], snapshot: bool = False) -> bool:
-    """One push: the model card, the markers, the manifests, the eval and ``files``. The history is squashed
-    only after the checkpoints were found on the Hub with their sizes. Never raises."""
+def hub_ahead(api, repo: str, root: Path, files: list[tuple[Path, str]], size: str | None = None) -> str | None:
+    """What the Hub holds further on than this machine: a checkpoint whose sidecar there counts more steps than
+    the one about to replace it (a second machine on the same repo, or a run that started behind the Hub), or a
+    codec with other content units than the Hub's while the Hub's singing model learned on the Hub's and no model
+    of this machine replaces it. None when nothing is. Raises when the Hub's sidecars cannot be read: a push that
+    cannot check does not write. A sidecar may say it ``supersedes`` a step (a stage that went back to its backup
+    after its loss blew up): the Hub's file up to that step is then not further on."""
+    sides = {name: path for path, name in files if name.startswith("checkpoints/") and name.endswith(".json")}
+    if not sides:
+        return None
+    models = {name.rsplit("/", 1)[0] + "/latest.json" for name in sides if name.startswith("checkpoints/runs/")}
+    if size:  # the Hub's singing model, also when this push carries none (the units stage)
+        models.add(f"checkpoints/runs/{size}/latest.json")
+    asked = sorted(set(sides) | models)
+    there = {info.path for info in api.get_paths_info(repo, asked)}
+
+    def theirs_of(name: str) -> dict:
+        got = api.hf_hub_download(repo, name, local_dir=str(root / "hf" / "ahead"))
+        return json.loads(Path(got).read_text())
+
+    theirs = {name: theirs_of(name) for name in asked if name in there}
+    ours = {name: json.loads(path.read_text()) for name, path in sides.items()}
+    for name, mine in ours.items():
+        if name not in theirs:
+            continue
+        step = int(theirs[name].get("step", 0))
+        if step > int(mine.get("step", 0)) and step > int(mine.get("supersedes", -1)):
+            return (f"{name}: step {step} on the Hub (saved {theirs[name].get('saved', '?')}), {mine.get('step', 0)} "
+                    "here")  # fmt: skip
+    codec = "checkpoints/codec/codec.json"
+    if codec in ours and codec in theirs:
+        mine_units, hub_units = ours[codec].get("units_id"), theirs[codec].get("units_id")
+        if mine_units and hub_units and mine_units != hub_units:
+            hub_models = [n for n in theirs if n.startswith("checkpoints/runs/") and n.endswith("latest.json")
+                          and theirs[n].get("units_id") == hub_units]  # fmt: skip
+            replaced = [n for n in hub_models if ours.get(n, {}).get("units_id") == mine_units]
+            if len(replaced) < len(hub_models):
+                return (f"{codec}: its content units ({mine_units}) are not the Hub's ({hub_units}), and the Hub's "
+                        "singing model learned on the Hub's")  # fmt: skip
+    return None
+
+
+def safe_model_card(root: Path, args) -> str:
+    """The model card; a short one when the full card cannot be written (a cut-short summary.json once made
+    every push fail)."""
+    try:
+        return model_card(root, args)
+    except Exception as error:
+        log(f"hub: the model card could not be written ({type(error).__name__}: {error_text(error)[:80]}); a "
+            "short one goes instead")  # fmt: skip
+        return (f"# TriStream-V2-SVS\n\nThe live state of a TriStream-2 `{getattr(args, 'size', '?')}` training run "
+                "(the full page could not be written this time; it comes back with the next push).\n")
+
+
+def push_now(args, root: Path, reason: str, files: list[tuple[Path, str]], snapshot: Path | None = None) -> bool:
+    """One push: the model card, the markers, the manifests, the eval and ``files``. Nothing is written when
+    the Hub holds a checkpoint further on than this machine's (:func:`hub_ahead`). The history is squashed only
+    after the checkpoints were found on the Hub with their sizes and hashes. Never raises."""
     global LAST_PUSH
     try:
         from huggingface_hub import CommitOperationAdd
@@ -1271,14 +1619,30 @@ def push_now(args, root: Path, reason: str, files: list[tuple[Path, str]], snaps
             api.create_repo(args.hf_repo, exist_ok=True, private=not args.public)
         except Exception as error:  # a token that may write but not create: the repo exists, carry on
             log(f"hub: create_repo skipped ({type(error).__name__})")
-        ops = [CommitOperationAdd(path_in_repo="README.md", path_or_fileobj=model_card(root, args).encode())]
+        try:
+            ahead = hub_ahead(api, args.hf_repo, root, files, getattr(args, "size", None))
+        except Exception as error:
+            ahead = (f"the Hub's checkpoints could not be compared with these ({type(error).__name__}: "
+                     f"{error_text(error)[:60]})")  # fmt: skip
+        if ahead:
+            LAST_PUSH = 0.0
+            PUSH_REFUSED.append(ahead)
+            log(f"!! hub: not pushed, so as not to write over what the Hub holds: {ahead}")
+            return False
+        PUSH_REFUSED.clear()
+        ops = [CommitOperationAdd(path_in_repo="README.md", path_or_fileobj=safe_model_card(root, args).encode())]
         small = list((root / "markers").glob("*")) + list((root / "eval").glob("*.json"))
         small += list((root / "prepared").rglob("manifest.json")) + list((root / "prepared").glob("summary.json"))
         small += [p for p in (root / "data_found.json", root / "codec" / "audit.json") if p.exists()]
         for path in small:
             if path.is_file():
                 ops.append(CommitOperationAdd(path_in_repo=str(path.relative_to(root)), path_or_fileobj=str(path)))
-        ops += [CommitOperationAdd(path_in_repo=name, path_or_fileobj=str(path)) for path, name in files]
+        big = [CommitOperationAdd(path_in_repo=name, path_or_fileobj=str(path)) for path, name in files]
+        ops += big
+        sums = {}
+        for op in big:
+            with contextlib.suppress(Exception):
+                sums[op.path_in_repo] = op.upload_info.sha256.hex()
         for attempt in range(3):
             try:
                 api.create_commit(
@@ -1286,12 +1650,13 @@ def push_now(args, root: Path, reason: str, files: list[tuple[Path, str]], snaps
                 )
                 break
             except Exception as error:
-                log(f"hub: push attempt {attempt + 1} failed ({type(error).__name__}: {str(error)[:80]})")
-                time.sleep(30 * (attempt + 1))
+                log(f"hub: push attempt {attempt + 1} failed ({type(error).__name__}: {error_text(error)[:80]})")
+                if attempt < 2:
+                    time.sleep(30 * (attempt + 1))
         else:
             LAST_PUSH = 0.0  # tried again with the next checkpoint
             return False
-        problem = push_problem(api, args.hf_repo, files)
+        problem = push_problem(api, args.hf_repo, files, sums)
         if problem:
             log(f"!! hub: {problem}; the history is kept as it is and the push is tried again")
             LAST_PUSH = 0.0
@@ -1300,26 +1665,50 @@ def push_now(args, root: Path, reason: str, files: list[tuple[Path, str]], snaps
             try:
                 api.super_squash_history(args.hf_repo)
             except Exception as error:
-                log(f"hub: history not squashed ({type(error).__name__})")
+                log(f"hub: history not squashed ({type(error).__name__}: {error_text(error)[:80]})")
         LAST_PUSH = time.time()
         log(f"hub: pushed ({reason}) to https://huggingface.co/{args.hf_repo}, checked")
         return True
     except Exception as error:
         LAST_PUSH = 0.0
-        log(f"hub: push failed ({type(error).__name__}: {str(error)[:100]}); the run continues")
+        log(f"hub: push failed ({type(error).__name__}: {error_text(error)[:100]}); the run continues")
         return False
     finally:
-        if snapshot:
-            shutil.rmtree(root / "push", ignore_errors=True)
+        if snapshot is not None:
+            shutil.rmtree(snapshot, ignore_errors=True)
+            with contextlib.suppress(OSError):  # the pushes' folder, when no other push holds one there
+                snapshot.parent.rmdir()
 
 
-def finish_push() -> None:
-    """Wait for a push still going in the background (before a forced push, and before the program ends)."""
+#: when the push in the background started (time.monotonic())
+PUSH_STARTED = [0.0]
+#: why the last push was refused (the Hub holds a state further on than this machine), when it was
+PUSH_REFUSED: list = []
+#: pushes in the background given up on: an upload that never returned
+STALLED: list = []
+
+
+def finish_push(timeout: float | None = None) -> bool:
+    """Wait for a push still going in the background (before a forced push, and before the program ends), until
+    PUSH_WAIT_SECONDS after it started at most. The library's uploads have no timeout of their own: until 2.9.2 a
+    stalled one held every later push, and the end of the run, for ever. One still going then is left behind
+    (the next push uploads from the files themselves). True when nothing is still going."""
     global PUSHING
-    if PUSHING is not None and PUSHING.is_alive():
+    thread = PUSHING
+    if thread is not None and thread.is_alive():
+        if timeout is None:
+            timeout = max(60.0, PUSH_WAIT_SECONDS - (time.monotonic() - PUSH_STARTED[0]))
         log("hub: waiting for the push in the background to finish")
-        PUSHING.join()
+        thread.join(timeout)
+        if thread.is_alive():
+            log(f"!! hub: the push in the background has not finished after "
+                f"{(time.monotonic() - PUSH_STARTED[0]) / 60:.0f} minutes; it is left behind and the next push "
+                "goes without it")  # fmt: skip
+            STALLED.append(thread)
+            PUSHING = None
+            return False
     PUSHING = None
+    return True
 
 
 def hub_push(args, force: bool = False, reason: str = "checkpoint") -> bool:
@@ -1338,14 +1727,39 @@ def hub_push(args, force: bool = False, reason: str = "checkpoint") -> bool:
         finish_push()
         return push_now(args, root, reason, push_files(root, args.size))
     if PUSHING is not None and PUSHING.is_alive():
-        return False  # the last push is still on its way; this checkpoint goes with the next one
-    files = push_snapshot(root, args.size)
-    if files is None:
+        running = (time.monotonic() - PUSH_STARTED[0]) / 60
+        if running * 60 < PUSH_WAIT_SECONDS:
+            log(f"hub: the push before is still on its way ({running:.0f} min); this checkpoint goes with the next")
+            return False
+        log(f"!! hub: the push in the background has run {running:.0f} minutes; it is left behind and this "
+            "checkpoint goes in a push of its own")  # fmt: skip
+        STALLED.append(PUSHING)
+        PUSHING = None
+    taken = push_snapshot(root, args.size)
+    if taken is None:
         return push_now(args, root, reason, push_files(root, args.size))
+    folder, files = taken
     LAST_PUSH = time.time()  # the schedule counts from the start of a push
-    PUSHING = threading.Thread(target=push_now, args=(args, root, reason, files, True), daemon=True, name="hub-push")
+    PUSH_STARTED[0] = time.monotonic()
+    PUSHING = threading.Thread(target=push_now, args=(args, root, reason, files, folder), daemon=True,
+                               name="hub-push")  # fmt: skip
+    PUSHING.folder = folder
     PUSHING.start()
     return True
+
+
+def push_patiently(args, reason: str, waits: tuple = (120.0, 600.0)) -> bool:
+    """A forced push, tried again after each of ``waits`` while it does not go through: the push after the last
+    step of training is the one the evaluation and the owner count on."""
+    pushed = hub_push(args, force=True, reason=reason)
+    for wait in waits:
+        if pushed or not (args.hf_repo and token()) or stop_asked() or PUSH_REFUSED:
+            break
+        log(f"!! hub: the push ({reason}) did not go through; tried again in {wait / 60:.0f} min")
+        if pause(wait):
+            break
+        pushed = hub_push(args, force=True, reason=reason)
+    return pushed
 
 
 def mark(root: Path, stage: str) -> None:
@@ -1378,14 +1792,58 @@ def machine() -> dict:
     return {"cores": os.cpu_count() or 1, "ram_gb": ram, "shm_gb": shared_memory_gb()}
 
 
-def disk_needed_gb(args) -> float:
-    """Disk the run fills: each speech archive twice while it is unpacked, the prepared audio (16-bit at 24 kHz
-    is 0.17 GB an hour), VocalSet, and the checkpoints with their backups."""
+def disk_needed_gb(args, root: Path | None = None) -> float:
+    """Disk the run still fills: each speech archive twice while it is unpacked and VocalSet, the prepared audio
+    (16-bit at 24 kHz is 0.17 GB an hour), the checkpoints with their backups, the pretrained weights, and the
+    teacher's weights (3.1 GB) and pairs (about 10 GB, and a tar of them on its way to the Hub). Less what of
+    each is already under ``root``: a run going on from the Hub has pulled 25 to 30 GB of it, which until 2.9.2
+    was asked for again, and a disk that fits stopped the run."""
     shards = emilia_shards(args.emilia_hours)
-    # the teacher's weights (3.1 GB), the pairs it makes (about 10 GB from VocalSet's takes) and a tar of them on
-    # its way to the Hub; the stage itself stops making pairs when the disk runs low
-    teacher = 16 if teacher_on(args) else 0
-    return 2.2 * shards + 0.18 * (shards * EMILIA_SHARD_HOURS + 12) + 6 + 40 + 3 + teacher  # 3: the pretrained weights
+    teacher = teacher_on(args)
+
+    def here(*patterns: str) -> float:
+        total = 0
+        for pattern in patterns if root is not None else ():
+            for path in root.glob(pattern):
+                with contextlib.suppress(OSError):
+                    if path.is_file():
+                        total += path.stat().st_size
+        return total / 1e9
+
+    raw = max(0.0, 2.2 * shards + 6.0 - here("raw/**/*"))
+    prepared = max(0.0, 0.18 * (shards * EMILIA_SHARD_HOURS + 12) - here("prepared/**/*.wav"))
+    checkpoints = max(0.0, 40.0 - here("codec/*.pt", "refiner/*.pt", "air/*.pt", f"runs/{args.size}/*.pt"))
+    weights = max(0.0, 3.0 + (3.1 if teacher else 0.0) - here("hf/hub/**/blobs/*"))
+    pairs = max(0.0, 12.9 - here("teacher/pairs/*.wav")) if teacher else 0.0
+    return raw + prepared + checkpoints + weights + pairs
+
+
+def speech_that_fits(args, root: Path, free_gb: float) -> float:
+    """The most hours of speech, in whole archives, that the free disk takes with the rest of the run; 0 when not
+    even one archive does."""
+    import copy
+
+    trial = copy.copy(args)
+    for shards in range(emilia_shards(args.emilia_hours) - 1, 0, -1):
+        trial.emilia_hours = shards * EMILIA_SHARD_HOURS
+        if disk_needed_gb(trial, root) <= free_gb:
+            return trial.emilia_hours
+    return 0.0
+
+
+def large_upload_test(api, repo: str) -> None:
+    """12 MB of noise to the repo by the route a checkpoint takes (LFS, Xet), found there whole, then deleted:
+    a storage quota or a broken large-file route shows at the check, not at the first checkpoint."""
+    name = "markers/check.bin"
+    data = os.urandom(12 << 20)
+    api.upload_file(path_or_fileobj=data, path_in_repo=name, repo_id=repo,
+                    commit_message="preflight check (a large file)")  # fmt: skip
+    infos = list(api.get_paths_info(repo, [name]))
+    arrived = remote_size(infos[0]) if infos else 0
+    if arrived != len(data):
+        raise OSError(f"the 12 MB test file is on the Hub with {arrived:,} bytes")
+    with contextlib.suppress(Exception):
+        api.delete_file(name, repo_id=repo, commit_message="preflight check done")
 
 
 def card_test(device) -> None:
@@ -1416,6 +1874,53 @@ def card_test(device) -> None:
             raise RuntimeError(f"{name} is not a number")
     if heard.shape != wave[:, 0].shape or chosen.shape[0] != 8:
         raise RuntimeError("the augmentation changed the shape of the batch")
+    card_test_2_9(device, heard)
+
+
+def card_test_2_9(device, heard) -> None:
+    """What 2.9 added, once on the card: the trunk's attention in bf16 (2.9.1 sent the kernel rows with every key
+    masked, and the card's kernel answers NaN there), the production lessons, the pitch-corrected voice and the
+    glitch repair (it made its counts on the CPU until 2.9.2)."""
+    import torch
+
+    from helix_lm.audio.data import synthetic_voice
+    from helix_lm.music.effects import detect_glitches, repair_glitches
+    from helix_lm.music.tristream import TriStreamConfig, TriStreamForSinging
+    from helix_lm.music.vocal_fx import production_batch, tuned_batch
+
+    with torch.random.fork_rng(devices=[torch.cuda.current_device()] if device.type == "cuda" else []):
+        torch.manual_seed(0)
+        config = TriStreamConfig.named("ts-tiny", trunk_streams=2, trunk_block=8, lookahead_frames=8, dropout=0.0,
+                                       cfg_dropout=0.0, formant_invariance_weight=0.0)  # fmt: skip
+        model = TriStreamForSinging(config).to(device).train()
+        b, t = 2, 48
+        batch = {"source": torch.randn(b, t, config.source_dim, device=device) * 0.3,
+                 "noise": torch.randn(b, t, 34, device=device) * 0.3,
+                 "frames": torch.randn(b, t, config.frame_dim, device=device),
+                 "phonemes": torch.full((b, 1), -1, device=device),
+                 "speaker": torch.randn(b, config.speaker_dim, device=device), "mask_all": True}  # fmt: skip
+        with torch.autocast(device.type, dtype=torch.bfloat16):
+            trunk = model(dict(batch))["total"]
+        trunk.backward()
+        grads = [p.grad for p in model.parameters() if p.grad is not None]
+        with torch.no_grad():  # and in full precision, as the evaluation and conversion run it
+            trunk = torch.stack([trunk.float(), model(dict(batch))["total"].float()])
+        produced, chosen = production_batch(heard, 24000, 1.0, frame_rate=93.75, return_chosen=True)
+        tuned = tuned_batch(heard, 24000, 1.0, frame_rate=93.75)
+        voice = 0.5 * synthetic_voice(1.0, 24000, f0=220.0, seed=3).to(device)
+        voice[12000:12360] = 0.0  # a dropout
+        voice[6000] += 0.8  # and a click
+        mended = repair_glitches(voice, 24000, detect_glitches(voice, 24000))
+    gradient = torch.stack([g.float().norm() for g in grads])
+    checks = (("the trunk's loss in bf16", trunk), ("the trunk's gradient", gradient),
+              ("the production lesson", produced), ("the pitch-corrected voice", tuned), ("the glitch repair", mended))
+    for name, value in checks:  # fmt: skip
+        if not bool(torch.isfinite(value).all()):
+            raise RuntimeError(f"{name} is not a number on this card")
+    if produced.shape != heard.shape or tuned.shape != heard.shape or mended.shape != voice.shape:
+        raise RuntimeError("the production lessons or the glitch repair changed the length of a clip")
+    if mended.device.type != device.type:
+        raise RuntimeError("the glitch repair handed its clip back on another device")
 
 
 def mp3_problem(sample_rate: int) -> str | None:
@@ -1454,7 +1959,7 @@ def first_bytes(url: str, count: int = 1 << 20) -> tuple[int, float]:
         url, headers={"Range": f"bytes=0-{count - 1}", "User-Agent": "helix-lm tristream_molab"}
     )
     with urllib.request.urlopen(request, timeout=60) as response:
-        got = len(response.read())
+        got = len(response.read(count))  # a server that ignores the range would send the whole 3 GB file
     return got, max(1e-3, time.time() - began)
 
 
@@ -1500,6 +2005,7 @@ def rehearse(args) -> None:
     (spoken / ".extracted").write_text("rehearsal")
     quick = copy.copy(args)
     quick.root, quick.hf_repo, quick.force = str(scratch), "", False
+    quick.pretrained_file = str(Path(args.root) / "codec" / "codec.pt")  # the run's own weights: nothing to fetch
     quick.emilia_hours, quick.air_hours, quick.skip = 0.0, 0.0, list(args.skip)
     seconds = float(os.environ.get("HELIX_REHEARSAL_SECONDS", "25"))
     quick.codec_hours = quick.refiner_hours = 0.0 if pretrained else seconds / 3600
@@ -1564,7 +2070,7 @@ def rehearse(args) -> None:
         globals().update(kept)
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
-    shutil.rmtree(scratch, ignore_errors=True)
+        shutil.rmtree(scratch, ignore_errors=True)  # its checkpoints are GBs, also when it failed
     log(f"rehearsal: every training stage ran, saved and resumed in {time.time() - began:.0f} s")
 
 
@@ -1597,12 +2103,12 @@ def rehearse_use(scratch: Path, size: str, rate: int, voice) -> None:
         torch.cuda.empty_cache()
 
 
-def pretrained_test(device) -> None:
+def pretrained_test(device, fallback: Path | None = None) -> None:
     """The pretrained parts once on the card: frames from a waveform, the content model in bf16, the units, the
     reader, and frames turned back into sound."""
     import torch
 
-    codec = new_pretrained(device, 64)
+    codec = new_pretrained(device, 64, fallback)
     wave = 0.3 * torch.sin(torch.arange(24000, device=device) * 2 * math.pi * 220 / 24000)[None]
     wave = wave + 0.01 * torch.randn_like(wave)
     frames = codec.listen(wave[:, : 24000 // codec.config.hop * codec.config.hop])
@@ -1624,9 +2130,11 @@ def pretrained_test(device) -> None:
 
 
 def stage_check(args) -> None:
-    """Before anything long or paid for: is there a card and does it do the work, is there room on the disk, does
+    """Before anything long or paid for: is there room on the disk, is there a card and does it do the work, does
     the token read the speech data and write to the repo, do the download routes answer, does every training
-    stage run. A problem stops the run here with what to do about it. --no-check skips all of it."""
+    stage run. A problem stops the run here with what to do about it. --no-check skips all of it. Every test
+    that goes over the network is asked again when the network failed it (a 502, a timeout), and says so: a
+    single blip stopped the paid run here until 2.9.2, and blamed the token for it."""
     import torch
 
     root = Path(args.root)
@@ -1636,28 +2144,66 @@ def stage_check(args) -> None:
         return
     problems: list[str] = []
     cpu_allowed = getattr(args, "allow_cpu", False) or os.environ.get("HELIX_ALLOW_CPU") == "1"
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    def failed(what: str, error: BaseException, refused: str, length: int = 100) -> str:
+        """What went wrong, told apart: the network did not answer (try later), or the answer was no."""
+        said = f"{type(error).__name__}: {error_text(error)[:length]}"
+        if transient(error):
+            return f"{what} did not answer ({said}), also when asked again; run the cell again in a while"
+        return f"{what}: {refused} ({said})"
+
+    # the disk first: a small disk is said as a small disk, not as a download that failed on the way
+    shutil.rmtree(root / "rehearsal", ignore_errors=True)  # what a rehearsal killed before left behind
+    here = machine()
+    free_gb, need_gb = shutil.disk_usage(root).free / 1e9, disk_needed_gb(args, root)
+    log(f"check: {here['cores']} CPU cores, {here['ram_gb']:.0f} GB RAM, {here['shm_gb']:.0f} GB shared memory, "
+        f"{free_gb:.0f} GB free on the disk (the run fills about {need_gb:.0f} GB more)")  # fmt: skip
+    if free_gb < need_gb and os.environ.get("HELIX_SKIP_DISK_CHECK") != "1":
+        fits = speech_that_fits(args, root, free_gb)
+        if fits > 0:  # fewer hours of speech rather than a run that does not start
+            log(f"!! check: {free_gb:.0f} GB free and the run fills about {need_gb:.0f} GB: the speech is cut from "
+                f"{args.emilia_hours:g} h to {fits:g} h so that it fits (markers/emilia-hours; a bigger disk "
+                "takes it back)")  # fmt: skip
+            (root / "markers").mkdir(parents=True, exist_ok=True)
+            (root / "markers" / "emilia-hours").write_text(f"{fits:g}\n")
+            args.emilia_hours = fits
+        else:
+            problems.append(f"{free_gb:.0f} GB free under {root} and the run fills about {need_gb:.0f} GB: point "
+                            "ROOT at a bigger disk, or set HELIX_SKIP_DISK_CHECK=1 to try anyway")  # fmt: skip
     if torch.cuda.is_available():
         props = torch.cuda.get_device_properties(0)
         free, total = torch.cuda.mem_get_info()
-        log(f"check: {props.name}, {total / 1e9:.0f} GB ({free / 1e9:.0f} GB free), PyTorch {torch.__version__}, "
-            f"CUDA {torch.version.cuda}")  # fmt: skip
+        major, minor = torch.cuda.get_device_capability(0)
+        arch = [a for a in torch.cuda.get_arch_list() if a.startswith("sm_")]
+        log(f"check: {props.name}, {total / 1e9:.0f} GB ({free / 1e9:.0f} GB free), compute capability "
+            f"{major}.{minor}, PyTorch {torch.__version__}, CUDA {torch.version.cuda}, kernels for "
+            f"{' '.join(arch) or 'no listed card'}")  # fmt: skip
+        if not any(a.startswith(f"sm_{major}") and a[3 + len(str(major)):].isdigit()
+                   and int(a[3 + len(str(major)):]) <= minor for a in arch):  # fmt: skip
+            log(f"!! check: this PyTorch carries no kernels made for compute capability {major}.{minor}; the card "
+                "may run it slower, or not at all (the test below says which)")  # fmt: skip
         if torch.cuda.device_count() > 1:
             log(f"check: {torch.cuda.device_count()} GPUs are visible; this program trains on the first")
         if free < 0.8 * total:
             log(f"!! check: {(total - free) / 1e9:.0f} GB of the card are in use by something else")
         try:
-            card_test(torch.device("cuda"))
-            log("check: a bf16 step, fused AdamW, the transforms, the batch augmentation and the pitch tracker "
-                "run on the card")  # fmt: skip
+            card_test(device)
+            log("check: a bf16 step, fused AdamW, the trunk's attention, the transforms, the batch augmentation, "
+                "the pitch tracker, the production lessons and the glitch repair run on the card")  # fmt: skip
         except Exception as error:
-            problems.append(f"the test on the GPU failed ({type(error).__name__}: {str(error)[:160]}). A PyTorch "
-                            "older than the card gives this: pip install -U torch, then run again")
+            if out_of_memory(error):
+                problems.append(f"the test on the GPU ran out of memory ({error_text(error)[:120]}): is another "
+                                "process using the card? (nvidia-smi)")  # fmt: skip
+            else:
+                problems.append(f"the test on the GPU failed ({type(error).__name__}: {error_text(error)[:160]}). A "
+                                "PyTorch older than the card gives this: pip install -U torch, then run again")
     elif cpu_allowed:
         log("check: no GPU; the stages will train on the CPU as asked (a test, not a real run)")
         try:
-            card_test(torch.device("cpu"))
+            card_test(device)
         except Exception as error:
-            problems.append(f"the test on the CPU failed ({type(error).__name__}: {str(error)[:160]})")
+            problems.append(f"the test on the CPU failed ({type(error).__name__}: {error_text(error)[:160]})")
     else:
         problems.append(
             "no GPU is visible to PyTorch (torch.cuda.is_available() is False). Check nvidia-smi, and that "
@@ -1665,33 +2211,33 @@ def stage_check(args) -> None:
         )
     if backend_of(args) == "pretrained":
         try:
-            pretrained_test(torch.device("cuda" if torch.cuda.is_available() else "cpu"))
+            # the run's own codec file holds both parts when it was pulled: nothing to fetch then
+            patiently(lambda: pretrained_test(device, root / "codec" / "codec.pt"), "check: the pretrained parts")
             log(f"check: the pretrained parts are fetched and run here: frames, units, the reader and sound "
                 f"({PRETRAINED_REPOS})")  # fmt: skip
         except Exception as error:
-            problems.append(f"the pretrained backend cannot be used ({type(error).__name__}: {str(error)[:140]}). "
-                            "Its weights come from huggingface.co; --backend own trains this package's codec "
-                            "instead (about half of the hours then go to it)")  # fmt: skip
-    if teacher_on(args):
+            problems.append(failed("the pretrained backend (its weights come from huggingface.co)", error,
+                                   "cannot be used here; --backend own trains this package's codec instead (about "
+                                   "half of the hours then go to it)", 140))  # fmt: skip
+    # the teacher is tested only while it has work left; its "no" is written down only once everything else
+    # passed. Until 2.9.2 a check that failed for another reason (a token, a disk) wrote it at once, the marker
+    # went to the Hub with the next push, and every later start on every machine ran without the teacher
+    no_teacher = None
+    trained = (root / "runs" / args.size / "latest.pt").exists()
+    if teacher_on(args) and not complete(root, "teacher", args) and not trained:
+        began = time.time()
         try:
-            began = time.time()
-            teacher_test(torch.device("cuda" if torch.cuda.is_available() else "cpu"))
+            patiently(lambda: teacher_test(device), "check: the teacher", tries=3, wait=60.0)
             log(f"check: the teacher is fetched and converts here ({TEACHER_REPOS}; {time.time() - began:.0f} s)")
         except Exception as error:  # a help: without it the run is the run of 2.7
-            log(f"!! check: the teacher cannot be used ({type(error).__name__}: {str(error)[:140]}). Its "
-                "weights come from huggingface.co. This run goes on without pairs, and the teacher's hours go "
-                "to the singing model")  # fmt: skip
-            (root / "markers").mkdir(parents=True, exist_ok=True)
-            (root / "markers" / "no-teacher").write_text(f"{args.teacher_hours}\n")  # every later start too
-            args.train_hours += args.teacher_hours
-            args.teacher_hours = 0.0
-    here = machine()
-    free_gb, need_gb = shutil.disk_usage(root).free / 1e9, disk_needed_gb(args)
-    log(f"check: {here['cores']} CPU cores, {here['ram_gb']:.0f} GB RAM, {here['shm_gb']:.0f} GB shared memory, "
-        f"{free_gb:.0f} GB free on the disk (the run fills about {need_gb:.0f} GB)")  # fmt: skip
-    if free_gb < need_gb and os.environ.get("HELIX_SKIP_DISK_CHECK") != "1":
-        problems.append(f"{free_gb:.0f} GB free under {root} and the run fills about {need_gb:.0f} GB: lower "
-                        "--emilia-hours or point --root at a bigger disk")  # fmt: skip
+            if transient(error):
+                problems.append(failed("the teacher's weights (huggingface.co)", error, "", 140))
+            else:
+                log(f"!! check: the teacher cannot be used ({type(error).__name__}: {error_text(error)[:140]}). "
+                    "This run goes on without pairs, and the teacher's hours go to the singing model")  # fmt: skip
+                no_teacher = args.teacher_hours
+                args.train_hours += args.teacher_hours
+                args.teacher_hours = 0.0
     if here["shm_gb"] < 4.0 and torch.cuda.is_available():
         log("check: shared memory is small, so the batch workers run as threads; they only read files, so that "
             "is no longer slow")  # fmt: skip
@@ -1709,22 +2255,27 @@ def stage_check(args) -> None:
     else:
         api = hub_api()
         try:
-            api.whoami()
+            patiently(api.whoami, "check: the token")
             log("check: the token is valid")
         except Exception as error:
-            problems.append(f"the Hugging Face token is refused ({type(error).__name__}: {str(error)[:80]})")
+            problems.append(failed("huggingface.co", error, "the Hugging Face token is refused", 80))
             api = None
         if api is not None and args.hf_repo:
             try:
                 with contextlib.suppress(Exception):  # may write but not create: the upload below decides
                     api.create_repo(args.hf_repo, exist_ok=True, private=not args.public)
                 stamp = f"checked {time.strftime('%Y-%m-%d %H:%M:%S')}\n".encode()
-                api.upload_file(path_or_fileobj=stamp, path_in_repo="markers/check", repo_id=args.hf_repo,
-                                commit_message="preflight check")  # fmt: skip
+                patiently(lambda: api.upload_file(path_or_fileobj=stamp, path_in_repo="markers/check",
+                                                  repo_id=args.hf_repo, commit_message="preflight check"),
+                          "check: the write to the repo")  # fmt: skip
                 log(f"check: the token writes to {args.hf_repo}")
+                # a checkpoint goes up the way a large file does (LFS, Xet): a quota or a broken large-file route
+                # shows now, not at the first checkpoint hours in
+                patiently(lambda: large_upload_test(api, args.hf_repo), "check: a large file to the repo")
+                log("check: a 12 MB file went up the large-file route, was found whole and was deleted")
             except Exception as error:
-                problems.append(f"the token cannot write to {args.hf_repo} ({type(error).__name__}: "
-                                f"{str(error)[:100]}): give it write access to that repo")  # fmt: skip
+                problems.append(failed(f"the repo {args.hf_repo}", error, "the token cannot write to it: give it "
+                                       "write access to that repo", 100))  # fmt: skip
         if api is not None and args.emilia_hours > 0 and "emilia-yodas" not in args.skip:
             try:
                 from huggingface_hub import snapshot_download
@@ -1734,8 +2285,10 @@ def stage_check(args) -> None:
                     log("check: the first speech archive is already on disk")
                 else:
                     began = time.time()
-                    snapshot_download("amphion/Emilia-Dataset", repo_type="dataset", local_dir=str(emilia),
-                                      allow_patterns=["Emilia-YODAS/EN/EN-B000000.tar"], token=token())  # fmt: skip
+                    patiently(lambda: snapshot_download("amphion/Emilia-Dataset", repo_type="dataset",
+                                                        local_dir=str(emilia), token=token(),
+                                                        allow_patterns=["Emilia-YODAS/EN/EN-B000000.tar"]),
+                              "check: the speech data")  # fmt: skip
                     took = max(1e-3, time.time() - began)
                     got = sum(p.stat().st_size for p in emilia.rglob("EN-B000000.tar"))
                     if got < 1 << 20:
@@ -1743,24 +2296,26 @@ def stage_check(args) -> None:
                     log(f"check: the speech data is open to this token; the first archive ({got / 1e9:.2f} GB) "
                         f"came at {got / 1e6 / took:.0f} MB/s and is kept for the data stage")  # fmt: skip
             except Exception as error:
-                problems.append(
-                    f"the speech data cannot be read with this token ({type(error).__name__}: {str(error)[:100]}). "
-                    "Open https://huggingface.co/datasets/amphion/Emilia-Dataset signed in as the token's account "
-                    "and accept the terms, or pass --emilia-hours 0 to train without speech"
-                )
+                problems.append(failed(
+                    "the speech data (huggingface.co)", error,
+                    "this token cannot read it. Open https://huggingface.co/datasets/amphion/Emilia-Dataset "
+                    "signed in as the token's account and accept the terms (a fine-grained token also needs "
+                    "'read access to contents of all public gated repos'), or pass --emilia-hours 0 to train "
+                    "without speech", 100))  # fmt: skip
     # the download routes of the singing sets
     sources = {**CLEAN_SOURCES, **(NONCOMMERCIAL_SOURCES if noncommercial(args) else {})}
     for name, info in sources.items():
         if name in args.skip or name == "slakh2100" or source_on_disk(root / "raw" / name):
             continue
         try:
-            files = zenodo_files(info["zenodo"])
+            files = patiently(lambda info=info: zenodo_files(info["zenodo"]), f"check: {name}")
             files = [f for f in files if f["name"].lower().endswith((".zip", ".tar.gz", ".tgz"))]
             refused = licence_problem(files, noncommercial(args))
             if refused:
                 log(f"!! check: {name}: {refused}; the data stage will leave it out")
                 continue
-            got, took = first_bytes(files[0]["url"]) if files else (0, 1.0)
+            got, took = patiently(lambda files=files: first_bytes(files[0]["url"]), f"check: {name}") if files \
+                else (0, 1.0)  # fmt: skip
             if got < 1024:
                 raise OSError("the download route gave no data")
             licence = files[0].get("licence") or "licence not stated"
@@ -1768,7 +2323,8 @@ def stage_check(args) -> None:
                 f"{got / 1e6 / took:.1f} MB/s on one connection; the download uses sixteen)")  # fmt: skip
         except Exception as error:
             problems.append(f"{name} (zenodo.org record {info['zenodo']}) does not answer "
-                            f"({type(error).__name__}: {str(error)[:80]})")  # fmt: skip
+                            f"({type(error).__name__}: {error_text(error)[:80]}), also when asked again; run the "
+                            "cell again in a while")  # fmt: skip
     if problems:
         for problem in problems:
             log(f"!! check: {problem}")
@@ -1777,6 +2333,11 @@ def stage_check(args) -> None:
         log("check: the rehearsal is skipped (--no-rehearsal)")
     else:
         rehearse(args)
+    if no_teacher is not None:  # everything else passed: it is the teacher itself, on this machine
+        (root / "markers").mkdir(parents=True, exist_ok=True)
+        (root / "markers" / "no-teacher").write_text(f"{no_teacher}\n")
+    else:
+        (root / "markers" / "no-teacher").unlink(missing_ok=True)  # a teacher that works here is used
     log("check: passed")
     mark(root, "check")
 
@@ -2302,10 +2863,10 @@ def stage_data(args) -> None:
             raise CheckFailed(f"no singing could be fetched ({', '.join(missing)}) in {tries} data attempts; "
                               "nothing was trained. Run the cell again when zenodo.org answers")  # fmt: skip
         if tries <= args.data_attempts or blocked:
-            pause = 60 * DATA_RETRY_MINUTES[min(tries, len(DATA_RETRY_MINUTES)) - 1]
-            log(f"!! data: {', '.join(missing)} not whole (try {tries}); the next try in {pause / 60:.0f} min")
-            until = time.time() + pause
-            while time.time() < until and not should_stop():
+            wait = 60 * DATA_RETRY_MINUTES[min(tries, len(DATA_RETRY_MINUTES)) - 1]
+            log(f"!! data: {', '.join(missing)} not whole (try {tries}); the next try in {wait / 60:.0f} min")
+            until = time.monotonic() + wait
+            while time.monotonic() < until and not should_stop():
                 time.sleep(5)
             stop_if_session_ends(args, "data")
             raise RuntimeError(
@@ -2583,15 +3144,29 @@ def load_teacher(device):
 PRETRAINED_REPOS = "nvidia/bigvgan_v2_24khz_100band_256x (MIT) and facebook/hubert-base-ls960 (Apache-2.0)"
 
 
-def new_pretrained(device, units: int = 2048):
-    """The pretrained backend, its units not fitted yet: BigVGAN v2 and HuBERT base, fetched from the Hub once
-    and then read from its cache. With HELIX_TINY_PRETRAINED=1 a stand-in of small random networks instead
-    (tests: the plumbing is the same and nothing is downloaded)."""
-    from helix_lm.audio.pretrained import MelCodec
+def new_pretrained(device, units: int = 2048, fallback: Path | None = None):
+    """The pretrained backend, its units not fitted yet: BigVGAN v2 and HuBERT base. From ``fallback`` (the run's
+    codec.pt, which holds both) when it is there, so nothing is fetched; else from the Hub (once, then its
+    cache), asked again when the network fails. Until 2.9.2 a resumed run on a new machine fetched them at the
+    check and again at the units stage, with no second try. With HELIX_TINY_PRETRAINED=1 a stand-in of small
+    random networks instead (tests: the plumbing is the same and nothing is downloaded)."""
+    from helix_lm.audio.pretrained import MelCodec, MelCodecConfig
 
     if os.environ.get("HELIX_TINY_PRETRAINED") == "1":
         return MelCodec.tiny(min(units, 64)).to(device)
-    return MelCodec.pretrained(device, units)
+    if fallback is not None and Path(fallback).exists():
+        try:
+            import torch
+
+            state = torch.load(fallback, map_location="cpu")
+            if state.get("backend") == MelCodec.backend:
+                codec = MelCodec(MelCodecConfig(codebook_size=units))
+                codec.vocoder.load_state_dict(state["vocoder"])
+                codec.content_encoder.load_state_dict(state["content"])
+                return codec.to(device)
+        except Exception as error:
+            log(f"pretrained: {Path(fallback).name} does not give the weights ({type(error).__name__}); fetched")
+    return patiently(lambda: MelCodec.pretrained(device, units), "pretrained: the weights", tries=4, wait=60.0)
 
 
 #: where the teacher's weights come from, for the log
@@ -2679,12 +3254,21 @@ def stage_units(args) -> None:
 
     root = Path(args.root)
     device = train_device(args)
+    codec_file = root / "codec" / "codec.pt"
+    size = getattr(args, "size", None)
+    if size and (root / "runs" / size / "latest.pt").exists() and codec_file.exists():
+        # a singing model learned what each unit number means: new units would give the numbers new meanings
+        log("units: the singing model learned on the units in codec/codec.pt; they are kept (to fit new ones, move "
+            f"runs/{size} away first: the model would have to learn again)")  # fmt: skip
+        mark(root, "codec")
+        return
     files = [f for f in sorted((root / "prepared").rglob("*.vocal.wav")) if not benchmark_file(f)]
     if not files:
-        log("!! no prepared audio; run the prepare stage")
-        return
+        raise CheckFailed("units: no prepared audio to fit the content units on: the data and prepare stages found "
+                          "nothing to prepare. Nothing was trained")  # fmt: skip
     began = time.time()
-    codec = new_pretrained(device, args.units)
+    fallback = Path(getattr(args, "pretrained_file", "") or codec_file)
+    codec = new_pretrained(device, args.units, fallback)
     g = torch.Generator().manual_seed(0)
 
     def draw(pool: list, count: int) -> list:
@@ -2709,11 +3293,17 @@ def stage_units(args) -> None:
             stop_if_session_ends(args, "codec (the units are fitted at the next start)")
         waves = []
         for path in chosen[start : start + 32]:
-            wave = read_wave(path, args.sample_rate)
+            try:
+                wave = read_wave(path, args.sample_rate)
+            except Exception as error:  # a file cut short: one clip fewer
+                log(f"units: {path.name} does not read ({type(error).__name__}); left out")
+                continue
             if wave.shape[-1] < crop:
                 wave = torch.nn.functional.pad(wave, (0, crop - wave.shape[-1]))
             at = int(torch.randint(0, wave.shape[-1] - crop + 1, (), generator=g))
             waves.append(wave[at : at + crop])
+        if not waves:
+            continue
         batch = torch.stack(waves).to(device)
         peaks = 0.95 * (0.3 + 0.7 * torch.rand(batch.shape[0], 1, generator=g)).to(device)
         batch = at_level(batch, peaks)[0]  # at the levels training puts clips to
@@ -2728,20 +3318,32 @@ def stage_units(args) -> None:
         if (start // 32) % 20 == 19:
             log(f"units: {start + 32} of {len(chosen)} clips heard")
     features = torch.cat(kept)
+    finite = torch.isfinite(features).all(-1)
+    if not bool(finite.all()):  # one vector that is not a number pulls every centre to it: every frame unit 0
+        log(f"!! units: {int((~finite).sum())} feature vectors that are not numbers left out of the fit")
+        features = features[finite]
+    if features.shape[0] < 16:
+        raise RuntimeError("units: too few feature vectors to fit the content units on")
     mean = total / max(values, 1)
     spread = math.sqrt(max(total_sq / max(values, 1) - mean * mean, 1e-6))
     units = min(args.units, max(16, features.shape[0] // 40))
     centres, report = fit_units(features, units, iterations=50, log=log)
+    if not (bool(torch.isfinite(centres).all()) and math.isfinite(mean) and math.isfinite(spread)):
+        raise RuntimeError("units: the fitted units or the log-mel level are not numbers; not saved")
+    if float(report.get("perplexity", 0.0)) < 2.0:  # every frame one unit: the model would hear no words at all
+        raise RuntimeError(f"units: the fit collapsed (perplexity {report.get('perplexity', 0):.2f}, "
+                           f"{report.get('used', 0):.0%} of the units in use); not saved")  # fmt: skip
     codec.set_units(centres, mean, spread)
     report.update(clips=len(chosen), mel_mean=mean, mel_std=spread, seconds=time.time() - began)
     (root / "codec").mkdir(parents=True, exist_ok=True)
-    save_checkpoint({**codec.state(), "step": 1, "hours": 0.0, "units_report": report}, root / "codec" / "codec.pt")
+    save_checkpoint({**codec.state(), "step": 1, "hours": 0.0, "units_report": report}, codec_file)
     (root / "codec" / "units.json").write_text(json.dumps(report, indent=1))
     log(f"units: {report['units']} units from {report['vectors']} feature vectors, {report['used']:.0%} in use, "
         f"perplexity {report['perplexity']:.0f}; log-mel mean {mean:.2f}, spread {spread:.2f}; "
         f"{time.time() - began:.0f} s. Saved with the vocoder and the content model as codec/codec.pt")  # fmt: skip
+    mark(root, "codec")  # before a stop is answered: a stop now must not fit other units at the next start
+    hub_push(args, force=True, reason="content units")  # a new machine takes these, not a fit of its own
     stop_if_session_ends(args, "codec")
-    mark(root, "codec")
 
 
 def adamw(parameters, lr: float, device, betas=(0.8, 0.99)):
@@ -2901,7 +3503,7 @@ def stage_codec(args) -> None:
     log(f"codec: {prefetch.workers} {prefetch.kind} read the clips; rooms, EQ and noise are added on {device}")
     last_save = time.time()
     watch, watch_d = Watch("codec", device), Watch("codec discriminator", device)
-    budget.start = time.time()  # the hours count training, not the set-up above
+    budget.restart()  # the hours count training, not the set-up above
     first_step = step
     while keep_going(budget, root) or one_more(args, step - first_step, root):
         wave = prefetch.get().to(device, non_blocking=True)
@@ -3141,7 +3743,7 @@ def stage_refiner(args) -> None:
                           seed=step, device=device, mode=args.loader_mode)  # fmt: skip
     log(f"refiner: {prefetch.workers} {prefetch.kind} read the clips; augmentation and pitch tracks on {device}")
     watch, watch_d = Watch("refiner", device), Watch("refiner discriminator", device)
-    budget.start = time.time()  # the hours count training, not the set-up above
+    budget.restart()  # the hours count training, not the set-up above
     first_step = step
     while keep_going(budget, root) or one_more(args, step - first_step, root):
         wave = prefetch.get().to(device, non_blocking=True)
@@ -3274,6 +3876,15 @@ def teacher_on(args) -> bool:
     return getattr(args, "teacher_hours", 0.0) > 0
 
 
+def write_json(path: Path, data, indent: int | None = None) -> None:
+    """A small file of the run written whole or not at all: an emptied state.json read as no hours spent, and the
+    teacher stage spent all its hours again."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    spare = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    spare.write_text(json.dumps(data, indent=indent))
+    os.replace(spare, path)
+
+
 def teacher_state(root: Path) -> dict:
     try:
         return json.loads((Path(root) / "teacher" / "state.json").read_text())
@@ -3305,8 +3916,13 @@ def teacher_test(device) -> None:
     t = torch.arange(36000, device=device) / 24000
     take = 0.3 * sum(torch.sin(2 * math.pi * 220 * k * t) / k for k in range(1, 6))[None]
     voice = 0.3 * sum(torch.sin(2 * math.pi * 150 * k * t[:24000]) / k for k in range(1, 6))[None]
-    made, _ = teacher.convert(take, voice, teacher_pitch(take), teacher_pitch(voice), steps=2,
-                              generator=torch.Generator().manual_seed(0))  # fmt: skip
+    # as the stage does it: half precision first, full precision when half gives a sound that is not a number
+    # (until 2.9.2 the check tried half alone, and one bad draw turned the teacher off for the whole run)
+    for half in ((None, False) if device.type == "cuda" else (None,)):
+        made, _ = teacher.convert(take, voice, teacher_pitch(take), teacher_pitch(voice), steps=2, half=half,
+                                  generator=torch.Generator().manual_seed(0))  # fmt: skip
+        if made.shape == take.shape and bool(torch.isfinite(made).all()):
+            break
     if made.shape != take.shape or not bool(torch.isfinite(made).all()):
         raise RuntimeError(f"the teacher gave {tuple(made.shape)} samples for {tuple(take.shape)}, or not numbers")
     del teacher
@@ -3428,7 +4044,7 @@ def push_pairs(args, root: Path, finished_only: bool = False) -> bool:
                 finally:
                     packed.unlink(missing_ok=True)
                 sent[name] = len(part)
-                (folder / "sent.json").write_text(json.dumps(sent))
+                write_json(folder / "sent.json", sent)
                 new += 1
             shards[name] = len(part)
         if not shards and rows:  # only the tar that is still filling: nothing whole to send yet
@@ -3465,7 +4081,7 @@ def pull_pairs(args, root: Path, files: set[str], fetch) -> int:
             except Exception:
                 if attempt == 3:
                     raise
-                time.sleep(5 * 2**attempt)
+                time.sleep(30 * 2**attempt)
         raise AssertionError
 
     try:
@@ -3491,7 +4107,7 @@ def pull_pairs(args, root: Path, files: set[str], fetch) -> int:
         for name in ("pairs.jsonl", "state.json", "manifest.json"):
             if f"teacher/{name}" in files:
                 shutil.move(str(tried(f"teacher/{name}")), str(folder / name))
-        (folder / "sent.json").write_text(json.dumps(index.get("shards", {})))  # what the Hub holds already
+        write_json(folder / "sent.json", index.get("shards", {}))  # what the Hub holds already
         have = len(pair_rows(folder))
         args._pairs_not_pulled = False
         log(f"hub: {have:,} pairs of the teacher pulled; the stage goes on from there")
@@ -3503,6 +4119,92 @@ def pull_pairs(args, root: Path, files: set[str], fetch) -> int:
         log(f"!! hub: the teacher's pairs were not pulled ({type(error).__name__}: {str(error)[:100]}); they "
             "are pulled again before the teacher stage goes on")  # fmt: skip
         return len(pair_rows(folder))
+
+
+def write_pair_list(out: Path, rows: list[dict], drop: float, failed: str | None, limits) -> list[dict]:
+    """The list of the pairs that became lessons (``manifest.json``): those within every limit, less the worst
+    ``drop`` of them by merit. Made again from ``pairs.jsonl`` alone it is the same list."""
+    from helix_lm.music import distill
+
+    kept = distill.choose(rows, drop)
+    # a voice shown by speech cannot be checked in the rendition (no judge here finds a singer by their speech),
+    # so such a pair teaches in the safe direction only: it is heard, and the real take is what is asked for
+    pairs = [{**row, "forward": row["voice"]["domain"] != "speech"}
+             for row, keep in zip(rows, kept, strict=True) if keep]  # fmt: skip
+    summary = {
+        "pairs": pairs, "made": len(rows), "within_limits": sum(row["passed"] for row in rows), "kept": len(pairs),
+        "drop": drop, "limits": limits.__dict__ if limits is not None else None, "failed": failed,
+        "teacher": "SoulX-Singer-SVC (Soul-AILab/SoulX-Singer, Apache-2.0)",
+    }  # fmt: skip
+    write_json(out / "manifest.json", summary, indent=1)
+    return pairs
+
+
+def push_pairs_patiently(args, root: Path) -> bool:
+    """:func:`push_pairs`, tried three times: the stage's last push carries the list of pairs, and a machine that
+    pulls the pairs without it trains without them."""
+    for attempt in range(3):
+        if push_pairs(args, root):
+            return True
+        if (not args.hf_repo or not token() or getattr(args, "public", False)
+                or getattr(args, "_pairs_not_pulled", False) or attempt == 2):  # fmt: skip
+            return False
+        if pause(30.0 * (attempt + 1)):
+            return False
+    return False
+
+
+def give_spare_hours(args, hours: float) -> None:
+    """The teacher's hours it did not need go to the singing model (until 2.9.2 they went nowhere)."""
+    if hours >= 0.05 and not getattr(args, "_teacher_spare_given", False):
+        args.train_hours = getattr(args, "train_hours", 0.0) + hours
+        args._teacher_spare_given = True
+        log(f"teacher: the {hours:.2f} h it did not need go to the singing model ({args.train_hours:.1f} h now)")
+
+
+def describe_misses(rows: list[dict], limits) -> str:
+    """Which limits turned the renditions away, and how often, for the log."""
+    tests = {
+        "pitch far off": lambda c: c["gross"] > limits.max_gross,
+        "pitch not fine": lambda c: c["fine_cents"] > limits.max_fine_cents,
+        "voicing": lambda c: c["voicing"] < limits.min_voicing,
+        "words": lambda c: c["words"] < c["words_floor"],
+        "voice": lambda c: c["voice"] < limits.min_voice,
+        "level": lambda c: c["level"] < limits.min_level,
+        "clipped": lambda c: c["clipped"] > limits.max_clipped,
+        "onsets": lambda c: c["onsets"] < limits.min_onsets,
+    }
+    counts = {}
+    for name, missed in tests.items():
+        with contextlib.suppress(Exception):
+            counts[name] = sum(bool(missed(row["scores"])) for row in rows)
+    return ", ".join(f"{name} missed by {count}" for name, count in counts.items() if count) or "no reason found"
+
+
+def finish_teacher(args, root: Path, out: Path, rows: list[dict], failed: str | None, exhausted: bool, budget,
+                   limits) -> None:  # fmt: skip
+    """The end of the teacher stage, however it ended: the list of pairs, the hours spent, the marker when its
+    work is done, its spare hours to the singing model, and everything to the Hub (tried three times)."""
+    from helix_lm.music import distill
+
+    drop = 0.0 if getattr(args, "teacher_keep_all", False) else args.teacher_drop
+    pairs = write_pair_list(out, rows, drop, failed, limits)
+    write_json(out / "state.json", {"hours": budget.elapsed, "exhausted": exhausted, "starts": 0, "rows": len(rows)})
+    if rows:
+        hard = sum(distill.is_hard(row["source"]["technique"]) for row in pairs)
+        spoken_voices = sum(row["voice"]["domain"] == "speech" for row in pairs)
+        log(
+            f"teacher: {len(rows)} pairs made, {sum(row['passed'] for row in rows)} within every limit, {len(pairs)} "
+            f"kept after the worst {drop:.0%} by merit were dropped; of those kept, {hard} are of the hard kinds and "
+            f"{spoken_voices} have a voice shown by speech (those teach in one direction only: the real take is "
+            "asked for)"
+        )  # fmt: skip
+    if exhausted or budget.over():
+        mark(root, "teacher")
+        if exhausted:
+            give_spare_hours(args, budget.remaining)
+    push_pairs_patiently(args, root)  # with the list, the hours spent and the marker: the next machine goes on
+    stop_if_session_ends(args, "teacher")
 
 
 def stage_teacher(args) -> None:
@@ -3534,17 +4236,34 @@ def stage_teacher(args) -> None:
         log("teacher stage skipped (--teacher-hours 0): the singing model learns without pairs")
         mark(root, "teacher")
         return
+    if getattr(args, "_pairs_not_pulled", False) and args.hf_repo:
+        # the Hub holds pairs this machine could not pull: main() waits, pulls again and starts the stage again,
+        # twice. Then this session goes on without them (they are neither made again nor written over: the next
+        # session pulls them). Until 2.9.2 the same error came back until the third ended the whole run
+        args._teacher_waits = getattr(args, "_teacher_waits", 0) + 1
+        if args._teacher_waits < SAME_FAILURE_LIMIT:
+            raise RuntimeError("teacher: the pairs on the Hub could not be pulled; they are not made a second time")
+        log("!! teacher: the Hub's pairs could not be pulled after several tries; this session trains with the "
+            f"{len(kept_pairs(root))} pairs here, and the next one pulls them again")  # fmt: skip
+        return
     if getattr(args, "size", None) and (root / "runs" / args.size / "latest.pt").exists():
         # the pairs come before training: a run that has trained already (more teacher hours asked for on a later
         # run, or a stage that ended without its marker) keeps the pairs it has, and does not change what the
         # lessons draw from halfway through
+        out.mkdir(parents=True, exist_ok=True)
+        if not (out / "manifest.json").exists() and pair_rows(out):
+            # the pairs are here and their list is not (a last push that failed): the list is made again from
+            # them, as the stage made it. Until 2.9.2 an empty list was written, and training went on without
+            # pairs that were on the disk
+            write_pair_list(out, pair_rows(out), 0.0 if getattr(args, "teacher_keep_all", False) else
+                            args.teacher_drop, None, None)  # fmt: skip
+            push_pairs_patiently(args, root)
+        elif not (out / "manifest.json").exists():
+            write_json(out / "manifest.json", {"pairs": [], "made": 0})
         log(f"teacher: the singing model has trained already; no more pairs are made (the lessons keep the "
             f"{len(kept_pairs(root))} there are)")  # fmt: skip
-        out.mkdir(parents=True, exist_ok=True)
-        if not (out / "manifest.json").exists():
-            (out / "manifest.json").write_text(json.dumps({"pairs": [], "made": 0}))
         state = teacher_state(root)
-        (out / "state.json").write_text(json.dumps({"hours": float(state.get("hours", 0.0)), "exhausted": True}))
+        write_json(out / "state.json", {"hours": float(state.get("hours", 0.0)), "exhausted": True})
         mark(root, "teacher")
         return
     device = train_device(args)
@@ -3552,8 +4271,6 @@ def stage_teacher(args) -> None:
     if codec is None:
         log("!! teacher: no codec to judge the pairs with (run the codec stage first)")
         return
-    if getattr(args, "_pairs_not_pulled", False) and args.hf_repo:  # main() waits, pulls again, starts it again
-        raise RuntimeError("teacher: the pairs on the Hub could not be pulled; they are not made a second time")
     records = prepared_records(root)
     tags = [ClipTags(**r["tags"]) for r in records]
     split = singer_split(tags)
@@ -3562,8 +4279,9 @@ def stage_teacher(args) -> None:
     if not takes or len({tags[i].singer for i in taught}) < 2:
         log("teacher: fewer than two voices to pair, or no sung takes; nothing to make")
         out.mkdir(parents=True, exist_ok=True)
-        (out / "manifest.json").write_text(json.dumps({"pairs": [], "made": 0}))
-        (out / "state.json").write_text(json.dumps({"hours": 0.0, "exhausted": True}))
+        write_json(out / "manifest.json", {"pairs": [], "made": 0})
+        write_json(out / "state.json", {"hours": 0.0, "exhausted": True})
+        give_spare_hours(args, args.teacher_hours)
         mark(root, "teacher")
         return
     (out / "pairs").mkdir(parents=True, exist_ok=True)
@@ -3603,6 +4321,17 @@ def stage_teacher(args) -> None:
             todo.append((source, voice, key))
     state = teacher_state(root)
     budget = Budget(args.teacher_hours, float(state.get("hours", 0.0)))
+    # two starts in a row that made no pair (the converter crashed the process, or hung): the stage stops trying,
+    # and its hours go to the singing model
+    starts = int(state.get("starts", 0)) + 1 if int(state.get("rows", -1)) == len(rows) else 1
+    write_json(out / "state.json", {**state, "starts": starts, "rows": len(rows)})
+    if starts > 2 and todo and not getattr(args, "every_lesson", False):
+        log(f"!! teacher: {starts - 1} starts in a row made no pair; the teacher is left out, with the "
+            f"{len(rows)} pairs made before")  # fmt: skip
+        todo = []
+    if not todo:  # nothing left to make: the converter is not fetched or loaded for nothing
+        finish_teacher(args, root, out, rows, None, True, budget, distill.Limits())
+        return
     log(f"teacher: {len(rows)} pairs made earlier, {len(todo)} to make from {len(takes)} takes of "
         f"{len({tags[i].singer for i in takes})} singers; {budget.remaining:.2f} h left of {args.teacher_hours:.2f} h")
     limits = distill.Limits()
@@ -3610,12 +4339,27 @@ def stage_teacher(args) -> None:
         limits = distill.Limits(1.0, 1e9, 0.0, -9.0, 0.0, 1.0, 0.0)
     failed = None
     room = 1e9 * CHECKPOINT_ROOM_GB.get(getattr(args, "size", ""), 2.0)
+    # a converter that hangs (a stuck kernel, a deadlock) holds the GPU for the rest of the paid time: after half
+    # an hour without a finished group the process ends with the code that has the cell start it again
+    beat = [time.monotonic()]
+    watching = threading.Event()
+
+    def watchdog() -> None:
+        while not watching.wait(60.0):
+            if time.monotonic() - beat[0] > 1800.0:
+                log(f"!! teacher: no group of renditions finished in {(time.monotonic() - beat[0]) / 60:.0f} "
+                    f"minutes; the program ends with code {RESTART_CODE} and starts again")  # fmt: skip
+                os._exit(RESTART_CODE)
+
+    threading.Thread(target=watchdog, daemon=True, name="teacher-watchdog").start()
     try:
         teacher = new_teacher(device)
         size = args.teacher_batch if args.teacher_batch > 0 else (16 if device.type == "cuda" else 2)
-        began, made_now, at, bad = time.time(), 0, 0, 0
+        began, made_now, at, bad, half_bad, gave_up = time.time(), 0, 0, 0, 0, False
+        half = None
         handle = rows_file.open("a")
-        budget.start = time.time()  # the hours count conversions, not the fetching and loading of the converter
+        budget.restart()  # the hours count conversions, not the fetching and loading of the converter
+        beat[0] = time.monotonic()
         # the rehearsal makes its few pairs however long the converter took to load: without them the lessons on
         # pairs would first run hours into the paid run
         while at < len(todo) and (keep_going(budget, root) or one_more(args, at, root, least=len(todo))):
@@ -3625,9 +4369,17 @@ def stage_teacher(args) -> None:
                     "checkpoints; no more pairs are made, training uses those there are")  # fmt: skip
                 at = len(todo)
                 break
-            group = todo[at : at + size]
-            pieces = [(piece(s, clip, key), piece(v, prompt_length, key + "#voice", repeat=True))
-                      for s, v, key in group]  # fmt: skip
+            group, pieces = [], []
+            for s, v, key in todo[at : at + size]:
+                try:  # a clip that does not read: that pair is left out, the others go on
+                    pieces.append((piece(s, clip, key), piece(v, prompt_length, key + "#voice", repeat=True)))
+                    group.append((s, v, key))
+                except Exception as error:
+                    log(f"teacher: a clip of {key} does not read ({type(error).__name__}); that pair is left out")
+            span = len(todo[at : at + size])
+            if not group:
+                at += span
+                continue
             source = torch.stack([p[0][0] for p in pieces]).to(device)
             prompt = torch.stack([p[1][0] for p in pieces]).to(device)
             try:
@@ -3637,10 +4389,16 @@ def stage_teacher(args) -> None:
                     whole = [(at + i) % 2 == 0 for i in range(len(group))]
                     shift = distill.shift_for(take_f0, voice_f0, spoken, whole)
                     made, used = teacher.convert(source, prompt, take_f0, voice_f0, shift=shift,
-                                                 steps=args.teacher_steps,
+                                                 steps=args.teacher_steps, half=half,
                                                  generator=torch.Generator().manual_seed(at))  # fmt: skip
-                    if not bool(torch.isfinite(made).all()) and device.type == "cuda":
-                        # half precision can do this to one group: it is made again in full precision once
+                    if not bool(torch.isfinite(made).all()) and device.type == "cuda" and half is None:
+                        # half precision can do this to one group: it is made again in full precision once, and
+                        # after three such groups the rest of the stage runs in full precision
+                        half_bad += 1
+                        if half_bad >= 3:
+                            half = False
+                            log("teacher: three groups in half precision gave sounds that are not numbers; full "
+                                "precision from here on")  # fmt: skip
                         made, used = teacher.convert(source, prompt, take_f0, voice_f0, shift=shift,
                                                      steps=args.teacher_steps, half=False,
                                                      generator=torch.Generator().manual_seed(at))  # fmt: skip
@@ -3650,7 +4408,8 @@ def stage_teacher(args) -> None:
                         if bad >= 5:
                             raise RuntimeError("the teacher gave a sound that is not a number five times in a row")
                         log(f"!! teacher: {len(group)} renditions that are not numbers; left out, the stage goes on")
-                        at += len(group)
+                        at += span
+                        beat[0] = time.monotonic()
                         continue
                     bad = 0
                     # the converter does not hold its sound under full scale (a rendition came out 1.8 times as
@@ -3661,10 +4420,17 @@ def stage_teacher(args) -> None:
                     passed, merits = distill.passes(scores, limits), distill.merit(scores)
                     if getattr(args, "teacher_keep_all", False):  # the rehearsal: every lesson on pairs is run
                         passed = torch.ones_like(passed)
-            except torch.cuda.OutOfMemoryError:
+            except Exception as error:
+                if not out_of_memory(error):
+                    raise
+                oom = True
+            else:
+                oom = False
+            if oom:  # out of the except clause, where the failed group's tensors are let go
+                made = source = prompt = None
                 torch.cuda.empty_cache()
                 if size == 1:
-                    raise
+                    raise RuntimeError("teacher: out of memory with one take at a time")
                 size = max(1, size // 2)
                 log(f"teacher: out of memory; {size} takes at a time from here on")
                 continue
@@ -3686,54 +4452,43 @@ def stage_teacher(args) -> None:
                 rows.append(row)
                 handle.write(json.dumps(row) + "\n")
             handle.flush()
-            at += len(group)
+            at += span
             made_now += len(group)
+            beat[0] = time.monotonic()
             if number // PAIRS_PER_SHARD > (number - len(group)) // PAIRS_PER_SHARD:  # a tar's worth is whole
-                (out / "state.json").write_text(json.dumps({"hours": budget.elapsed, "exhausted": False}))
+                write_json(out / "state.json", {"hours": budget.elapsed, "exhausted": False, "starts": 0,
+                                                "rows": len(rows)})  # fmt: skip
                 push_pairs(args, root, finished_only=True)
             if made_now % (8 * size) < len(group) or at >= len(todo):
                 rate_ = made_now / max(1e-6, (time.time() - began) / 3600)
-                (out / "state.json").write_text(json.dumps({"hours": budget.elapsed, "exhausted": False}))
-                log(f"teacher: {len(rows)} pairs ({sum(r['passed'] for r in rows) / len(rows):.0%} within the "
-                    f"limits), {rate_:.0f} an hour, {budget.remaining:.2f} h left")  # fmt: skip
+                write_json(out / "state.json", {"hours": budget.elapsed, "exhausted": False, "starts": 0,
+                                                "rows": len(rows)})  # fmt: skip
+                within_now = sum(r["passed"] for r in rows)
+                log(f"teacher: {len(rows)} pairs ({within_now / len(rows):.0%} within the limits), {rate_:.0f} an "
+                    f"hour, {budget.remaining:.2f} h left")  # fmt: skip
+                if made_now >= 256 and within_now < 0.02 * len(rows) and not getattr(args, "teacher_keep_all", False):
+                    # the limits turn nearly everything away: more of it is hours for nothing
+                    log(f"!! teacher: {within_now} of {len(rows)} renditions are within the limits ("
+                        + describe_misses(rows, limits) + "); the stage ends and its hours go to the singing "
+                        "model")  # fmt: skip
+                    gave_up = True
+                    break
         handle.close()
-        exhausted = at >= len(todo)
+        exhausted = at >= len(todo) or gave_up
         del teacher
     except (KeyboardInterrupt, SystemExit):
         raise
     except Exception as error:  # a help, never a reason to stop the run
-        failed = f"{type(error).__name__}: {str(error)[:160]}"
+        failed = f"{type(error).__name__}: {error_text(error)[:160]}"
         exhausted = True
         log(f"!! teacher: the converter failed ({failed}). The singing model learns "
             + ("with the pairs made so far" if rows else "without pairs"))
+    finally:
+        watching.set()
     if device.type == "cuda":
-        torch.cuda.empty_cache()
-    drop = 0.0 if getattr(args, "teacher_keep_all", False) else args.teacher_drop
-    kept = distill.choose(rows, drop)
-    # a voice shown by speech cannot be checked in the rendition (no judge here finds a singer by their speech),
-    # so such a pair teaches in the safe direction only: it is heard, and the real take is what is asked for
-    pairs = [{**row, "forward": row["voice"]["domain"] != "speech"}
-             for row, keep in zip(rows, kept, strict=True) if keep]  # fmt: skip
-    within = sum(row["passed"] for row in rows)
-    summary = {
-        "pairs": pairs, "made": len(rows), "within_limits": within, "kept": len(pairs), "drop": drop,
-        "limits": limits.__dict__, "failed": failed,
-        "teacher": "SoulX-Singer-SVC (Soul-AILab/SoulX-Singer, Apache-2.0)",
-    }  # fmt: skip
-    (out / "manifest.json").write_text(json.dumps(summary, indent=1))
-    (out / "state.json").write_text(json.dumps({"hours": budget.elapsed, "exhausted": exhausted}))
-    if rows:
-        hard = sum(distill.is_hard(row["source"]["technique"]) for row in pairs)
-        spoken_voices = sum(row["voice"]["domain"] == "speech" for row in pairs)
-        log(
-            f"teacher: {len(rows)} pairs made, {within} within every limit, {len(pairs)} kept after the worst "
-            f"{drop:.0%} by merit were dropped; of those kept, {hard} are of the hard kinds and {spoken_voices} "
-            "have a voice shown by speech (those teach in one direction only: the real take is asked for)"
-        )  # fmt: skip
-    if exhausted or budget.over():
-        mark(root, "teacher")
-    push_pairs(args, root)  # with the list, the hours spent and the marker: the next machine goes on from here
-    stop_if_session_ends(args, "teacher")
+        with contextlib.suppress(Exception):  # after a CUDA error this call raises the same error again
+            torch.cuda.empty_cache()
+    finish_teacher(args, root, out, rows, failed, exhausted, budget, limits)
 
 
 def another_clip(mates: list[int], own: int | None, gen) -> int | None:
@@ -3842,6 +4597,9 @@ def stage_train(args) -> None:
         return
     train_tags = [tags[i] for i in train_idx]
     sung = sum(t.domain != "speech" for t in train_tags)
+    if not sung:
+        raise CheckFailed("train: not one sung clip to learn from (was VocalSet fetched and prepared?); the hours "
+                          "would make a model of speech. Nothing was trained: run the cell again")  # fmt: skip
     log(
         f"domains: {sung} sung clips, {len(train_tags) - sung} spoken clips; speech share annealed "
         f"{args.speech_share_start:.0%} -> {args.speech_share_end:.0%} of each batch, spoken loss weight "
@@ -3860,7 +4618,43 @@ def stage_train(args) -> None:
     run = root / "runs" / args.size
     run.mkdir(parents=True, exist_ok=True)
     ckpt, best_file = run / "latest.pt", run / "best.pt"
+    # a loss that blew up: each time the stage starts again at half the learning rate, and from the second time
+    # from the backup, hours behind (until 2.9.2 it started again the same way, blew up the same way, and the
+    # third time ended the run with hours left)
+    calm = run / "calm.json"
+    try:
+        falls = int(json.loads(calm.read_text()).get("falls", 0)) if calm.exists() else 0
+    except (OSError, ValueError):
+        falls = 0
+    supersedes = None
+    if falls >= 2 and backup_of(ckpt).exists() and checkpoint_meta(backup_of(ckpt)).get("step", 0) > 0:
+        supersedes = checkpoint_meta(ckpt).get("step", -1)
+        if checkpoint_meta(backup_of(ckpt)).get("step", 0) < supersedes:
+            log(f"!! train: the loss blew up {falls} times from step {supersedes}; going on from the backup (step "
+                f"{checkpoint_meta(backup_of(ckpt)).get('step')}) at {0.5**falls:g} of the learning rate")  # fmt: skip
+            keep_as(backup_of(ckpt), ckpt)
+            side = dict(checkpoint_meta(backup_of(ckpt)), supersedes=supersedes)  # a pull does not bring it back
+            ckpt.with_suffix(".json").write_text(json.dumps(side))
+        else:
+            supersedes = None
+    if falls >= 8:
+        raise CheckFailed(f"train: the loss blew up {falls} times, also from the backup at an eighth of the learning "
+                          "rate; the run stops here. best.pt holds the best model so far")  # fmt: skip
     state = load_or_pull(args, ckpt, device, "singing model")
+    if state is not None and state.get("supersedes") is not None:
+        supersedes = max(int(state["supersedes"]), supersedes if supersedes is not None else -1)
+    lr_scale = min(0.5**falls, float((state or {}).get("lr_scale", 1.0)))
+    if falls:
+        log(f"train: the loss blew up before; the learning rate is at {lr_scale:g} of its schedule")
+    trained_on = None
+    if pretrained:
+        from helix_lm.audio.pretrained import units_id
+
+        trained_on = units_id(codec.units)
+        if state is not None and state.get("units_id") not in (None, trained_on):
+            raise RuntimeError(f"train: latest.pt learned on the content units {state['units_id']} and codec.pt "
+                               f"holds {trained_on}: the codec it learned with is pulled from the Hub before the "
+                               "next try (checkpoints/codec/codec.pt there)")  # fmt: skip
     block = 8 * max(1, round(rate / 25.0))  # the trunk's block covers the same third of a second at any rate
     recipe = {
         "noise_input": "measured",
@@ -3899,7 +4693,7 @@ def stage_train(args) -> None:
             reader.load_state_dict(state["reader"])
         restore_optimizer(optimizer, state.get("optimizer"), "singing model")
         step = state["step"]
-        log(f"resumed at step {step}")
+        log(f"resumed at step {step} (saved {checkpoint_meta(ckpt).get('saved', '?')})")
         warn_if_codec_moved(root, ckpt, "singing model")
     else:  # a new run: the best checkpoint of an older one in this folder is not this run's
         for old in (best_file, best_file.with_suffix(".json")):
@@ -3909,6 +4703,17 @@ def stage_train(args) -> None:
     earlier = state or {}
     best = {"score": float(earlier.get("best_score", float("inf"))), "step": int(earlier.get("best_step", 0)),
             "hours": float(earlier.get("best_hours", 0.0))}  # fmt: skip
+    if earlier.get("last_score") is not None:  # the patience goes on where it was, not from the start again
+        best["last"] = float(earlier["last_score"])
+    if earlier.get("recent_scores"):
+        best["recent"] = [float(v) for v in earlier["recent_scores"]][-3:]
+    same_hours = earlier.get("horizon") is not None and abs(float(earlier["horizon"]) - args.train_hours) <= 0.02
+    ended = earlier.get("finished_at")  # an early end decided before a stop: not forgotten
+    # the batch size measured on this card before: a restart does not search again (nor try a size that failed)
+    card = torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu"
+    if earlier.get("batch") and args.batch <= 0 and earlier.get("batch_card") == card:
+        sizer.size, sizer.done = int(earlier["batch"]), bool(earlier.get("batch_done", False))
+        log(f"auto batch size: {sizer.size} clips, as measured before on this card")
     log(
         f"TriStream-2 {args.size}: {model.num_parameters() / 1e6:.0f}M parameters, {len(train_idx)} training clips, "
         f"{len(records) - len(train_idx)} validation clips (singer-disjoint); frames {codec.config.dim} wide at "
@@ -3951,16 +4756,43 @@ def stage_train(args) -> None:
         return Path(record["dir"]) / f"{Path(record['path']).stem}.vocal.wav"
 
     share_said = float(args.spoken_prompt)
+    # clips the batch workers could not read (a file cut short by a full disk or a kill): counted across the worker
+    # processes, said in the log, and another clip is drawn in their place. Until 2.9.2 one such file stopped the
+    # stage within minutes of every restart, and the third time the run
+    unreadable = torch.zeros((), dtype=torch.long).share_memory_()
+
+    def readable(path: Path) -> torch.Tensor | None:
+        try:
+            wave = read_wave(path, args.sample_rate)
+        except Exception:
+            unreadable.add_(1)
+            return None
+        if wave.numel() == 0 or not bool(torch.isfinite(wave).all()):
+            unreadable.add_(1)
+            return None
+        return wave
 
     def make_batch(gen, n: int):
         chosen = torch.multinomial(weights, n, replacement=True, generator=gen).tolist()
+        found: list[tuple[int, torch.Tensor]] = []
+        for i in chosen:
+            wave = readable(vocal_of(records[train_idx[i]]))
+            for _ in range(8):  # another clip in the place of one that does not read
+                if wave is not None:
+                    break
+                i = int(torch.multinomial(weights, 1, generator=gen))
+                wave = readable(vocal_of(records[train_idx[i]]))
+            if wave is None:
+                raise OSError("9 clips in a row could not be read: is the prepared folder still on the disk?")
+            found.append((i, wave))
+        chosen = [i for i, _ in found]
         batch_rows = [records[train_idx[i]] for i in chosen]
         waves, accents, singers, techniques, references = [], [], [], [], []
         loss_weights = [
             1.0 if r["tags"].get("domain", "singing") != "speech" else args.speech_loss_weight for r in batch_rows
         ]
-        for i, r in zip(chosen, batch_rows, strict=True):
-            waves.append(cut(read_wave(vocal_of(r), args.sample_rate), need, gen))
+        for (i, own), r in zip(found, batch_rows, strict=True):
+            waves.append(cut(own, need, gen))
             accents.append(ACCENTS.index(r["tags"]["accent"]) if r["tags"]["accent"] in ACCENTS else 0)
             singers.append(singer_ids[r["tags"]["singer"]])
             technique = r["tags"].get("technique", "plain")
@@ -3970,8 +4802,8 @@ def stage_train(args) -> None:
             if said and r["tags"].get("domain") != "speech" and float(torch.rand((), generator=gen)) < share_said:
                 mates = said  # this singer speaking: a sung clip in a voice that is shown by speech
             pick = another_clip(mates, train_idx[i], gen)
-            other = records[pick] if pick is not None else r
-            references.append(cut(read_wave(vocal_of(other), args.sample_rate), reference_samples, gen))
+            shown = readable(vocal_of(records[pick])) if pick is not None else own
+            references.append(cut(own if shown is None else shown, reference_samples, gen))
         # read and cut only: the pitch, the rooms, EQ and noise of what the model hears are made on the GPU
         return (torch.stack(waves), accents, singers, len(batch_rows), torch.tensor(loss_weights), techniques,
                 torch.stack(references))  # fmt: skip
@@ -3979,42 +4811,73 @@ def stage_train(args) -> None:
     pairs = kept_pairs(root) if args.distill_share > 0 else []
     index_of = {(Path(r["dir"]).name, Path(r["path"]).name): i for i, r in enumerate(records)}
 
+    def pair_lesson(gen):
+        """One lesson from a pair: ``(asked for, heard, shown, singer, technique, forward)``, or None when its files
+        do not read or it cannot teach."""
+        row = pairs[int(torch.randint(0, len(pairs), (), generator=gen))]
+        source = row["source"]
+        made, whole = readable(root / "teacher" / row["file"]), readable(prepared_file(root, source))
+        if made is None or whole is None:
+            return None
+        made = fit_length(made, need)
+        end = source["start"] + row["length"]
+        take = fit_length(whole[source["start"] : end], need)
+        technique = source.get("technique", "plain")
+        forward = bool(row.get("forward")) and float(torch.rand((), generator=gen)) < args.distill_forward
+        voice = readable(prepared_file(root, row["voice"])) if forward else None
+        if forward and voice is not None:
+            return made, take, voice, row["voice"]["singer"], technique, True
+        # the way back: the rendition is heard and the real take asked for, in the take's own voice, shown by
+        # another clip of its singer or by the rest of the take's own file. A singer with neither was shown the
+        # very take asked for until 2.9.2, which teaches the model to copy its prompt: such a pair teaches
+        # forward only, or not at all
+        pick = another_clip(by_singer.get(source["singer"]) or [], index_of.get((source["dir"], source["path"])),
+                            gen)  # fmt: skip
+        shown = readable(vocal_of(records[pick])) if pick is not None else None
+        if shown is None:
+            rest = torch.cat([whole[: source["start"]], whole[end:]])
+            shown = rest if rest.numel() >= reference_samples // 2 else None
+        if shown is not None:
+            return take, made, shown, source["singer"], technique, False
+        if row.get("forward"):
+            voice = readable(prepared_file(root, row["voice"]))
+            if voice is not None:
+                return made, take, voice, row["voice"]["singer"], technique, True
+        return None
+
     def make_pairs(gen, n: int):
         """``n`` lessons from the teacher's pairs, in the shape of :func:`make_batch` with what is heard added.
         Forward (the pair allows it, and --distill-forward of the time): the real take is heard, the other voice
         is shown, the rendition is asked for. Otherwise the rendition is heard, another clip of the take's own
         singer is shown, and the real take is asked for."""
         waves, heards, references, singers, techniques, forwards = [], [], [], [], [], []
-        for _ in range(n):
-            row = pairs[int(torch.randint(0, len(pairs), (), generator=gen))]
-            source = row["source"]
-            made = fit_length(read_wave(root / "teacher" / row["file"], args.sample_rate), need)
-            take = read_wave(prepared_file(root, source), args.sample_rate)
-            take = fit_length(take[source["start"] : source["start"] + row["length"]], need)
-            forward = bool(row.get("forward")) and float(torch.rand((), generator=gen)) < args.distill_forward
-            if forward:
-                voice = row["voice"]
-                shown = read_wave(prepared_file(root, voice), args.sample_rate)
-                target, heard, who = made, take, voice["singer"]
+        while len(waves) < n:
+            for _ in range(9):  # another pair in the place of one whose files do not read, or cannot teach
+                made_ = pair_lesson(gen)
+                if made_ is not None:
+                    break
             else:
-                # another clip of the take's singer: the take itself is what is asked for
-                pick = another_clip(by_singer.get(source["singer"]) or [],
-                                    index_of.get((source["dir"], source["path"])), gen)  # fmt: skip
-                shown = read_wave(vocal_of(records[pick]), args.sample_rate) if pick is not None else take
-                target, heard, who = take, made, source["singer"]
+                raise OSError("9 pairs in a row could not be read or used: are teacher/ and prepared/ still on the "
+                              "disk?")  # fmt: skip
+            target, heard, shown, who, technique, forward = made_
             waves.append(target)
             heards.append(heard)
             references.append(cut(shown, reference_samples, gen))
             singers.append(singer_ids.get(who, zlib.crc32(who.encode()) % config.num_singers))
-            technique = source.get("technique", "plain")
             techniques.append(TECHNIQUES.index(technique) if technique in TECHNIQUES else 0)
             forwards.append(forward)
         return (torch.stack(waves), [0] * n, singers, n, torch.ones(n), techniques, torch.stack(references),
                 torch.stack(heards), forwards)  # fmt: skip
 
+    def fell() -> None:
+        """The loss blew up: the next start goes slower, and from the backup the second time."""
+        with contextlib.suppress(OSError):
+            calm.write_text(json.dumps({"falls": falls + 1, "step": step}))
+
     def save() -> None:
         if not all_finite(*taught.values()):
-            raise RuntimeError("train: a weight is not a number; not saved, going back to the last checkpoint")
+            fell()
+            raise Diverged("train: a weight is not a number; not saved, going back to the last checkpoint")
         save_checkpoint(
             {
                 "model": model.state_dict(),
@@ -4028,7 +4891,16 @@ def stage_train(args) -> None:
                 "best_score": best["score"],
                 "best_step": best["step"],
                 "best_hours": best["hours"],
+                **({"last_score": best["last"]} if "last" in best else {}),
+                **({"recent_scores": best["recent"]} if best.get("recent") else {}),
+                "horizon": budget.hours,
                 **({"finished_at": finished_at} if finished_at is not None else {}),
+                "lr_scale": lr_scale,
+                **({"units_id": trained_on} if trained_on else {}),
+                **({"supersedes": supersedes} if supersedes is not None else {}),
+                "batch": sizer.size,
+                "batch_done": sizer.done,
+                "batch_card": card,
                 "recipe": 4,
             },
             ckpt,
@@ -4150,6 +5022,7 @@ def stage_train(args) -> None:
         if (split[t.singer] == "validation") == bool(held_out):
             by_any.setdefault(t.singer, []).append(i)
     score_ok = bool(scored_on[judge])
+    score_failures, gave_up_scoring = 0, False
 
     def score_batch(indexes: list[int]) -> tuple[torch.Tensor, torch.Tensor]:
         waves, references = [], []
@@ -4205,27 +5078,41 @@ def stage_train(args) -> None:
     def keep_best() -> None:
         """Score the averaged model and keep it as best.pt when no earlier one scored better. A stage that
         runs past the point where more steps help (little singing data, many hours) then still hands on its
-        best state, not its last. A failure here is said and never stops the stage."""
-        nonlocal score_ok
+        best state, not its last. A failure here is said and never stops the stage; after three in a row the
+        score is left out, and best.pt follows the averaged weights from then on (until 2.9.2 one failure of any
+        kind deleted best.pt here, while the Hub kept the old copy and handed it back at the next pull)."""
+        nonlocal score_ok, score_failures, gave_up_scoring
+        if gave_up_scoring:
+            save_best(None, None)
+            return
         if not score_ok:
             return
+        failed = None
         try:
             scores = score()
-        except torch.cuda.OutOfMemoryError:
-            torch.cuda.empty_cache()
-            log("!! train: no memory left to score the model this time; training goes on")
-            return
         except Exception as error:
-            score_ok = False
-            for kept in (best_file, best_file.with_suffix(".json")):  # what scored best before is not used now
-                kept.unlink(missing_ok=True)
-            log(f"!! train: the score on held-out clips failed ({type(error).__name__}: {str(error)[:120]}); "
-                "left out from here on, the last weights are the ones used")  # fmt: skip
+            failed = error
+        if failed is not None:  # out of the except clause: its traceback no longer holds the step's tensors
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+            if out_of_memory(failed):
+                log("!! train: no memory left to score the model this time; training goes on")
+                return
+            score_failures += 1
+            log(f"!! train: the score on held-out clips failed ({type(failed).__name__}: "
+                f"{error_text(failed)[:120]}); {score_failures} of 3")  # fmt: skip
+            if score_failures >= 3:
+                score_ok, gave_up_scoring = False, True
+                log("!! train: the score is left out from here on; best.pt follows the averaged weights, and the "
+                    "stage trains to the end of its hours")  # fmt: skip
+                save_best(None, None)
             return
+        score_failures = 0
         value = scores.get(judge, {}).get("flow", float("inf"))
         if not math.isfinite(value):
             return
         best["last"] = value
+        best["recent"] = [*best.get("recent", []), value][-3:]
         whose = "singers never trained on" if held_out else "training clips: no singer is held out, so optimistic"
         said_ = " | ".join(
             f"{kind} " + " ".join(f"{k.removesuffix('_check')} {v:.4f}" for k, v in parts.items())
@@ -4233,37 +5120,48 @@ def stage_train(args) -> None:
         )
         if value < best["score"] and all_finite(*average.copies.values()):
             best.update(score=value, step=step, hours=budget.elapsed)
-            copies = average.copies
-            save_checkpoint(
-                {
-                    "model": copies["model"].state_dict(),
-                    "speaker": copies["speaker"].state_dict(),
-                    **({"reader": copies["reader"].state_dict()} if "reader" in copies else {}),
-                    "averaged": True,
-                    "step": step,
-                    "config": config.__dict__,
-                    "hours": budget.elapsed,
-                    "scores": scores,
-                    "recipe": 4,
-                },
-                best_file,
-                backup=False,
-            )
+            save_best(scores, value)
             log(f"score at step {step} ({whose}): {said_}; the best so far, kept as best.pt")
         else:
             log(f"score at step {step} ({whose}): {said_}; the best is still step {best['step']} "
                 f"({judge} flow {best['score']:.4f})")  # fmt: skip
 
+    def save_best(scores: dict | None, value: float | None) -> None:
+        """The averaged weights as best.pt: the ones that scored best, or (``scores`` None) the latest ones once
+        the score is left out."""
+        if not all_finite(*average.copies.values()):
+            return
+        copies = average.copies
+        save_checkpoint(
+            {
+                "model": copies["model"].state_dict(),
+                "speaker": copies["speaker"].state_dict(),
+                **({"reader": copies["reader"].state_dict()} if "reader" in copies else {}),
+                "averaged": True,
+                "step": step,
+                "config": config.__dict__,
+                "hours": budget.elapsed,
+                **({"scores": scores, "score": value} if scores is not None else {"scored": False}),
+                **({"units_id": trained_on} if trained_on else {}),
+                "recipe": 4,
+            },
+            best_file,
+            backup=False,
+        )
+
     def past_its_best() -> bool:
         """True when the stage should end before its hours do: for --patience-hours of training no score came
-        near the best one, and the last is worse than the best by more than the margin. With hours to spare and
-        a few hours of singing to learn from, the model passes over the same clips thousands of times; from
-        some point on it gets better at those clips and worse at singers it has not heard. best.pt already
-        holds the model from before that point, so the hours after it only cost money."""
+        near the best one, and the last three are worse than the best by more than the margin (one unlucky
+        score is not the end). With hours to spare and a few hours of singing to learn from, the model passes
+        over the same clips thousands of times; from some point on it gets better at those clips and worse at
+        singers it has not heard. best.pt already holds the model from before that point, so the hours after it
+        only cost money."""
         if args.patience_hours <= 0 or not score_ok or not math.isfinite(best["score"]):
             return False
         since = budget.elapsed - max(best["hours"], waited_from)
-        worse = best.get("last", best["score"]) > best["score"] * (1.0 + args.patience_margin)
+        recent = best.get("recent") or [best.get("last", best["score"])]
+        line = best["score"] * (1.0 + args.patience_margin)
+        worse = len(recent) >= min(3, int(since * 3600 / SAVE_SECONDS)) and all(v > line for v in recent)
         return worse and since >= args.patience_hours and budget.elapsed >= args.patience_after * budget.hours
 
     prefetch = Prefetcher(make_batch, lambda: sizer.size, chunk=8, workers=loader_workers(args.loader_workers),
@@ -4283,8 +5181,12 @@ def stage_train(args) -> None:
     pair_feed = None
     distill_share = pair_share(args.distill_share, len(pairs))
     if pairs:
-        pair_feed = Prefetcher(make_pairs, lambda: sizer.size, chunk=8, workers=max(1, prefetch.workers // 4),
-                               seed=step + 7, device=device, mode=args.loader_mode)  # fmt: skip
+        try:
+            pair_feed = Prefetcher(make_pairs, lambda: sizer.size, chunk=8, workers=max(1, prefetch.workers // 4),
+                                   seed=step + 7, device=device, mode=args.loader_mode)  # fmt: skip
+        except BaseException:  # the first feeder's workers are stopped too: a retry starts its own
+            prefetch.close()
+            raise
         both = sum(bool(row.get("forward")) for row in pairs)
         log(f"train: {len(pairs)} pairs from the teacher; {distill_share:.1%} of the conversion batches are pairs"
             + (f" ({args.distill_share:.0%} once there are {PAIRS_FOR_FULL_SHARE:,}: fewer would be learned by heart)"
@@ -4304,20 +5206,55 @@ def stage_train(args) -> None:
         watch = Watch("train", device)
         counts = dict.fromkeys(("convert", "prompt", "transposed", "cycled", "heard", "pairs", "forward", "backed",
                                 "produced", "tuned"), 0)  # fmt: skip
-        cycle_failures, reads, first_step = 0, 0.0, step
-        finished_at = None
-        budget.start = time.time()  # the hours count training, not the set-up above
-        waited_from = budget.elapsed  # a stage started again gets its whole patience again
+        cycle_failures, reads, first_step, oom_in_a_row = 0, 0.0, step, 0
+        # an early end decided before a stop or a session's end is kept, with these very hours asked for
+        finished_at = float(ended) if ended is not None and float(ended) + 0.02 >= budget.hours else None
+        budget.restart()  # the hours count training, not the set-up above
+        # the patience goes on from where it was when the hours asked for are the same; with more hours it starts
+        # again (until 2.9.2 every restart gave it back whole: up to six hours past the best in each session)
+        waited_from = 0.0 if same_hours else budget.elapsed
+        # the lessons that are a help to the model and never a reason to stop the stage: one that fails is left
+        # out for that step, and after three failures for the rest of the stage (in the rehearsal it raises)
+        lesson_failures = {"tuned": 0, "backed": 0, "produced": 0}
+
+        def lesson(name: str, fallback, make, *given, **named):
+            """``make(*given, **named)``, or ``fallback`` when it fails (and after three failures, at once)."""
+            if lesson_failures[name] >= 3:
+                return fallback
+            try:
+                return make(*given, **named)
+            except Exception as error:
+                if getattr(args, "every_lesson", False):
+                    raise
+                lesson_failures[name] += 1
+                if out_of_memory(error) and device.type == "cuda":
+                    torch.cuda.empty_cache()
+                log(f"!! train: the {name} lesson failed ({type(error).__name__}: {error_text(error)[:100]}); "
+                    f"{lesson_failures[name]} of 3" + ("; left out from here on" if lesson_failures[name] >= 3
+                                                        else ""))  # fmt: skip
+                return fallback
+
+        # the running statistics of normalization layers: a step that is skipped must not keep what its forward
+        # pass wrote into them (a NaN there would stay for good)
+        norms = [m for net in taught.values() for m in net.modules()
+                 if isinstance(m, torch.nn.modules.batchnorm._BatchNorm) and m.track_running_stats]  # fmt: skip
         # the rehearsal runs one of each kind of lesson whatever its seconds are: a lesson that was never run there
         # would first run hours into the paid run
-        while keep_going(budget, root) or one_more(args, step - first_step, root, least=4):
+        while finished_at is None and (keep_going(budget, root) or one_more(args, step - first_step, root, least=4)):
             progress = budget.elapsed / max(budget.hours, 1e-6)
             share = speech_share_at(progress, args.speech_share_start, args.speech_share_end)
             if abs(share - last_share) >= 0.05:  # re-derive the sampler as the curriculum moves (in place: shared)
-                weights.copy_(mixture_weights(train_tags, share, boost=boost))
+                # the teacher's pairs are all sung: the recordings carry more speech so that the batches hold the
+                # share asked for (until 2.9.2 they held about three quarters of it)
+                drawn = share
+                if pair_feed is not None:
+                    drawn = min(1.0, share / max(1e-6, 1.0 - args.convert_share * distill_share))
+                weights.copy_(mixture_weights(train_tags, drawn, boost=boost))
                 last_share = share
-                log(f"curriculum: speech share now {share:.0%}")
-            set_rates((optimizer,), full, cosine_rate(step, progress, args.warmup_steps, args.lr_floor))
+                log(f"curriculum: speech share now {share:.0%}"
+                    + (f" ({drawn:.0%} of the recordings drawn: the teacher's pairs are all sung)"
+                       if drawn != share else ""))  # fmt: skip
+            set_rates((optimizer,), full, lr_scale * cosine_rate(step, progress, args.warmup_steps, args.lr_floor))
             # in the rehearsal the first steps are one of each lesson, so that none is left to a draw: a conversion
             # with a prompt, transposed, heard in another voice; an edit; a pair from the teacher; an edit
             each = getattr(args, "every_lesson", False) and step - first_step < 4
@@ -4341,11 +5278,17 @@ def stage_train(args) -> None:
             if convert and not paired and args.timbre_shift > 0:
                 amount = args.timbre_shift * (0.25 + 0.75 * float(torch.rand(())))
                 factor = math.exp(amount if float(torch.rand(())) < 0.5 else -amount)
+                # what is heard takes one of a few dozen lengths, not a new one each step: each new length is a
+                # new FFT plan and a new cuDNN search on the card
+                factor = need / max(4096, round(need / factor / 4096) * 4096)
             transpose = 1.0
             if (each and convert) or float(torch.rand(())) < args.transpose_share:
-                transpose = math.exp(-0.08 + 0.24 * float(torch.rand(())))  # from 1.4 semitones down to 2.8 up
+                # from 1.4 semitones down to 2.8 up, in 25 steps (a few lengths, as above)
+                transpose = math.exp(-0.08 + 0.24 * int(torch.randint(0, 25, ())) / 24)
             gain = min(1.0, step / max(1.0, 2.0 * args.warmup_steps))  # the readers learn first, then they judge
             cycled = 0
+            stats = [b.detach().clone() for m in norms for b in m.buffers()]
+            oom = False
             try:
                 with torch.no_grad():
                     if abs(transpose - 1.0) > 0.01:
@@ -4360,7 +5303,8 @@ def stage_train(args) -> None:
                         # a voice that is itself pitch-corrected: the model has to have sung a snap before one is
                         # asked of it (vocal_fx.tuned_batch)
                         before_tune = wave
-                        wave = tuned_batch(wave, args.sample_rate, 1.0 if each else args.tuned_share, frame_rate=rate)
+                        wave = lesson("tuned", wave, tuned_batch, wave, args.sample_rate,
+                                      1.0 if each else args.tuned_share, frame_rate=rate)  # fmt: skip
                         tuned = int((wave != before_tune).flatten(1).any(-1).sum())
                     gains = torch.ones(rows, 1, device=device)
                     if level > 0:  # every clip at a level of its own, up to the vocoder's full level
@@ -4379,18 +5323,20 @@ def stage_train(args) -> None:
                         # clip of the batch (an ad-lib). The pitch, and what is asked for, stay the lead's alone
                         if float(torch.rand(())) < 0.5:
                             interval = (-5, -4, -3, 3, 4, 5, 7)[int(torch.randint(0, 7, ()))]
-                            under = move_pitch(wave, interval, args.sample_rate)
+                            under = lesson("backed", None, move_pitch, wave, interval, args.sample_rate)
                         else:
                             under = torch.roll(wave, 1, 0)
-                        quieter = 10 ** (-(4.0 + 10.0 * torch.rand(rows, 1, device=device)) / 20)
-                        heard = heard + quieter * under
-                        backed = True
+                        if under is not None:
+                            quieter = 10 ** (-(4.0 + 10.0 * torch.rand(rows, 1, device=device)) / 20)
+                            heard = heard + quieter * under
+                            backed = True
                     produced = 0
                     if convert and (each or args.fx_share > 0):
                         # what a produced song's lead is heard as: pitch correction, colour, a chorus or double,
                         # echoes and throws, a hall or a plate; the dry voice is still what is asked for
-                        heard, chosen_fx = production_batch(heard, args.sample_rate, 1.0 if each else args.fx_share,
-                                                            frame_rate=rate, return_chosen=True)  # fmt: skip
+                        heard, chosen_fx = lesson("produced", (heard, torch.zeros_like(touched)), production_batch,
+                                                  heard, args.sample_rate, 1.0 if each else args.fx_share,
+                                                  frame_rate=rate, return_chosen=True)  # fmt: skip
                         touched = touched | chosen_fx
                         produced = int(chosen_fx.sum())
                     made = hear(wave, references, factor, heard)
@@ -4466,7 +5412,7 @@ def stage_train(args) -> None:
                 if convert:
                     batch["mask_all"] = True
                 if prompted:  # a prompt of its own length each time: a reference in use is as long as it is
-                    lead = max(1, int(voice.shape[1] * (0.5 + 0.5 * float(torch.rand(())))))
+                    lead = max(1, int(voice.shape[1] * (0.5 + 0.5 * int(torch.randint(0, 9, ())) / 8)))
                     batch.update({name: value[:, :lead] for name, value in made["prompt"].items()})
                 with watch.cast():
                     losses = model(batch)
@@ -4493,18 +5439,32 @@ def stage_train(args) -> None:
                 taken = watch.ok(norm)
                 if taken:
                     optimizer.step()
-            except torch.cuda.OutOfMemoryError:
-                # the batch grew past the card: back to the last size that fit, and on
+            except Diverged:
+                fell()
+                raise
+            except Exception as error:  # an out-of-memory, also one a CUDA library says as a plain RuntimeError
+                if not out_of_memory(error):
+                    raise
+                oom = True
+            if oom:
+                # out of the except clause, where its traceback no longer holds the failed step's tensors (the
+                # cache could not be emptied inside it): the batch goes back to the last size that fit, and on
                 optimizer.zero_grad(set_to_none=True)
-                del wave, references
-                batch = losses = total = frames = heard = semantic = voice = shown = made = None
-                said = frame_weights = energy = heard_as = noise_in = None
-                torch.cuda.empty_cache()
-                prefetch.drain()
+                wave = references = batch = losses = total = frames = heard = semantic = voice = shown = None
+                made = said = frame_weights = energy = heard_as = noise_in = None
+                if device.type == "cuda":
+                    torch.cuda.empty_cache()
+                oom_in_a_row += 1
+                if oom_in_a_row >= 6:  # nothing fits any more: the stage starts again from its checkpoint
+                    raise RuntimeError(f"train: out of memory {oom_in_a_row} steps in a row (batch {sizer.size})")
                 log(f"out of memory: batch now {sizer.out_of_memory()} clips of {args.clip_seconds:.0f} s")
                 continue
+            oom_in_a_row = 0
             if not taken:
                 optimizer.zero_grad(set_to_none=True)
+                with torch.no_grad():
+                    for b, kept in zip((b for m in norms for b in m.buffers()), stats, strict=True):
+                        b.copy_(kept)
                 continue
             step += 1
             average.update(step)
@@ -4534,12 +5494,17 @@ def stage_train(args) -> None:
                     + " ".join(f"{k} {float(v.detach()):.3f}" for k, v in losses.items() if k != "mask_fraction")
                     + (f" reads {reads:.0%}" if reader is not None else "")
                     + f" batch {rows}, GPU waited for data {prefetch.wait_share():.0%}"
+                    + (f" and for pairs {pair_feed.wait_share():.0%}" if pair_feed is not None else "")
                     + (f", {watch.skipped} steps skipped" if watch.skipped else "")
+                    + (f", {int(unreadable)} clips could not be read" if int(unreadable) else "")
                 )
             if time.time() - last_save > SAVE_SECONDS:
                 keep_best()
                 save()
                 last_save = time.time()
+                if falls and step - first_step >= 2000:  # calm again: the next blow-up counts from one
+                    calm.unlink(missing_ok=True)
+                    falls = 0
                 log(f"checkpoint at step {step} ({budget.elapsed:.1f} h trained; this run: {counts['convert']} "
                     f"conversion steps, {counts['prompt']} with a prompt, {counts['transposed']} transposed, "
                     f"{counts['cycled']} clips heard in another voice, {counts['pairs']} steps on the teacher's "
@@ -4555,10 +5520,10 @@ def stage_train(args) -> None:
                         f"{budget.remaining:.1f} h before its hours do, and best.pt is the model. "
                         "--patience-hours 0 trains to the end")  # fmt: skip
                     break
-    finally:
-        prefetch.close()
+    finally:  # the pairs' feeder first: each gives torch back the threads it found, the first one last
         if pair_feed is not None:
             pair_feed.close()
+        prefetch.close()
     if step > 0 and not STOP.is_set() and finished_at is None:
         keep_best()
     save()
@@ -4566,11 +5531,15 @@ def stage_train(args) -> None:
     stop_if_session_ends(args, "train")
     mark(root, "train")
     # the last weights and best.pt go to the Hub now, not at the next push: the evaluation takes a while
-    hub_push(args, force=True, reason="train done")
+    push_patiently(args, "train done")
 
 
 # ------------------------------------------------------------------------------------------- eval --
 def stage_eval(args) -> None:
+    """The singing model on held-out clips, as conversion uses it (the fail-safe loop and all), then the
+    benchmark suite. Within --eval-hours: the clips stop at half of them and the benchmark at the end, since a
+    rented machine has no session end to stop it. One clip that fails is said and left out (until 2.9.2 it
+    started the stage again from its first clip, three times, and the push stage never came)."""
     import torch
 
     from helix_lm.audio import SpeakerEncoder
@@ -4583,18 +5552,37 @@ def stage_eval(args) -> None:
     from helix_lm.music.inputs import at_level, clip_inputs, gates_for, hop_of, level_of, prompt_inputs
     from helix_lm.music.register import register_break_report
     from helix_lm.music.regularize import ClipTags
+    from helix_lm.music.seams import runs
     from helix_lm.music.tristream import TriStreamConfig, TriStreamForSinging
 
     root = Path(args.root)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    began = time.monotonic()
+    hours = float(getattr(args, "eval_hours", 1.0) or 1.0)
     codec = load_codec(root, device)
     ckpt = model_file(root, args.size)  # best.pt when training kept one, else latest.pt
     if codec is None or ckpt is None:
         log("!! nothing to evaluate yet")
         return
     refiner = load_refiner(root, device) if getattr(codec, "backend", "own") == "own" else None
-    state = torch.load(ckpt, map_location=device)
-    config = TriStreamConfig(**state["config"])
+    try:
+        state = torch.load(ckpt, map_location=device)
+    except Exception as error:  # best.pt has no backup: the averaged weights in latest.pt are evaluated instead
+        if ckpt.name == "latest.pt":
+            raise
+        log(f"!! eval: {ckpt.name} does not load ({type(error).__name__}); the averaged weights of latest.pt instead")
+        ckpt = root / "runs" / args.size / "latest.pt"
+        state = load_checkpoint(ckpt, device, "singing model")
+        if state is None:
+            raise
+    if getattr(codec, "backend", "own") == "pretrained" and state.get("units_id"):
+        from helix_lm.audio.pretrained import units_id
+
+        if state["units_id"] != units_id(codec.units):
+            raise RuntimeError(f"eval: {ckpt.name} learned on the content units {state['units_id']} and codec.pt "
+                               "holds others: the codec it learned with is pulled from the Hub before the next "
+                               "try")  # fmt: skip
+    config = TriStreamConfig.saved(state["config"])
     model = TriStreamForSinging(config).to(device).eval()
     model_weights, speaker_weights = trained_weights(state)
     model.load_state_dict(model_weights)
@@ -4604,6 +5592,7 @@ def stage_eval(args) -> None:
     averaged = state.get("ema_model") or state.get("averaged")
     log(f"eval: {ckpt.name} (step {state.get('step', '?')}), "
         + ("the averaged weights" if averaged else "the weights of the last step"))  # fmt: skip
+    state = None
     records = prepared_records(root)
     tags = [ClipTags(**r["tags"]) for r in records]
     split = singer_split(tags)
@@ -4619,8 +5608,7 @@ def stage_eval(args) -> None:
     held = [r for r, _ in held_tagged]
     kinds = [kind_of(t.technique) for _, t in held_tagged]
     results = {
-        "clips": len(held), "f0_rmse_cents": [], "f0_gross": [], "speaker_similarity": [], "glitch_rate": [],
-        "buzz_db": [],
+        "f0_rmse_cents": [], "f0_gross": [], "speaker_similarity": [], "glitch_rate": [], "buzz_db": [],
         "hnr_db": [], "sync_lag_ms": [], "robotic": [], "register_pops_per_minute": [], "rounds": [], "fallbacks": [],
         "onsets": [], "passed": [],
         # the model's own singing, before the loop mended it or put something else in its place
@@ -4633,13 +5621,12 @@ def stage_eval(args) -> None:
     by_singer: dict[str, list[dict]] = {}
     for record, tag in sung:
         by_singer.setdefault(tag.singer, []).append(record)
-    for r in held:
-        if STOP.is_set():  # answered between two clips, not after the last of them and the benchmark
-            raise KeyboardInterrupt("eval: stopped as asked; it runs again at the next start")
+
+    def one_clip(r: dict) -> dict:
+        """Everything measured on one clip: ``{metric: value}``; None for what could not be measured on it."""
         stem = Path(r["path"]).stem
-        wave = read_wave(Path(r["dir"]) / f"{stem}.vocal.wav", args.sample_rate)[: int(10 * args.sample_rate)].to(
-            device
-        )
+        wave = read_wave(Path(r["dir"]) / f"{stem}.vocal.wav", args.sample_rate)[: int(10 * args.sample_rate)]
+        wave = wave.to(device)
         wave = wave[: max(hop, wave.shape[-1] // hop * hop)]
         if level > 0:  # at the level the model was taught at
             wave = at_level(wave, 0.7 * level)[0]
@@ -4670,46 +5657,84 @@ def stage_eval(args) -> None:
             )
             audio = audio.cpu()
         final = report.final
-        results["f0_rmse_cents"].append(final["f0_rmse_cents"])  # over the frames within 300 cents of the pitch
-        results["f0_gross"].append(final.get("f0_gross", 0.0))  # and the share of frames further off than that
+        row = {
+            "f0_rmse_cents": final["f0_rmse_cents"],  # over the frames within 300 cents of the pitch
+            "f0_gross": final.get("f0_gross", 0.0),  # and the share of frames further off than that
+        }
         with torch.no_grad():
             sim = speaker_similarity(speaker_encoder(codec.listen(audio[None].to(device))), speaker_encoder(frames))
-        results["speaker_similarity"].append(float(sim))
-        glitches = final["glitches"]
-        results["glitch_rate"].append(
-            float(glitches["clicks"].numel() + glitches["dropouts"].numel())
-            / max(audio.shape[-1] / args.sample_rate, 1e-6)
-        )
-        results["buzz_db"].append(final["buzz"]["buzz_db"])
-        results["hnr_db"].append(final.get("coherence", {}).get("hnr_db", 0.0))
-        results["sync_lag_ms"].append(abs(final.get("sync", {}).get("lag_ms", 0.0)))
-        results["robotic"].append(final.get("robotic", {}).get("score", 0.0))
+        row["speaker_similarity"] = float(sim)
+        # events, not samples: the detectors name every sample of a dropout, and one 15 ms hole read as 40 a second
+        glitches, seconds = final["glitches"], max(audio.shape[-1] / args.sample_rate, 1e-6)
+        events = (len(runs(glitches["clicks"], max(1, int(0.002 * args.sample_rate))))
+                  + len(runs(glitches["dropouts"], max(1, int(0.005 * args.sample_rate)))))  # fmt: skip
+        row["glitch_rate"] = events / seconds
+        # what could not be measured on a clip (no held note, too few onsets) is left out of the means, not 0
+        buzz, coherence, sync = final.get("buzz", {}), final.get("coherence", {}), final.get("sync", {})
+        row["buzz_db"] = buzz.get("buzz_db") if buzz.get("measured", True) else None
+        row["hnr_db"] = coherence.get("hnr_db") if coherence.get("voiced_frames", 4) >= 4 else None
+        row["sync_lag_ms"] = abs(sync["lag_ms"]) if sync.get("reliable") and "lag_ms" in sync else None
+        row["robotic"] = final.get("robotic", {}).get("score")
         top = float(r["tags"].get("f0_high", 0.0)) * 0.85  # the clip's own upper register
         if top > 0:
             pops = register_break_report(audio, f0[0].cpu(), args.sample_rate, top, config.frame_rate)
-            results["register_pops_per_minute"].append(pops["pops_per_minute"])
-        results["rounds"].append(len(report.rounds))
-        results["fallbacks"].append(float(any("sketch" in a or "transplant" in a for a in report.applied)))
+            row["register_pops_per_minute"] = pops["pops_per_minute"]
+        row["rounds"] = len(report.rounds)
+        row["fallbacks"] = float(any("sketch" in a or "transplant" in a for a in report.applied))
         try:  # how much of the take's onsets (consonants, re-articulated notes) the output keeps: 1 is all
             kept = float(consonant_sharpness(audio.float(), wave.float().cpu(), args.sample_rate)["ratio"])
         except Exception:  # a take with no onsets to compare
             kept = 1.0
-        results["onsets"].append(kept)
-        results["passed"].append(float(report.ok))
+        row["onsets"] = kept
+        row["passed"] = float(report.ok)
         # What the loop hands over always passes: when the model's singing fails its gates, the take itself is
         # handed back, and the numbers above are then the take's own (pitch 0 cents, voice 1.0). So the model
         # is also scored on what it sang in its last try, and on how often it passed by itself
         own = report.rounds[-1] if report.rounds else {}
-        results["own_passed"].append(float(any(r.get("ok") for r in report.rounds)))
-        results["own_f0_rmse_cents"].append(float(own.get("f0_rmse_cents", 0.0)))
-        results["own_f0_gross"].append(float(own.get("f0_gross", 0.0)))
-        results["own_f0_missing"].append(float(own.get("f0_missing", 0.0)))
-        results["own_onsets"].append(float(own["onsets"]) if own.get("onsets") is not None else kept)
-        results["handed_back"].append(float(final.get("fallback") == "source"))
+        row["own_passed"] = float(any(r.get("ok") for r in report.rounds))
+        row["own_f0_rmse_cents"] = float(own.get("f0_rmse_cents", 0.0))
+        row["own_f0_gross"] = float(own.get("f0_gross", 0.0))
+        row["own_f0_missing"] = float(own.get("f0_missing", 0.0))
+        row["own_onsets"] = float(own["onsets"]) if own.get("onsets") is not None else kept
+        row["handed_back"] = float(final.get("fallback") == "source")
         # the sketch rung passes by construction (its harmonics are the melody asked for): not the model's either
-        results["stood_in"].append(float(final.get("fallback") == "source"
-                                         or any("sketch" in step for step in report.applied)))
-    summary = {k: (sum(v) / len(v) if isinstance(v, list) and v else v) for k, v in results.items()}
+        row["stood_in"] = float(final.get("fallback") == "source" or any("sketch" in step for step in report.applied))
+        return row
+
+    scored_kinds, failed_clips, cut_short = [], 0, False
+    for r, kind in zip(held, kinds, strict=True):
+        if STOP.is_set():  # answered between two clips, not after the last of them and the benchmark
+            raise KeyboardInterrupt("eval: stopped as asked; it runs again at the next start")
+        if time.monotonic() - began > 0.5 * hours * 3600 and results["passed"]:
+            log(f"eval: half of the {hours:g} h for the evaluation is gone; {len(results['passed'])} clips scored")
+            cut_short = True
+            break
+        try:
+            row = one_clip(r)
+        except Exception as error:  # one clip that cannot be read or converted is said, and the others go on
+            if device.type == "cuda":
+                with contextlib.suppress(Exception):
+                    torch.cuda.empty_cache()
+            failed_clips += 1
+            log(f"!! eval: {Path(r['path']).name} failed ({type(error).__name__}: {error_text(error)[:120]}); "
+                "left out")  # fmt: skip
+            if failed_clips >= max(5, len(held) // 2):
+                raise RuntimeError(f"eval: {failed_clips} of {len(held)} clips failed; the evaluation is not "
+                                   "trusted") from error  # fmt: skip
+            continue
+        for name, value in row.items():
+            results[name].append(value)
+        scored_kinds.append(kind)
+    kinds = scored_kinds
+    if not results["passed"]:
+        raise RuntimeError("eval: not one clip could be scored")
+
+    def mean(values: list):
+        measured = [float(v) for v in values if v is not None and math.isfinite(float(v))]
+        return sum(measured) / len(measured) if measured else None
+
+    summary = {"clips": len(results["passed"]), "failed_clips": failed_clips, "cut_short": cut_short}
+    summary.update({k: mean(v) for k, v in results.items()})
     # the hard kinds apart: a mean over all clips hides the few that are belted, trilled or fast
     by_kind = {}
     for kind in dict.fromkeys(kinds):
@@ -4720,13 +5745,13 @@ def stage_eval(args) -> None:
             by_kind[kind][name] = sum(results[name][i] for i in rows) / len(rows)
     summary["by_kind"] = by_kind
     for where, picked in ((summary, range(len(kinds))), *((by_kind[k], [i for i, n in enumerate(kinds) if n == k])
-                                                         for k in by_kind)):
+                                                         for k in by_kind)):  # fmt: skip
         share = [(1 - results["own_f0_gross"][i]) * (1 - results["own_f0_missing"][i]) for i in picked]
         where["own_f0_rmse_cents"] = (sum(w * results["own_f0_rmse_cents"][i]
                                           for w, i in zip(share, picked, strict=True))
-                                      / sum(share)) if sum(share) > 0 else float("nan")
+                                      / sum(share)) if sum(share) > 0 else float("nan")  # fmt: skip
     (root / "eval").mkdir(parents=True, exist_ok=True)
-    (root / "eval" / "summary.json").write_text(json.dumps(summary, indent=1))
+    write_json(root / "eval" / "summary.json", summary, indent=1)
     log("eval:", {name: value for name, value in summary.items() if name != "by_kind"})
     if summary.get("stood_in"):
         log(f"eval: for {summary['stood_in']:.0%} of the clips the model's singing failed its gates and what passed "
@@ -4740,31 +5765,53 @@ def stage_eval(args) -> None:
         log(f"eval, {kind}: {row['clips']} clips; the model's own singing passed the gates on "
             f"{row['own_passed']:.0%}, {pitch} with {row['own_f0_gross']:.1%} of frames far off and "
             f"{row['own_f0_missing']:.0%} without the pitch asked for, onsets kept {row['own_onsets']:.2f}; the "
-            f"take handed back on {row['handed_back']:.0%}")
+            f"take handed back on {row['handed_back']:.0%}")  # fmt: skip
     # the benchmark suite against the baselines, the change from the last run, results to the Hub; never stops
     # the run (a benchmark that cannot run is said, and the model is still pushed)
+    whole = True
     try:
         if getattr(args, "every_lesson", False) or getattr(args, "no_bench", False):
             pass  # the rehearsal: the benchmark has its own tests, and minutes of made-up voices say nothing
         elif session().left_hours() < 1.0:
-            log("[bench] not run: under an hour of this session is left; it runs at the next eval")
+            log("[bench] not run: under an hour of this session is left; it runs at the next start")
+            whole = False  # the stage is not done: the next session runs the benchmark
+        elif time.monotonic() - began > hours * 3600:
+            log(f"[bench] not run: the {hours:g} h for the evaluation are gone")
         else:
             from helix_lm.scripts.tristream_bench import run as bench
 
+            deadline = began + hours * 3600
+
+            def said(*parts) -> None:  # the benchmark's own log: a stop, or the end of the hours, ends it
+                stops(log)(*parts)
+                if time.monotonic() > deadline:
+                    raise TimeoutError(f"the {hours:g} h for the evaluation are gone")
+
             bench(root, args.size, "standard" if (root / "raw" / "vocalset").exists() else "quick",
-                  args.hf_repo or None, token(), log=stops(log))
+                  args.hf_repo or None, token(), log=said)  # fmt: skip
     except Exception as error:
-        log(f"[bench] not run ({type(error).__name__}: {str(error)[:160]})")
-    mark(root, "eval")
+        log(f"[bench] not run to its end ({type(error).__name__}: {error_text(error)[:160]})")
+    if whole:
+        mark(root, "eval")
 
 
 # ------------------------------------------------------------------------------------------- push --
 def stage_push(args, quiet: bool = False) -> None:
+    """The run's last push: the model, its backups, the markers and the scores. One that does not go through is an
+    error, which the run waits out and tries again when the network failed it. Until 2.9.2 the run ended with
+    code 0 and the cell said the model was on the Hub while it was only on this disk."""
+    root = Path(args.root)
     if not args.hf_repo or not token():
-        log("push skipped: --hf-repo and a token are needed")
+        log(f"push skipped: --hf-repo and a token are needed; the model is only in {root}")
         return
-    if hub_push(args, force=True, reason="push stage") and not quiet:
-        mark(Path(args.root), "push")
+    if hub_push(args, force=True, reason="push stage"):
+        if not quiet:
+            mark(root, "push")
+        return
+    if PUSH_REFUSED:
+        raise RuntimeError(f"the push to {args.hf_repo} was refused: {PUSH_REFUSED[-1]}. The newest model is only in "
+                           f"{root}")  # fmt: skip
+    raise ConnectionError(f"the push to {args.hf_repo} did not go through: the newest model is only in {root}")
 
 
 # -------------------------------------------------------------------------------------------- eta --
@@ -5006,6 +6053,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--eval-clips", type=int, default=50)
     parser.add_argument("--no-bench", action="store_true", help="eval: leave the benchmark suite out")
+    parser.add_argument("--eval-hours", type=float, default=1.0,
+                        help="eval: the most hours the evaluation and the benchmark take together")  # fmt: skip
     parser.add_argument("--song", default="")
     parser.add_argument("--reference", default="")
     parser.add_argument("--out", default="")
@@ -5040,21 +6089,30 @@ def main(argv: list[str] | None = None) -> int:
         return 3
     from helix_lm.molab import Session, SessionEnding
 
-    global SESSION
+    global SESSION, RUN_ROOT, LOG_FILE
+    RUN_ROOT, LOG_FILE = root, root / "run.log"
     SESSION = Session.find()
     log(SESSION.describe())
     STOP.clear()
+    shutil.rmtree(root / "push", ignore_errors=True)  # the hard links of the pushes of an earlier process
     import signal
 
     handlers = {}
     for name in ("SIGTERM", "SIGINT"):  # a stop from the machine or the notebook: save, push, then end
         with contextlib.suppress(ValueError, OSError, AttributeError):  # not the main thread: the default stays
             handlers[name] = signal.signal(getattr(signal, name), on_stop_signal)
+    with contextlib.suppress(ValueError, OSError, AttributeError):  # a terminal that hangs up: the run goes on
+        handlers["SIGHUP"] = signal.signal(signal.SIGHUP, signal.SIG_IGN)
 
     def restore_signals() -> None:  # main() called from a notebook leaves its Ctrl-C as it was
         for name, handler in handlers.items():
             with contextlib.suppress(ValueError, OSError, TypeError):
                 signal.signal(getattr(signal, name), handler)
+
+    def failed_push_said(pushed: bool, after: str) -> None:
+        if not pushed and args.hf_repo and token():
+            log(f"!! the push {after} did not go through: the newest state is only in {root} (do not delete this "
+                "machine before a run of the cell ends with code 0)")  # fmt: skip
 
     gpu_max()
     for attempt in range(PULL_TRIES):
@@ -5065,38 +6123,54 @@ def main(argv: list[str] | None = None) -> int:
             break
         except Exception as error:
             if attempt == PULL_TRIES - 1:
-                log(f"!! hub: the run's checkpoints could not be pulled ({type(error).__name__}: {str(error)[:120]}); "
-                    "nothing was trained. Run the cell again")  # fmt: skip
+                log(f"!! hub: the run's checkpoints could not be pulled ({type(error).__name__}: "
+                    f"{error_text(error)[:120]}); nothing was trained. Run the cell again")  # fmt: skip
                 restore_signals()
                 return 4
-            log(f"hub: the pull failed ({type(error).__name__}: {str(error)[:80]}); tried again in "
-                f"{60 * (attempt + 1)} s")  # fmt: skip
-            time.sleep(60 * (attempt + 1))
+            wait = min(900.0, 60.0 * 2**attempt)
+            log(f"hub: the pull failed ({type(error).__name__}: {error_text(error)[:80]}); tried again in "
+                f"{wait / 60:.0f} min")  # fmt: skip
+            if pause(wait, root):
+                log("stop asked for; stopping before anything started")
+                restore_signals()
+                return 130
     if args.stage in ("all", "check", "codec", "refiner", "train"):
         settle_backend(args)  # after the pull: a codec file of the run decides before any flag does
-    if (root / "markers" / "no-teacher").exists() and teacher_on(args):  # the check found no teacher once
-        log("teacher: an earlier check of this run found no teacher; its hours stay with the singing model")
+    # the check on this machine found no teacher once (a marker pulled from the Hub is not taken on its word: the
+    # check of a new machine tests the teacher again, and takes the marker away when it works)
+    if (root / "markers" / "no-teacher").exists() and teacher_on(args) and done(root, "check"):
+        log("!! teacher: the check on this machine found no teacher; its hours stay with the singing model. To "
+            "try the teacher again, delete markers/no-teacher and markers/check")  # fmt: skip
         args.train_hours += args.teacher_hours
         args.teacher_hours = 0.0
+    spent = teacher_state(root)  # a teacher stage that ended with hours to spare gave them to the singing model
+    if teacher_on(args) and done(root, "teacher") and spent.get("exhausted"):
+        give_spare_hours(args, args.teacher_hours - float(spent.get("hours", 0.0)))
+    cap = root / "markers" / "emilia-hours"  # the check cut the speech to fit this machine's disk
+    if cap.exists() and done(root, "check"):
+        with contextlib.suppress(OSError, ValueError):
+            if float(cap.read_text()) < args.emilia_hours:
+                log(f"data: {float(cap.read_text()):g} h of speech, as the check found the disk takes")
+                args.emilia_hours = float(cap.read_text())
     try:
         if args.stage != "all":
             log(f"== stage {args.stage}")
             try:
                 globals()[f"stage_{args.stage}"](args)
             except SessionEnding as ending:
-                if not ending.pushed:
-                    hub_push(args, force=True, reason="session end")
+                pushed = ending.pushed or hub_push(args, force=True, reason="session end")
                 log(f"{ending}. Run the cell again in a new session to go on from here")
-                return 0
+                failed_push_said(pushed, "before the session ends")
+                return 0 if pushed or not (args.hf_repo and token()) else UNPUSHED_CODE
             except CheckFailed as failed:
                 log(f"!! {failed}")
                 return 2
             except KeyboardInterrupt:
                 log("stopped: saving the state to the Hub")
-                hub_push(args, force=True, reason="stopped")
+                failed_push_said(hub_push(args, force=True, reason="stopped"), "after the stop")
                 return 130
             return 0
-        attempt, seen, last_progress, repeats = 0, {}, None, 0
+        attempt, seen, last_progress, repeats, waits = 0, {}, None, 0, 0
         while True:
             try:
                 for stage in STAGES[:-1]:
@@ -5107,55 +6181,108 @@ def main(argv: list[str] | None = None) -> int:
                     globals()[f"stage_{stage}"](args)
                     if stop_asked(root):
                         log("stop asked for; stopping")
-                        hub_push(args, force=True, reason="stop")
+                        failed_push_said(hub_push(args, force=True, reason="stop"), "after the stop")
                         return 0
                 log("all stages done")
                 return 0
             except SessionEnding as ending:
-                if not ending.pushed:
-                    hub_push(args, force=True, reason="session end")
-                log(f"{ending}. Everything is on the Hub; run the cell again in a new session to go on from here")
-                return 0
+                pushed = ending.pushed or hub_push(args, force=True, reason="session end")
+                if pushed or not (args.hf_repo and token()):
+                    log(f"{ending}. Run the cell again in a new session to go on from here")
+                    return 0
+                log(f"!! {ending}")
+                failed_push_said(False, "before the session ends")
+                return UNPUSHED_CODE
             except CheckFailed as failed:
                 log(f"!! {failed}")
-                log("!! stopped before the run started; nothing was trained")
+                if (root / "runs" / args.size / "latest.pt").exists() or done(root, "teacher"):
+                    log(f"!! stopped; what was trained before is in {root} and on the Hub")
+                else:
+                    log("!! stopped before the run started; nothing was trained")
                 return 2
             except KeyboardInterrupt:
                 log("interrupted: saving the state to the Hub")
-                hub_push(args, force=True, reason="interrupted")
+                failed_push_said(hub_push(args, force=True, reason="interrupted"), "after the stop")
                 return 130
             except Exception as error:
                 attempt += 1
-                failure = f"{type(error).__name__}: {str(error)[:200]}"
-                # a fault comes back with other numbers in its text (CUDA's free memory, the free disk), or takes
-                # turns with another: faults are told apart without their decimals and counted since a stage last
-                # got its marker
-                progress = [s for s in STAGES if done(root, s)]
+                failure = f"{type(error).__name__}: {error_text(error)[:300]}"
+                # a fault comes back with other numbers in its text (a worker's number, a pid, CUDA's free memory,
+                # the free disk), or takes turns with another: faults are told apart without their numbers, and
+                # counted while the run gets no further (no stage done, no checkpoint step, no data attempt)
+                progress = run_progress(root, args)
                 if progress != last_progress:
-                    seen, last_progress = {}, progress
-                key = re.sub(r"\d+\.\d+", "#", failure)
-                seen[key] = repeats = seen.get(key, 0) + 1
-                log(f"!! stage failed ({failure[:160]}); attempt {attempt} of {args.retries}")
-                traceback.print_exc()
-                hub_push(args, force=True, reason=f"after failure {attempt}")
-                if attempt >= args.retries or repeats >= SAME_FAILURE_LIMIT:
+                    seen, last_progress, waits = {}, progress, 0
+                key = re.sub(r"0x[0-9a-fA-F]+|\d+", "#", (failure.splitlines() or [failure])[0])
+                network = transient(error) and waits < NETWORK_WAITS
+                if network:  # a network fault that passes is waited out, longer each time, and not counted
+                    repeats = 0
+                else:
+                    seen[key] = repeats = seen.get(key, 0) + 1
+                log(f"!! stage failed ({failure[:200]}); attempt {attempt} of {args.retries}")
+                log_traceback()
+                pushed = hub_push(args, force=True, reason=f"after failure {attempt}")
+                if any(sign in failure for sign in STICKY_CUDA):
+                    failed_push_said(pushed, "after the failure")
+                    log(f"!! the GPU's context is broken in this process (no call to the card can work again here): "
+                        f"the program ends with code {RESTART_CODE} and the cell starts it again in a fresh "
+                        "process, which goes on from the last checkpoint")  # fmt: skip
+                    return RESTART_CODE
+                stuck = sum(seen.values())
+                if attempt >= args.retries or repeats >= SAME_FAILURE_LIMIT or stuck >= 2 * SAME_FAILURE_LIMIT:
                     if repeats >= SAME_FAILURE_LIMIT:
                         log(f"!! the same failure came back {repeats} times in a row; stopping, not trying again")
+                    elif stuck >= 2 * SAME_FAILURE_LIMIT:
+                        log(f"!! {stuck} failures without the run getting any further; stopping, not trying again")
+                    failed_push_said(pushed, "after the last failure")
                     raise
                 if session().wrap_up():
-                    log("the session is about to end; everything is on the Hub, run the cell again to go on")
-                    return 0
+                    log("the session is about to end; run the cell again in a new session to go on")
+                    failed_push_said(pushed, "after the failure")
+                    return 0 if pushed or not (args.hf_repo and token()) else UNPUSHED_CODE
                 if stop_asked(root):
                     log("stop asked for; stopping")
+                    failed_push_said(pushed, "after the failure")
                     return 0
-                time.sleep(args.retry_wait)
+                wait = min(1800.0, max(args.retry_wait, 60.0) * 2**waits) if network else args.retry_wait
+                if network:
+                    waits += 1
+                    log(f"a network fault: waited out ({waits} of {NETWORK_WAITS} before it counts), "
+                        f"{wait / 60:.0f} min")  # fmt: skip
+                if pause(wait, root):
+                    log("stop asked for; stopping")
+                    return 0
                 try:
                     hub_pull(args)
                 except Exception as error:  # what is here was pushed a moment ago: the next try goes on from it
-                    log(f"hub: no pull before the next try ({type(error).__name__}: {str(error)[:80]})")
+                    log(f"hub: no pull before the next try ({type(error).__name__}: {error_text(error)[:80]})")
     finally:
         finish_push()
         restore_signals()
+
+
+def log_traceback() -> None:
+    """The traceback of the error being handled: on the output, and in the run's log file."""
+    text = traceback.format_exc()
+    with contextlib.suppress(Exception):
+        sys.stderr.write(text)
+        sys.stderr.flush()
+    if LOG_FILE is not None:
+        with contextlib.suppress(Exception), open(LOG_FILE, "a", encoding="utf-8", errors="backslashreplace") as out:
+            out.write(text)
+
+
+def run_progress(root: Path, args) -> tuple:
+    """What tells a run that gets further from one that fails in place: the stages done, the step of each
+    checkpoint, the data stage's attempts, the teacher's hours and the prepared folders."""
+    steps = tuple(checkpoint_meta(local).get("step", -1) for local, _ in checkpoint_files(root, args.size, False))
+    tries = root / "markers" / "data.attempts"
+    try:
+        tried = tries.read_text() if tries.exists() else ""
+    except OSError:
+        tried = ""
+    return (tuple(s for s in STAGES if done(root, s)), steps, tried, teacher_state(root).get("hours", 0.0),
+            sum(1 for _ in (root / "prepared").glob("*/manifest.json")))  # fmt: skip
 
 
 if __name__ == "__main__":

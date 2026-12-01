@@ -113,6 +113,16 @@ class TriStreamConfig:
         return 7 + self.subframes
 
     @classmethod
+    def saved(cls, values: dict) -> TriStreamConfig:
+        """The config a checkpoint was saved with: fields this version no longer has are left out, and those
+        added since take their defaults (a renamed field otherwise stopped eval and conversion of an older
+        checkpoint with a TypeError)."""
+        from dataclasses import fields
+
+        known = {f.name for f in fields(cls)}
+        return cls(**{name: value for name, value in values.items() if name in known})
+
+    @classmethod
     def named(cls, size: str, **overrides) -> TriStreamConfig:
         rows = {
             "ts-tiny": {
@@ -297,8 +307,8 @@ def source_filter_sketch(
     distance = (torch.log2(freqs[..., None] / band_centres) * 12).abs()  # semitones from each band centre
     comb = torch.exp(-0.5 * (distance / 1.5) ** 2).sum(-2) / harmonics.numel()  # (B, T, bands)
     comb = comb / (comb.amax(-1, keepdim=True) + 1e-6)
-    harmonic_part = voicing[..., None] * comb * envelope.exp()
-    noisy_part = (1 - voicing[..., None] * 0.7) * noise_bands.exp()
+    harmonic_part = voicing[..., None] * comb * envelope.clamp(max=30.0).exp()  # an envelope of 90 gave a NaN
+    noisy_part = (1 - voicing[..., None] * 0.7) * noise_bands.clamp(max=30.0).exp()
     return (harmonic_part + noisy_part + 1e-6).log()
 
 
@@ -610,6 +620,10 @@ class TriStreamForSinging(nn.Module):
         filt = self.encode_filter(batch, lyric_states, lyric_pad, mask)
         noise = self.encode_noise(batch["noise"])
         events = batch.get("events")
+        if num_loops is None and self.training:
+            # one trunk depth for the step: the formant pass below goes through the trunk again, and at a depth
+            # of its own (as until 2.9.2) it compared envelopes of two different models half of the time
+            num_loops = self.trunk.sample_loops()
         hidden = self.fuse_streams(source, filt, noise, lyric_states, lyric_pad, num_loops, events, bias)
         sketch, envelope, noise_bands = self.sketch(hidden, batch["source"], batch.get("tract_ratio"))
 
@@ -716,6 +730,11 @@ class TriStreamForSinging(nn.Module):
         self.eval()
         c = self.config
         steps = steps or c.flow_steps
+        # an input that is not a number in one frame (a pitch track, a level) made the whole chunk NaN: every
+        # gate round then failed and the take was handed back unconverted
+        batch = {name: torch.nan_to_num(value, nan=0.0, posinf=0.0, neginf=0.0)
+                 if torch.is_tensor(value) and value.is_floating_point() else value
+                 for name, value in batch.items()}  # fmt: skip
         b, t = batch["source"].shape[:2]
         device = batch["source"].device
         if mask is None:
@@ -823,6 +842,9 @@ def source_features(
     offsets from the frame's F0 (from ``f0_fine (B, T * subframes)`` when given, zeros otherwise). The offsets
     are what lets a 100 Hz run or a 6 Hz vibrato survive a 25 Hz frame.
     """
+    # one pitch or level that is not a number made the whole chunk NaN (NaN times an unvoiced 0 is still NaN)
+    f0_hz = torch.nan_to_num(f0_hz.float(), nan=0.0, posinf=0.0, neginf=0.0)
+    energy = torch.nan_to_num(energy.float(), nan=0.0, posinf=0.0, neginf=0.0)
     voiced = (f0_hz > 0).float()
     log_f0 = (torch.log(f0_hz.clamp(min=1.0)) - 5.0) / 2.0 * voiced
     delta = F.pad(log_f0[:, 1:] - log_f0[:, :-1], (1, 0))

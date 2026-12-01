@@ -146,9 +146,11 @@ def test_a_failure_that_comes_back_with_other_numbers_or_in_turns_stops_the_run(
         assert len(tries) <= 2 * molab.SAME_FAILURE_LIMIT - 1, (kind, len(tries))
     tries = []
 
-    def insisting(args):  # the data stage counts its own attempts in its message: those are not one fault
+    def insisting(args):  # the data stage counts its own attempts (markers/data.attempts): those are not one fault
         tries.append(1)
         if len(tries) <= 5:
+            (Path(args.root) / "markers").mkdir(parents=True, exist_ok=True)
+            (Path(args.root) / "markers" / "data.attempts").write_text(str(len(tries)))
             raise RuntimeError(f"sources not whole yet: vocalset; data attempt {len(tries)} of 5")
         molab.mark(Path(args.root), "setup")
 

@@ -79,6 +79,17 @@ def _resample(waves: torch.Tensor, length: int) -> torch.Tensor:
     return torch.fft.irfft(spectrum[..., :bins], n=length, dim=-1) * (length / n)
 
 
+def units_id(units: torch.Tensor) -> str:
+    """A short fingerprint of fitted content units. A singing model learns what each unit number means, so it is
+    tied to the units it was trained on: the run writes this beside the codec and the model, and refuses a model
+    with a codec whose units are other ones (2.9.2; until then a refit, or a codec kept from another session,
+    went on silently and taught the model other meanings for the same numbers)."""
+    import hashlib
+
+    data = units.detach().float().cpu().contiguous().numpy().tobytes()
+    return hashlib.sha1(data, usedforsecurity=False).hexdigest()[:16]
+
+
 class MelCodec(nn.Module):
     """Mel frames in place of codec frames, a pretrained vocoder in place of the decoder, a pretrained speech
     model's units in place of the semantic codebook. Nothing here is trained except :attr:`reader`."""
@@ -149,11 +160,16 @@ class MelCodec(nn.Module):
             "vocoder": self.vocoder.state_dict(),
             "content": self.content_encoder.state_dict(),
             "units": self.units.detach().cpu(),
+            "units_id": units_id(self.units),
         }
 
     @classmethod
     def from_state(cls, state: dict) -> MelCodec:
-        codec = cls(MelCodecConfig(**state["config"]), units=state["units"])
+        units = state["units"]
+        if not bool(torch.isfinite(units).all()) or not bool(units.abs().sum() > 0):
+            raise ValueError("the codec file holds no fitted content units (not a number, or all zero): fit them "
+                             "again (the units stage) or take the run's codec.pt from the Hub")
+        codec = cls(MelCodecConfig(**state["config"]), units=units)
         codec.vocoder.load_state_dict(state["vocoder"])
         codec.content_encoder.load_state_dict(state["content"])
         return codec
@@ -253,4 +269,4 @@ def codec_from_state(state: dict, device=None):
     return codec.to(device) if device is not None else codec
 
 
-__all__ = ["MelCodec", "MelCodecConfig", "codec_from_state"]
+__all__ = ["MelCodec", "MelCodecConfig", "codec_from_state", "units_id"]

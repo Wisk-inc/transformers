@@ -475,7 +475,13 @@ def load_converter(root: str | Path, size: str = "ts-765m", device: str | torch.
         return Converter()
     codec = codec_from_state(torch.load(codec_path, map_location="cpu"), device)  # either backend
     state = torch.load(model_path, map_location=device)
-    config = TriStreamConfig(**state["config"])
+    if state.get("units_id") and getattr(codec, "backend", "") == "pretrained":
+        from ..audio.pretrained import units_id
+
+        if state["units_id"] != units_id(codec.units):  # the model would read other words into every code
+            raise ValueError(f"{model_path.name} learned on the content units {state['units_id']}, and "
+                             f"{codec_path} holds others: take the codec.pt saved with that model")  # fmt: skip
+    config = TriStreamConfig.saved(state["config"])
     model = TriStreamForSinging(config).to(device).eval()
     model.load_state_dict(state.get("ema_model") or state["model"])  # the averaged weights when training kept them
     speaker = SpeakerEncoder(frame_dim=codec.config.dim, embedding_dim=config.speaker_dim).to(device).eval()

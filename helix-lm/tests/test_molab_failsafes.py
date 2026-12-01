@@ -177,6 +177,12 @@ class FakeHub:
         sizes = {p: len(self.read[p]) - self.shrink for p in paths if p in self.read}
         return [SimpleNamespace(path=p, size=size, lfs=None) for p, size in sizes.items()]
 
+    def hf_hub_download(self, repo, name, local_dir, **kwargs):  # the push reads the Hub's sidecars first
+        path = Path(local_dir) / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(self.read[name])
+        return str(path)
+
     def super_squash_history(self, repo):
         self.squashed += 1
 
@@ -286,7 +292,10 @@ def test_a_stop_signal_ends_the_loops_and_a_second_one_stops_at_once(tmp_path, m
         assert molab.STOP.is_set() and not molab.keep_going(budget, tmp_path) and molab.should_stop()
         with pytest.raises(KeyboardInterrupt):                     # after the stage saved: the run ends
             molab.stop_if_session_ends(SimpleNamespace(hf_repo=""), "codec")
-        with pytest.raises(KeyboardInterrupt):
+        molab.on_stop_signal(2, None)       # the same stop a moment later (a notebook's interrupt reaches the group
+        assert molab.STOP.is_set()          # and the cell passes it on): one stop, the step still ends and saves
+        molab.STOP_AT[0] -= 10.0
+        with pytest.raises(KeyboardInterrupt):                     # asked again seconds later: at once
             molab.on_stop_signal(15, None)
     finally:
         molab.STOP.clear()
