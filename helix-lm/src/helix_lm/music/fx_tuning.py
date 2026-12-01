@@ -100,7 +100,8 @@ def _snap_times(cents: torch.Tensor, voiced: torch.Tensor, plats: list, frame_ra
 def tuning_evidence(f0_hz: torch.Tensor, frame_rate: float) -> dict:
     """What :func:`detect_tuning` decides on, always returned: the grid's offset from A = 440 Hz (cents), the
     share of voiced frames held on it, the notes' flatness (the median spread inside a note, cents), how well the
-    note centres fit the grid (cents), the steps' 10-90 % time (ms), the notes and the transitions counted."""
+    note centres fit the grid (cents), the steps' 10-90 % time (ms, the first quartile of the steps), the notes
+    and the transitions counted."""
     f0 = mend_octaves(f0_hz.detach().float().flatten().cpu()[None])[0]
     voiced = f0 > 0
     count = int(voiced.sum())
@@ -142,7 +143,9 @@ def tuning_evidence(f0_hz: torch.Tensor, frame_rate: float) -> dict:
         "flatness_cents": float(spread.median()),
         "jitter_cents": float(jitter.median()) if jitter.numel() else float("inf"),
         "grid_cents": float((weight * misfit.pow(2)).sum().sqrt()),
-        "snap_ms": float(torch.tensor(snaps).median()) if snaps else float("inf"),
+        # the quicker steps: a reverb tail or a compressor smears some steps for the tracker, never all of them
+        # (a 0 ms corrector under a 2 s plate: 18 ms here, 52 ms by the median)
+        "snap_ms": float(torch.tensor(snaps).quantile(0.25)) if snaps else float("inf"),
         "notes": int(notes.unique().numel()),
         "transitions": transitions,
         "plateaus": plats,
@@ -171,7 +174,7 @@ def detect_tuning(f0_hz: torch.Tensor, frame_rate: float) -> dict | None:
         return None
     confidence = (
         _ramp(ev["in_notes"], 0.35, 0.6)
-        * _ramp(ev["jitter_cents"], 4.0, 2.0)
+        * _ramp(ev["jitter_cents"], 6.0, 3.0)
         * _ramp(ev["grid_cents"], 9.0, 5.0)
         * _ramp(float(ev["transitions"]), 1.0, 3.0)
     )

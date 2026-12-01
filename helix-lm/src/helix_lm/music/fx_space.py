@@ -176,15 +176,14 @@ def _peak_near(curve: torch.Tensor, at: float, reach: int = 3) -> tuple[float, f
     return float(part[i]), float(lo + i)
 
 
-def _vibrato_quefrencies(vocal: torch.Tensor, sample_rate: int) -> list[tuple[float, float]]:
+def _vibrato_quefrencies(vocal: torch.Tensor, sample_rate: int, f0: torch.Tensor | None = None
+                         ) -> list[tuple[float, float]]:  # fmt: skip
     """Quefrency ranges (samples) a vibrato or a trill fills: frequency modulation at ``r`` Hz puts sidebands
     ``r`` apart around every harmonic, a ripple on the log spectrum that reads as an echo ``1 / r`` (and twice,
     three times that) long. On 71 VocalSet takes they were most of the false echoes (97 to 340 ms). The rate is
     the autocorrelation peak of the pitch curve's wobble between 3 and 10 Hz; once and twice its period are
-    barred."""
-    from ..audio.singing import estimate_f0
-
-    f0 = estimate_f0(vocal[None], sample_rate, frame_rate=100.0)[0]
+    barred. ``f0`` is the pitch at 100 frames a second when it was tracked already."""
+    f0 = _pitch(vocal, sample_rate) if f0 is None else f0
     voiced = f0 > 0
     if int(voiced.sum()) < 50:
         return []
@@ -214,10 +213,42 @@ def _vibrato_quefrencies(vocal: torch.Tensor, sample_rate: int) -> list[tuple[fl
     return [(k * (period - reach), k * (period + reach)) for k in (1, 2)]
 
 
+def _pitch(vocal: torch.Tensor, sample_rate: int) -> torch.Tensor:
+    """The pitch at 100 frames a second (0 where unvoiced)."""
+    from ..audio.singing import estimate_f0
+
+    return estimate_f0(vocal[None], sample_rate, frame_rate=100.0)[0]
+
+
+def rahmonic_share(f0: torch.Tensor, lag: float, sample_rate: int, tol: float = 2.5) -> float:
+    """The share of the voiced frames of ``f0`` whose period goes into ``lag`` (samples) a whole number of times, to
+    ``tol`` samples. A note held at one pitch has a sharp cepstral peak at every multiple of its period, and a
+    hard-tuned voice holds every note at exactly one pitch: where the multiples of two of its notes meet (12
+    periods of D4 are 16 of G4, 40.9 ms) the peak reads as an echo. A real delay lines up with as many frames as
+    chance gives, about ``2 tol`` over the period (5 % for a voice at 250 Hz): :func:`rahmonic_chance`."""
+    voiced = f0 > 0
+    if int(voiced.sum()) < 10:
+        return 0.0
+    period = sample_rate / f0[voiced].double()
+    whole = (lag / period).round().clamp(min=1.0)
+    return float(((whole * period - lag).abs() <= tol).float().mean())
+
+
+def rahmonic_chance(f0: torch.Tensor, sample_rate: int, tol: float = 2.5) -> float:
+    """The share :func:`rahmonic_share` gives a lag that has nothing to do with the pitch."""
+    voiced = f0 > 0
+    if int(voiced.sum()) < 10:
+        return 0.0
+    return float((2 * tol / (sample_rate / f0[voiced].double())).clamp(max=1.0).mean())
+
+
 def _echo_peak(vocal: torch.Tensor, sample_rate: int, lo: int, hi: int,
-               banned: list[tuple[float, float]] | None = None) -> dict:  # fmt: skip
+               banned: list[tuple[float, float]] | None = None, f0: torch.Tensor | None = None) -> dict:  # fmt: skip
     """The sharpest cepstral peak between ``lo`` and ``hi`` samples: its score (robust standard deviations over
-    the neighbourhood's median), the delay to a fraction of a sample and the cepstra to read the rest from."""
+    the neighbourhood's median), the delay to a fraction of a sample and the cepstra to read the rest from. With
+    the pitch ``f0`` (100 frames a second), a peak that the voiced frames explain as a multiple of their period
+    far more often than chance (:func:`rahmonic_share` over 12 % and two and a half times
+    :func:`rahmonic_chance`) is a held note's own peak, and is passed over for the next one."""
     logp, freqs, size = _log_power(vocal, sample_rate)
     ceps = _band_cepstrum(logp, freqs, 150.0, min(9600.0, sample_rate / 2 * 0.9), size)
     mag = ceps.abs()[: hi + 64]
@@ -228,6 +259,12 @@ def _echo_peak(vocal: torch.Tensor, sample_rate: int, lo: int, hi: int,
     for a, b in banned or []:
         score[max(0, int(a)) : max(0, int(b) + 1)] = 0.0
     best = int(score[lo:hi].argmax()) + lo
+    most = max(0.12, 2.5 * rahmonic_chance(f0, sample_rate)) if f0 is not None else 1.0
+    for _ in range(20 if f0 is not None else 0):  # held notes' own peaks, the sharpest first
+        if rahmonic_share(f0, float(best), sample_rate) <= most:
+            break
+        score[max(lo, best - 3) : best + 4] = 0.0
+        best = int(score[lo:hi].argmax()) + lo
     # a repeat at D also shows at 2D, 3D: when a third or a half of the peak holds a peak, that is the delay
     for div in (3, 2):
         if best / div >= lo:
@@ -256,7 +293,7 @@ def phrase_end_weight(vocal: torch.Tensor, sample_rate: int, before: float = 1.2
 
 def detect_echo(vocal: torch.Tensor, sample_rate: int, tempo_bpm: float | None = None, min_ms: float = 40.0,
                 max_ms: float = 1800.0, threshold: float = 25.0, min_level: float = 0.05,
-                debug: bool = False) -> dict | None:  # fmt: skip
+                debug: bool = False, held: bool = False) -> dict | None:  # fmt: skip
     """
     The delay on a produced vocal ``(N,)``, or ``None`` when there is none. Returns ``delay_ms``, ``level``
     (the first repeat against the dry sound, linear), ``feedback``, ``high_cut`` / ``low_cut`` (Hz, ``None`` when
@@ -265,21 +302,25 @@ def detect_echo(vocal: torch.Tensor, sample_rate: int, tempo_bpm: float | None =
     ``tempo_bpm`` when one is given (``note``, ``sync_error_ms``), and ``score`` (the peak in robust standard
     deviations of the cepstrum around it). The whole clip is read, and then only the stretches around phrase
     ends (where throws live, not diluted by the rest); the clearer of the two counts. ``debug`` returns the
-    best candidate even when it does not pass.
+    best candidate even when it does not pass. ``held``: the voice is hard-tuned, every note held at one pitch,
+    and a repeat has to be 0.1 of the dry sound at least (the notes' own peaks reach 0.07 on a test line).
     """
     vocal = vocal.float()
+    if held:  # a hard-tuned voice: its held notes' own peaks reach 0.07, a produced delay is louder than that
+        min_level = max(min_level, 0.1)
     if vocal.shape[-1] < int(3 * min_ms / 1000 * sample_rate) or float(vocal.abs().max()) <= 0:
         return None
     lo = int(min_ms / 1000 * sample_rate)
     hi = min(int(max_ms / 1000 * sample_rate), vocal.shape[-1] // 2)
     if hi <= lo + 64:
         return None
-    banned = _vibrato_quefrencies(vocal, sample_rate)
-    whole = _echo_peak(vocal, sample_rate, lo, hi, banned)
+    f0 = _pitch(vocal, sample_rate)
+    banned = _vibrato_quefrencies(vocal, sample_rate, f0)
+    whole = _echo_peak(vocal, sample_rate, lo, hi, banned, f0)
     weight = phrase_end_weight(vocal, sample_rate)
     peak, where = whole, "whole"
     if 0.05 < float(weight.mean()) < 0.9:
-        ends = _echo_peak(vocal * weight, sample_rate, lo, hi, banned)
+        ends = _echo_peak(vocal * weight, sample_rate, lo, hi, banned, f0)
         if ends["score"] > 1.25 * whole["score"]:
             peak, where = ends, "phrase_ends"
     if (peak["score"] < threshold or peak["first"] < min_level) and not debug:

@@ -71,7 +71,7 @@ def cents_of(f0: torch.Tensor) -> torch.Tensor:
 def test_a_dry_sung_line_has_no_pitch_correction_found():
     # a singer's notes are off the grid by a different few cents each and carry vibrato: no grid to find
     profile = V.analyze_fx(sung(natural_line()), SR)
-    assert profile.tuning is None and profile.echo is None
+    assert profile.tuning is None and profile.echo is None and profile.reverb is None
 
 
 def test_a_hard_tuned_line_is_found_and_sung_back_with_glides_on_the_same_notes():
@@ -110,12 +110,13 @@ def test_the_corrector_goes_back_on_the_new_voice_in_the_key_the_melody_was_move
 
 
 def test_retune_speed_reads_the_trackers_smear_off_a_step():
-    # measured on hard-tuned VocalSet takes at 93.75 frames a second: 0, 25 and 50 ms read as 10, 21 and 32 ms
-    assert V.retune_speed(10.0, 93.75) == 0.0
-    assert 18.0 < V.retune_speed(21.0, 93.75) < 32.0
-    assert 40.0 < V.retune_speed(32.0, 93.75) < 60.0
+    # measured on hard-tuned VocalSet takes at 93.75 frames a second: 0, 10, 25 and 50 ms read as 9, 12, 19, 30 ms
+    assert V.retune_speed(9.0, 93.75) == 0.0
+    assert 5.0 < V.retune_speed(12.0, 93.75) < 15.0
+    assert 18.0 < V.retune_speed(19.0, 93.75) < 32.0
+    assert 40.0 < V.retune_speed(30.0, 93.75) < 60.0
     assert V.retune_speed(float("inf"), 93.75) == 0.0
-    assert V.retune_speed(30.0, 25.0) == 0.0
+    assert V.retune_speed(25.0, 25.0) == 0.0
 
 
 # ------------------------------------------------------------------------------------------- space --
@@ -145,6 +146,20 @@ def test_a_tempo_delay_is_taken_off_before_analysis_and_put_back_on_the_new_voic
     assert abs(10 * math.log10(float((back - x).pow(2).sum() / (wet - x).pow(2).sum()))) < 3.0
 
 
+def test_a_hard_tuned_leads_own_notes_are_not_an_echo_and_a_real_delay_on_it_is_found():
+    # every note held at exactly one pitch: 12 periods of D4 are 16 of G4 (40.9 ms), a sharp cepstral peak that
+    # read as a delay, was taken off the lead as one and put on the new voice as a slapback
+    lines = [natural_line(seed=s, notes=n) for s, n in ((1, (60, 62, 64, 65, 67, 65, 64, 62)),
+                                                        (2, (57, 60, 62, 64, 62, 60, 57, 55)))]  # fmt: skip
+    dry = torch.cat([sung(line, seed=i) for i, line in enumerate(lines)])
+    tuned = hard_tune(dry, SR, pitch_track(dry[None], SR, RATE)[0][0], RATE)
+    profile = V.analyze_fx(tuned, SR)
+    assert profile.tuning is not None and profile.echo is None
+    params = {"delay_ms": 250.0, "level": 0.3, "feedback": 0.3, "high_cut": 4000.0, "low_cut": 300.0}
+    found = V.analyze_fx(apply_echo(tuned, SR, params), SR).echo
+    assert found is not None and abs(found["delay_ms"] - 250.0) < 1.0
+
+
 def test_a_long_reverb_goes_back_by_its_measure_and_a_room_is_left_to_the_old_path(monkeypatch):
     x = sung(natural_line(seed=6))
     profile = V.FxProfile(reverb={"decays": [2.6, 2.4, 2.2, 1.6], "t60": 2.2, "pre_delay": 0.03, "drr_db": 2.0})
@@ -152,8 +167,12 @@ def test_a_long_reverb_goes_back_by_its_measure_and_a_room_is_left_to_the_old_pa
     assert done == ["reverb"]
     rest = slice(int((4 * PER + 0.15) * SR), int((4 * PER + REST - 0.05) * SR))
     assert 10 * math.log10(float(out[rest].pow(2).mean() / x[rest].pow(2).mean())) > 20.0  # the rest now rings
-    monkeypatch.setattr(V, "detect_reverb", lambda *a, **k: {"t60": 0.4, "decays": [0.4] * 4})
+    monkeypatch.setattr(V, "detect_reverb", lambda *a, **k: {"t60": 0.4, "decays": [0.4] * 4, "drr_db": 3.0})
     assert V.analyze_fx(x, SR).reverb is None                    # 0.4 s: a room, for match_reverb as before
+    monkeypatch.setattr(V, "detect_reverb", lambda *a, **k: {"t60": 1.9, "decays": [1.9] * 4, "drr_db": 17.0})
+    assert V.analyze_fx(x, SR).reverb is None                    # 17 dB under the voice: no produced plate
+    monkeypatch.setattr(V, "detect_reverb", lambda *a, **k: {"t60": 1.9, "decays": [1.9] * 4, "drr_db": 4.0})
+    assert V.analyze_fx(x, SR).reverb is not None
 
 
 def test_a_detector_that_breaks_finds_nothing_and_says_so(monkeypatch):

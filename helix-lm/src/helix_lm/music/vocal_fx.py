@@ -55,6 +55,8 @@ DETECT_RATE = 93.75
 #: a reverb shorter than this is a room, not a produced plate or hall: :func:`helix_lm.music.effects.match_reverb`
 #: measures and puts back rooms as it did before 2.9
 LONG_REVERB = 0.8
+#: the most a produced reverb sits under the voice (dB): the training draws 0 to 12
+MOST_DRR = 12.0
 #: the colour flags that count as found (:func:`helix_lm.music.fx_color.detect_color` measures every vocal)
 COLOR_FLAGS = ("saturated", "high_pass", "low_pass", "compressed", "floor_lifted")
 #: how many columns of a draw each family reads in :func:`production_batch`, and where they start
@@ -120,14 +122,15 @@ NOTE_NAMES = ("C", "C#", "D", "Eb", "E", "F", "F#", "G", "Ab", "A", "Bb", "B")
 
 
 def retune_speed(snap_ms: float, frame_rate: float) -> float:
-    """The retune speed (ms, as a corrector is set) that steps between notes in ``snap_ms`` as a tracker at
-    ``frame_rate`` reads it (:func:`helix_lm.music.fx_tuning.tuning_evidence`). The tracker's window smears a step:
-    on hard-tuned VocalSet takes at 93.75 frames a second, speeds of 0, 10, 25, 50 and 100 ms read as 10, 16, 21,
-    32 and 57 ms (medians of 15 takes). At 25 frames a second a 0 ms snap reads as about 30 ms."""
-    floor = 10.0 if frame_rate >= 50 else 30.0
+    """The retune speed (ms, as a corrector is set) whose steps read as ``snap_ms`` to a tracker at ``frame_rate``
+    (:func:`helix_lm.music.fx_tuning.tuning_evidence`: the first quartile of the steps' 10-90 % times). The
+    tracker's window smears a step: on hard-tuned VocalSet takes at 93.75 frames a second, speeds of 0, 10, 25,
+    50 and 100 ms read as 9, 12, 19, 30 and 50 ms (medians of 15 takes); a 0 ms corrector under a 2 s plate, with
+    compression and drive, as 16 ms. At 25 frames a second a 0 ms step reads as about 25 ms."""
+    floor = 9.0 if frame_rate >= 50 else 25.0
     if not math.isfinite(snap_ms):
         return 0.0
-    return float(min(100.0, max(0.0, 2.2 * (snap_ms - floor))))
+    return float(min(100.0, max(0.0, 2.45 * (snap_ms - floor))))
 
 
 # ------------------------------------------------------------------------------------------- analysis --
@@ -139,9 +142,12 @@ def analyze_fx(vocal: torch.Tensor, sample_rate: int, f0_hz: torch.Tensor | None
                frame_rate: float = DETECT_RATE, tempo: float | None = None) -> FxProfile:  # fmt: skip
     """The production on ``vocal (N,)``: every family's detector, each one free to find nothing. ``f0_hz`` is the
     vocal's pitch at ``frame_rate`` when the caller has it at 50 frames a second or more (it is tracked here at
-    :data:`DETECT_RATE` otherwise). A reverb under :data:`LONG_REVERB` is a room, left to
-    :func:`helix_lm.music.effects.match_reverb` as before. A detector that fails is said in ``notes`` and counts
-    as nothing found: the conversion goes on as it would have without it. Runs on the CPU."""
+    :data:`DETECT_RATE` otherwise). The corrector is looked for first: on a hard-tuned voice an echo has to be
+    louder to count (:func:`helix_lm.music.fx_space.detect_echo`, ``held``), and when an echo or a reverb hid the
+    corrector it is looked for again with them taken off. A reverb under :data:`LONG_REVERB`, or more than
+    :data:`MOST_DRR` under the voice, is a room, left to :func:`helix_lm.music.effects.match_reverb` as before. A
+    detector that fails is said in ``notes`` and counts as nothing found: the conversion goes on as it would have
+    without it. Runs on the CPU."""
     from .inputs import pitch_track
 
     vocal = _on_cpu(vocal)
@@ -152,33 +158,44 @@ def analyze_fx(vocal: torch.Tensor, sample_rate: int, f0_hz: torch.Tensor | None
         f0_hz, frame_rate = pitch_track(vocal[None], sample_rate, DETECT_RATE)[0][0], DETECT_RATE
     f0_hz = _on_cpu(f0_hz)
 
-    def tuning():
-        found = detect_tuning(f0_hz, frame_rate)
+    def tuning(pitch=f0_hz, rate=frame_rate):
+        found = detect_tuning(pitch, rate)
         if found:
-            found["speed_ms"] = retune_speed(found["snap_ms"], frame_rate)
+            found["speed_ms"] = retune_speed(found["snap_ms"], rate)
         return found
 
     def reverb():
+        # a produced plate or hall: long, and 0 to 12 dB under the voice. 4 of 120 dry takes read 1 to 1.9 s,
+        # all 13 to 35 dB under it
         found = detect_reverb(vocal, sample_rate)
-        return found if found and found["t60"] >= LONG_REVERB else None
+        drr = float(found.get("drr_db", float("nan"))) if found else float("nan")
+        return found if found and found["t60"] >= LONG_REVERB and math.isfinite(drr) and drr <= MOST_DRR else None
 
     def color():
         found = measure_color(vocal, sample_rate)
         return found if any(found.get(k) for k in COLOR_FLAGS) else None
 
-    for name, run in (
-        ("tuning", tuning),
-        ("echo", lambda: detect_echo(vocal, sample_rate, tempo)),
-        ("reverb", reverb),
-        # no detector for a chorus or a double: a dry voice's own harmonics beat about as much as a realistic
-        # copy makes them, so one would be found on dry voices and missed on doubled ones (fx_doubling). The model
-        # is taught to hear through them instead, and a stereo double is mostly taken off by the lead split
-        ("color", color),
-    ):
+    def measure(name, run):
         try:
             setattr(profile, name, run() or None)
         except Exception as error:  # a detector is a help: one that breaks finds nothing
             profile.notes.append(f"{name}: not measured ({type(error).__name__}: {str(error)[:80]})")
+
+    measure("tuning", tuning)
+    # a hard-tuned voice holds every note at one pitch, and its notes' own cepstral peaks read as faint echoes
+    measure("echo", lambda: detect_echo(vocal, sample_rate, tempo, held=bool(profile.tuning)))
+    measure("reverb", reverb)
+    # no detector for a chorus or a double: a dry voice's own harmonics beat about as much as a realistic copy
+    # makes them, so one would be found on dry voices and missed on doubled ones (fx_doubling). The model is
+    # taught to hear through them instead, and a stereo double is mostly taken off by the lead split
+    measure("color", color)
+    if not profile.tuning and (profile.echo or profile.reverb):
+        # the repeats and the tail blur the held notes: the corrector is looked for again without them
+        def again():
+            cleaner, _ = clean_for_analysis(vocal, sample_rate, FxProfile(echo=profile.echo, reverb=profile.reverb))
+            return tuning(_on_cpu(pitch_track(cleaner[None], sample_rate, DETECT_RATE)[0][0]), DETECT_RATE)
+
+        measure("tuning", again)
     return profile
 
 

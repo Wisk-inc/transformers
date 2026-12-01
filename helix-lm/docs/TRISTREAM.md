@@ -1588,14 +1588,24 @@ needed: one held note is on some grid whatever it is.
 The takes it misses at 0 ms are a messa di voce, two trills and a fast piano arpeggio: one long note, or notes
 too short to hold. At 25 frames a second it finds 53 % at 0 ms, which is why the lead is read at 93.75.
 
-**The steps, stair by stair.** A corrector at 0 ms takes a slide from C to D through C#, for as long as the
-slide is near C#: a stair of a few frames. 2.9's first timing went from C to D, read 37 ms on a test line, and
-would have put the corrector back at 44 ms: soft, where the source was hard. Each stair is timed now. Speeds of
-0, 10, 25, 50 and 100 ms read as 10, 16, 21, 32 and 57 ms (medians of 15 takes), and `retune_speed` maps them
-back. The melody given to the model does not keep a stair as a note either: a run of notes under 45 ms each,
-stepping one way between two notes held at least twice as long, is part of the slide. A fast run's notes are
-as short as their neighbours and stay notes. (A first rule, 60 ms with no look at the neighbours, took notes of
-fast runs for stairs and put one 71 cents off.)
+A produced lead is harder than a tuned one. On a test lead tuned at 0 ms, then compressed (12:1), driven
+(8 dB) and put under a 2 s plate, the tracker's wobble on the held notes rose from 0.5 to 3.0 cents, and the
+detector, which gave a note full marks under 2 cents and none over 4, missed it (0.48 where 0.5 is needed).
+The other evidence was clear: 81 % of the voiced frames on notes, 2.7 cents off the grid (natural singing is
+3.7 or more). The wobble test now runs from 3 to 6 cents; on the 85 natural takes it still finds nothing, and
+at 25 frames a second it finds more (53 % at 10 ms, was 40). The corrector is also looked for first, before
+the echo, and once more with the echo and the reverb taken off when they hid it.
+
+**The steps, stair by stair.** A corrector at 0 ms takes a slide from C to D through C#, for as long as the slide
+is near C#: a stair of a few frames. 2.9's first timing went from C to D, read 37 ms on a test line, and would
+have put the corrector back at 44 ms: soft, where the source was hard. Each stair is timed now, and the speed is
+read from the quicker steps (the first quartile): a reverb tail or a compressor smears some steps for the
+tracker, never all of them. Under the 2 s plate a 0 ms corrector read 52 ms by the median of its steps and 16 ms
+by the first quartile; a 50 ms corrector read 31 ms either way. On the 15 takes, speeds of 0, 10, 25, 50 and 100
+ms read as 9, 12, 19, 30 and 50 ms, and `retune_speed` maps them back. The melody given to the model does not
+keep a stair as a note either: a run of notes under 45 ms each, stepping one way between two notes held at least
+twice as long, is part of the slide. A fast run's notes are as short as their neighbours and stay notes. (A first
+rule, 60 ms with no look at the neighbours, took notes of fast runs for stairs and put one 71 cents off.)
 
 **The corrector** (`hard_tune`, TD-PSOLA in torch). It decides at 1 kHz (the nearest scale note to the pitch
 smoothed over 20 ms), with the retune speed, Humanize and Flex-Tune of a commercial corrector. Measured on 12
@@ -1615,9 +1625,10 @@ for 10 s of audio on one CPU thread.
 makes it: an S-curve of 40 to 150 ms by the interval, a slight overshoot that settles in 60 ms, a small scoop
 into a phrase's first note, drift on notes over 150 ms and a late vibrato on notes over 0.4 s. On 11 hard-tuned
 takes the glides take 23 ms (10 to 90 %, median; 20 to 53 ms by take). Of the 203 notes the singers held, the
-worst one's median in the melody is 7.4 cents from its plateau. Two stairs were glided through, both passed on
-a slide; no held note was. The robotic score of the melody is 0.09 (the natural takes: 0.06). Before it, `clean_snaps` takes the
-tracker's jitter off the held notes: 0.96 to 0.43 cents (median), 3.9 to 1.7 cents (95th percentile).
+worst one's median in the melody is 7.4 cents from its plateau. Two stairs were glided through, both passed on a
+slide; no held note was. The robotic score of the melody is 0.09 (the natural takes: 0.06). Before it,
+`clean_snaps` takes the tracker's jitter off the held notes: 0.96 to 0.43 cents (median), 3.9 to 1.7 cents (95th
+percentile).
 
 **Back on the new voice.** The corrector goes back with the key it found, moved by the whole semitones the
 melody was moved for the new voice, and its grid by what is left over (a move of 2.3 semitones puts A4 30
@@ -1646,6 +1657,16 @@ shipped line (score 25, level 0.05), on 22 takes each:
 False echoes: 2 of the 85 dry takes. Throws are the weak point: an 8 s take has 0 to 2 phrase ends, so their
 evidence is a few hundred ms of sound. A song has dozens.
 
+A hard-tuned lead holds every note at exactly one pitch, and that breaks a guess the detector was built on: that
+a held note's own cepstral peaks (one at every multiple of its period) smear with the singer's drift. On a
+tuned test line they stay sharp, and where the multiples of two notes meet (12 periods of D4 are 16 of G4,
+40.9 ms) the peak read as a delay of 0.07, which the conversion took off the lead and put on the new voice as
+a slapback. A peak is now passed over when the voiced frames explain it as a whole number of their periods far
+more often than chance (over 12 % and two and a half times what a lag unrelated to the pitch gets); on the tuned
+line the four sharpest peaks were of that kind. A tuned lead's echo also has to be 0.1 of the dry sound (20 dB
+under it) to count: the notes' own peaks reached 0.07, and a produced delay sits 16 to 0 dB under the voice. On
+the real takes neither changes anything: the same delays are found and the same two false echoes stay.
+
 A vibrato makes sidebands that read as an echo one vibrato period long, and twice that. The guard against them
 measured the vibrato rate on the pitch minus a running mean; in a line that moves, the mean ramps at every new
 note and the rate was not found, so the test line's 5.5 Hz vibrato read as a 180 ms throw. It is a running
@@ -1673,9 +1694,10 @@ Heavy reverb does more damage than echo: on 9 takes under a 2.5 s plate, 22 % of
 the clean take, against 62 to 78 % under the delays. 2.8's measure of the room missed long tails:
 `capture_effects` read 1.33, 1.75, 0.84 and 0 s for plates and halls of 1.3, 2.1, 3.0 and 3.8 s (1 to 4 kHz),
 so a long hall came back as a dry voice. `detect_reverb` reads 1.36, 1.71, 2.35 and 2.89 s for the same, but
-finds a free decay on few 8 s takes (8, 3, 2 and 1 of 17). When it finds one of 0.8 s or more, that reverb goes
-back on the new voice by its measure (decay per band, pre-delay, direct to reverberant). Otherwise the room is
-put back as in 2.8.
+finds a free decay on few 8 s takes (8, 3, 2 and 1 of 17). On 120 dry takes it reads a tail of 0.8 s or more
+on 4, all 13 to 35 dB under the voice, where a produced plate or hall sits 0 to 12 dB under it. A reverb of
+0.8 s or more, at most 12 dB under the voice, goes back on the new voice by its measure (decay per band,
+pre-delay, direct to reverberant). Otherwise the room is put back as in 2.8.
 
 Taking the tail off is conservative (a floor of -18 dB): with the reverb's true settings, content units agree
 0.08 to 0.10 more and pitch errors drop 15 to 20 %; with the settings read from the take, as little changes as
@@ -1704,12 +1726,12 @@ What each does to what the model reads (29 takes; content units that agree with 
 | phone 300 to 3400 Hz | 78 % | 3.9 % |
 | phone 500 to 2500 Hz, 48 dB an octave | 59 % | 46 % (45 % an octave) |
 
-**The telephone.** A high-pass over the voice's fundamental is found where it took the fundamental away (13
-of 15 takes under the hard phone band). For the tracker only, a fundamental is then made from the voice's
-own harmonics (a half-wave rectified copy holds every difference between neighbouring harmonics) and added
-back under the corner. Frames 50 cents off: 35 % to 5.0 %, octave slips 10.5 % to 1.8 %. Under the milder
-band it is found on 2 of 15 takes, and nothing was needed: 1.8 % of the frames off either way. The words and the sound are read from the
-vocal as it is.
+**The telephone.** A high-pass over the voice's fundamental is found where it took the fundamental away (13 of 15
+takes under the hard phone band). For the tracker only, a fundamental is then made from the voice's own harmonics
+(a half-wave rectified copy holds every difference between neighbouring harmonics) and added back under the
+corner. Frames 50 cents off: 35 % to 5.0 %, octave slips 10.5 % to 1.8 %. Under the milder band it is found on 2
+of 15 takes, and nothing was needed: 1.8 % of the frames off either way. The words and the sound are read from
+the vocal as it is.
 
 **Compression.** Found from the short-term level range (dry takes: 7.3 dB at the least; the line is 6.5) or
 a lifted floor between the lines. Then `quiet_between_lines` turns down what is between the lines by up to
