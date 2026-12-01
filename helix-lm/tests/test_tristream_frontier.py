@@ -731,6 +731,10 @@ def test_a_singers_spoken_take_counts_as_speech_whatever_set_it_came_in(tmp_path
     folder = tmp_path / "prepared" / "raw_vocalset"
     folder.mkdir(parents=True)
     (folder / "manifest.json").write_text(json.dumps({"clips": clips}))
+    for clip in clips[:2]:  # an accepted clip has its vocal and its pitch on the disk
+        stem = Path(clip["path"]).stem
+        (folder / f"{stem}.vocal.wav").write_bytes(b"\0" * 100)
+        (folder / f"{stem}.f0.pt").write_bytes(b"\0" * 10)
     records = molab.prepared_records(tmp_path)
     assert [r["tags"]["domain"] for r in records] == ["speech", "singing"]      # the rejected take is left out
     assert records[0]["dir"] == str(folder) and records[1]["tags"]["technique"] == "belting"

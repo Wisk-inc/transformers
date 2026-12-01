@@ -252,11 +252,17 @@ def test_swap_voice_takes_the_snaps_off_and_puts_them_back_or_leaves_the_new_voi
     monkeypatch.setattr(conversion, "try_pretrained", lambda *a, **k: lambda w, sr, stereo=False: {
         "vocals": w - band, "other": band})  # fmt: skip
     reference = sung(natural_line(notes=(55, 57, 59, 60, 62, 60, 59, 57), seed=5))
+
+    class Converting(conversion.Converter):  # a stand-in that converts everything: nothing is handed back
+        def convert(self, vocal, f0_hz, speaker, sample_rate, *args, **kwargs):
+            self.source_spans = []
+            return vocal.clone(), "converted by a stand-in"
+
     with pytest.raises(ValueError, match="fx"):
-        conversion.swap_voice(tuned + band, reference, SR, converter=conversion.Converter(), fx="wet")
+        conversion.swap_voice(tuned + band, reference, SR, converter=Converting(), fx="wet")
     reports = {}
     for fx in ("keep", "dry", "off"):
-        _, reports[fx] = conversion.swap_voice(tuned + band, reference, SR, converter=conversion.Converter(),
+        _, reports[fx] = conversion.swap_voice(tuned + band, reference, SR, converter=Converting(),
                                                key="none", fx=fx)  # fmt: skip
     keep = " ".join(reports["keep"].notes)
     assert "pitch correction" in keep and "put back: the pitch correction" in keep

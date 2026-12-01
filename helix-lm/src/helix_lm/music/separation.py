@@ -233,13 +233,28 @@ def try_pretrained(name: str = "htdemucs"):
         import demucs.apply  # type: ignore
         import demucs.pretrained  # type: ignore
         import torchaudio  # type: ignore  # noqa: F401  (the resampler the separator needs; checked up front)
-    except ImportError:
+    except Exception:  # not installed, or a torchaudio made for another torch (an OSError on import)
         return None
+    import socket
+
+    model, before = None, socket.getdefaulttimeout()
+    socket.setdefaulttimeout(120)  # the weights come through torch.hub, whose download has no timeout of its own
     try:
-        model = demucs.pretrained.get_model(name)
-    except Exception:  # weights not downloadable here: the pipeline falls back instead of crashing later
+        for attempt in range(3):  # the weights come over the network once: a passing fault is asked again
+            try:
+                model = demucs.pretrained.get_model(name)
+                break
+            except Exception:  # weights not downloadable here: the pipeline falls back instead of crashing later
+                if attempt < 2:
+                    import time
+
+                    time.sleep(10 * (attempt + 1))
+    finally:
+        socket.setdefaulttimeout(before)
+    if model is None:
         return None
     model.eval()
+    where = "cuda" if torch.cuda.is_available() else "cpu"  # on the CPU a song took minutes
 
     def separate(wave: torch.Tensor, sample_rate: int, stereo: bool = False) -> dict[str, torch.Tensor]:
         """``wave (N,)`` or ``(2, N)`` -> the stems, each mono ``(N,)``, or ``(2, N)`` with ``stereo``."""
@@ -252,7 +267,7 @@ def try_pretrained(name: str = "htdemucs"):
         )
         x = x[None].repeat(2, 1) if x.dim() == 1 else x
         with torch.no_grad():
-            out = demucs.apply.apply_model(model, x[None], progress=False)[0]
+            out = demucs.apply.apply_model(model, x[None].to(where), progress=False, device=where)[0].cpu()
         stems = {src: out[i] if stereo else out[i].mean(0) for i, src in enumerate(model.sources)}
         if sample_rate != model.samplerate:
             # back at the caller's rate and length. Until 2.6.1 the stems came back at the separator's 44.1 kHz and

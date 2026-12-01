@@ -28,8 +28,13 @@ def record_path(out_dir: Path, stem: str) -> Path:
 
 
 def outputs_present(out_dir: Path, stem: str) -> bool:
+    """The clip's vocal and pitch files are there and hold something: a file cut short to nothing by a kill or a
+    full disk is not an output (a vocal of a bare 44-byte header read as a clip of no length)."""
     out_dir = Path(out_dir)
-    return (out_dir / f"{stem}.vocal.wav").exists() and (out_dir / f"{stem}.f0.pt").exists()
+    try:
+        return (out_dir / f"{stem}.vocal.wav").stat().st_size > 44 and (out_dir / f"{stem}.f0.pt").stat().st_size > 0
+    except OSError:
+        return False
 
 
 def _read(out_dir: Path, source: Path) -> dict | None:

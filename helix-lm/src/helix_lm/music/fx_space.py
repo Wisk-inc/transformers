@@ -20,10 +20,27 @@ ends) and long reverb (halls and plates, 1.5 to 4.5 s), for :mod:`helix_lm.music
 
 from __future__ import annotations
 
+import functools
 import math
 
 import torch
 import torch.nn.functional as F
+
+
+def on_cpu(function):
+    """A function of a vocal that works on the CPU (its filters and windows are made there, it reads numbers out
+    one at a time): a tensor given on the card is read on the CPU, and a tensor it gives back goes back to the
+    card. Called with a card tensor it raised a device error until 2.9.2."""
+
+    @functools.wraps(function)
+    def wrapped(first, *args, **kwargs):
+        if not torch.is_tensor(first) or first.device.type == "cpu":
+            return function(first, *args, **kwargs)
+        home = first.device
+        out = function(first.detach().cpu(), *args, **kwargs)
+        return out.to(home) if torch.is_tensor(out) else out
+
+    return wrapped
 
 # note values in beats, as delays are set on a tempo (T: triplet, D: dotted)
 NOTES = {"1/16": 0.25, "1/8T": 1 / 3, "1/8": 0.5, "1/4T": 2 / 3, "1/8D": 0.75, "1/4": 1.0, "1/2T": 4 / 3,
@@ -291,6 +308,7 @@ def phrase_end_weight(vocal: torch.Tensor, sample_rate: int, before: float = 1.2
     return F.pad(mask, (0, max(0, vocal.shape[-1] - mask.numel())))[: vocal.shape[-1]]
 
 
+@on_cpu
 def detect_echo(vocal: torch.Tensor, sample_rate: int, tempo_bpm: float | None = None, min_ms: float = 40.0,
                 max_ms: float = 1800.0, threshold: float = 25.0, min_level: float = 0.05,
                 debug: bool = False, held: bool = False) -> dict | None:  # fmt: skip
@@ -471,6 +489,7 @@ def apply_echo(vocal: torch.Tensor, sample_rate: int, params: dict) -> torch.Ten
     return (flat + wet).reshape(x.shape)
 
 
+@on_cpu
 def remove_echo(vocal: torch.Tensor, sample_rate: int, params: dict, passes: int = 3) -> torch.Tensor:
     """The vocal ``(N,)`` without its repeats. A constant delay is undone by its inverse filter,
     ``(1 - g F z) / (1 + (w - g) F z)``, which is causal and stable while ``|w - g| < 1``. A thrown delay is taken
@@ -529,6 +548,7 @@ def _band_decay(wave: torch.Tensor, sample_rate: int, lo: float, hi: float, hop_
     return slopes
 
 
+@on_cpu
 def detect_reverb(vocal: torch.Tensor, sample_rate: int) -> dict | None:
     """The room on a produced vocal: ``decays`` (T60 in seconds per band of ``ROOM_BANDS``), ``t60`` (the
     1-4 kHz band), ``pre_delay`` (seconds) and ``drr_db`` (direct to reverberant ratio), or ``None`` when no
@@ -612,6 +632,7 @@ def reverb_ir(sample_rate: int, decays: list[float] | tuple[float, ...], pre_del
     return ir
 
 
+@on_cpu
 def apply_reverb(vocal: torch.Tensor, sample_rate: int, params: dict, seed: int = 0) -> torch.Tensor:
     """A long reverb on a dry vocal at a measured direct-to-reverberant ratio (``drr_db``), per-band decays
     (``decays``, or one ``t60``) and ``pre_delay``: :func:`reverb_ir` convolved, the same length back."""
@@ -624,6 +645,7 @@ def apply_reverb(vocal: torch.Tensor, sample_rate: int, params: dict, seed: int 
     return torch.fft.irfft(torch.fft.rfft(vocal.float(), size) * torch.fft.rfft(ir, size), size)[..., :n]
 
 
+@on_cpu
 def remove_reverb(vocal: torch.Tensor, sample_rate: int, params: dict, strength: float = 1.0,
                   floor_db: float = -18.0, n_fft: int = 1024, hop: int = 256) -> torch.Tensor:  # fmt: skip
     """
@@ -735,7 +757,10 @@ def space_batch(waves: torch.Tensor, sample_rate: int, draw: torch.Tensor, max_t
         spec_tail = (torch.fft.rfft(noise_low, size) * split.sqrt()
                      + torch.fft.rfft(noise_high, size) * (1 - split).sqrt())  # fmt: skip
         spec_tail = spec_tail * tone(freqs, None, 200.0)[None]  # the usual low cut on a reverb return
-        energy = (spec_tail.abs().pow(2).sum(-1) / size).clamp(min=1e-12)  # Parseval: the tail's energy
+        # Parseval over a one-sided spectrum: every bin but the first and the last stands for two (summed once,
+        # as until 2.9.2, the tail came out 3 dB wetter than drawn and the driest plates were never taught)
+        power = spec_tail.abs().pow(2)
+        energy = ((2 * power.sum(-1) - power[:, 0] - power[:, -1]) / size).clamp(min=1e-12)
         drr_db = 12.0 * d[:, 12]
         pre = 0.06 * d[:, 11]
         late = torch.polar(torch.ones_like(shape), -omega[None] * (pre * sample_rate + 1)[:, None])

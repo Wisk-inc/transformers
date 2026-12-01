@@ -5,6 +5,7 @@ measurement, and an out-of-memory goes back to the last size that fit."""
 
 from __future__ import annotations
 
+import os
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -188,11 +189,14 @@ def test_the_program_exits_cleanly_with_workers_mid_batch(mode, tmp_path):
 
 
 def test_loader_workers_use_every_core_but_two(monkeypatch):
-    monkeypatch.setattr(molab.os, "cpu_count", lambda: 32)
+    # the cores this process may use (its affinity, a container's CPU quota), not the host's count (2.9.2)
+    monkeypatch.setattr(molab, "usable_cores", lambda: 32)
     assert molab.loader_workers() == 30
     assert molab.loader_workers(5) == 5
-    monkeypatch.setattr(molab.os, "cpu_count", lambda: 2)
+    monkeypatch.setattr(molab, "usable_cores", lambda: 2)
     assert molab.loader_workers() == 2
+    monkeypatch.undo()
+    assert 1 <= molab.usable_cores() <= (os.cpu_count() or 1)
 
 
 def test_more_worker_processes_build_batches_faster():

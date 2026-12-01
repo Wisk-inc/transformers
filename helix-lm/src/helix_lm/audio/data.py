@@ -10,6 +10,7 @@ use (``commercial_ok``). Hours are the publishers' figures (see ``docs/ANANSI.md
 from __future__ import annotations
 
 import json
+import math
 import struct
 import wave
 from dataclasses import dataclass
@@ -174,9 +175,24 @@ def native_rate(path: str | Path) -> int | None:
             return None
 
 
+#: the rates sound files are made at: a header a little off one of them (44 099 Hz) is read as that rate
+STANDARD_RATES = (8000, 11025, 16000, 22050, 24000, 32000, 44100, 48000, 88200, 96000, 176400, 192000)
+
+
 def resample(audio: torch.Tensor, rate: int, target: int) -> torch.Tensor:
     if rate == target:
         return audio
+    if audio.shape[-1] == 0:
+        return audio.new_zeros(*audio.shape[:-1], 0)
+    whole = math.gcd(int(rate), int(target))
+    if int(target) // whole > 1000 or int(rate) // whole > 1000:
+        # the filter has (target / gcd) x (rate / gcd) taps: 44 099 Hz to 24 kHz asked for a billion of them
+        near = min(STANDARD_RATES, key=lambda r: abs(r - rate))
+        if abs(near - rate) > 0.002 * rate:
+            raise ValueError(f"a file at {rate} Hz has no small ratio to {target} Hz; it is not resampled")
+        rate = near
+        if rate == target:
+            return audio
     from .teacher import sinc_resample  # band-limited: what lies over the new Nyquist is filtered, not folded back
 
     length = int(round(audio.shape[-1] * target / rate))

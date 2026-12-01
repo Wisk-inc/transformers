@@ -177,6 +177,9 @@ def compress(x: torch.Tensor, sample_rate: int, ratio, depth_db, attack_ms=1.0, 
     as_rows = lambda v: torch.as_tensor(v, dtype=torch.float32, device=rows.device).expand(b).clone()  # noqa: E731
     ratio, depth, attack, release = map(as_rows, (ratio, depth_db, attack_ms, release_ms))
     loud = level.quantile(0.95, dim=-1) if level.shape[-1] <= 1 << 24 else level.median(-1).values
+    # a window that is mostly silence (a short line padded to the clip): its 95th percentile is the silence, and
+    # the singing was turned down by 100 dB. The loud level is never under 30 dB below the loudest moment
+    loud = torch.maximum(loud, level.amax(-1) - 30.0)
     rate = 20.0 / (release / control_ms)
     reduction = compressor_gain(level, loud - depth, ratio, attack / control_ms, rate, knee_db)
     at_loud = torch.where(level > loud[:, None] - 6.0, reduction, torch.full_like(reduction, float("nan")))

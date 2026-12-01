@@ -85,13 +85,31 @@ def noise_floor_db(wave: torch.Tensor, sample_rate: int) -> float:
     return float(10 * torch.log10((floor + 1e-12) / (loudest + 1e-12)))
 
 
+def clipped_runs(wave: torch.Tensor, threshold: float = 0.985, least: int = 3, flat: float = 0.002) -> list:
+    """Runs of samples stuck at the rails: ``least`` samples or more at ``threshold`` of the peak or above, and
+    flat (within ``flat`` of the peak of each other). The top of a loud, clean note is near the peak for a few
+    samples but never flat: until 2.9.2 it counted, and a file normalised to 0.99 was "declipped" (its peaks
+    rewritten by up to a tenth of full scale)."""
+    x = wave.detach().flatten().float().cpu()
+    peak = float(x.abs().max()) if x.numel() else 0.0
+    if peak < 0.9:
+        return []
+    stuck = (x.abs() >= threshold * peak).int()
+    edges = torch.diff(torch.cat([stuck.new_zeros(1), stuck, stuck.new_zeros(1)]))
+    runs = []
+    for a, z in zip((edges == 1).nonzero().flatten().tolist(), (edges == -1).nonzero().flatten().tolist(),
+                    strict=True):  # fmt: skip
+        if z - a >= least and float(x[a:z].max() - x[a:z].min()) <= flat * peak:
+            runs.append((a, z))
+    return runs
+
+
 def assess_input(wave: torch.Tensor, sample_rate: int) -> dict:
     """Bandwidth, noise floor, clipping, room, holes and a quality score in [0, 1] (1 = studio-clean)."""
     from .effects import bandpass
 
     wave = wave.float()
-    peak = float(wave.abs().max())
-    clipped = float((wave.abs() >= 0.985 * max(peak, 1e-6)).float().mean()) if peak > 0.9 else 0.0
+    clipped = sum(z - a for a, z in clipped_runs(wave)) / max(1, wave.numel())
     edge = bandwidth_edge(wave, sample_rate)
     rolloff = float(spectral_rolloff(wave, sample_rate).median())
     noise_floor = noise_floor_db(wave, sample_rate)
@@ -149,21 +167,8 @@ def declip(wave: torch.Tensor, threshold: float = 0.985) -> tuple[torch.Tensor, 
     """Runs of samples stuck at the rails are bridged by a smooth arc that overshoots in proportion to their
     length (the waveform that was cut off kept going)."""
     x = wave.clone()
-    peak = float(x.abs().max())
-    if peak < 0.9:
-        return x, 0
-    stuck = x.abs() >= threshold * peak
-    runs, i, n = [], 0, x.numel()
-    while i < n:
-        if stuck[i]:
-            j = i
-            while j < n and stuck[j]:
-                j += 1
-            if j - i >= 2:
-                runs.append((i, j))
-            i = j
-        else:
-            i += 1
+    peak = float(x.abs().max()) if x.numel() else 0.0
+    runs, n = clipped_runs(x, threshold), x.numel()
     for a, z in runs:
         left, right = x[max(0, a - 1)], x[min(n - 1, z)]
         length = z - a

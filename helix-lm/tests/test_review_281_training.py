@@ -181,7 +181,9 @@ def test_the_rehearsal_fails_when_training_did_not_go_on_from_its_checkpoint(tmp
 
 def test_after_a_score_that_failed_the_last_weights_are_the_ones_used(tmp_path, monkeypatch):
     # "the score on held-out clips failed ...; left out from here on, the last weights are the ones used" - but
-    # best.pt from before the failure stayed, and evaluation, the benchmark and conversion took it
+    # best.pt from before the failure stayed, and evaluation, the benchmark and conversion took it. From 2.9.2 one
+    # failure is not the end (a passing fault); after three in a row best.pt follows the averaged weights, so
+    # what the evaluation and the owner take is the last model, here and on the Hub alike
     root = eval_root(tmp_path, techniques=("belting", "plain"), extra_singers=("f1", "m1", "f4"))
     for name in ("latest.pt", "latest.json"):                       # a new run on these takes
         (root / "runs" / "ts-tiny" / name).unlink()
@@ -204,7 +206,9 @@ def test_after_a_score_that_failed_the_last_weights_are_the_ones_used(tmp_path, 
                        "pretrained", "--codec-hours", "0", "--refiner-hours", "0", "--clip-seconds", "2",
                        "--train-hours", "0.004", "--val-clips", "2", "--stage", "train"])  # fmt: skip
     assert code == 0, "\n".join(said[-20:])
-    assert any("the last weights are the ones used" in line for line in said)
+    assert any("1 of 3" in line for line in said)                   # counted, not given up on at once
+    assert any("best.pt follows the averaged weights" in line for line in said), "\n".join(said[-30:])
     latest = torch.load(root / "runs" / "ts-tiny" / "latest.pt", map_location="cpu")
-    assert latest["step"] > 1
-    assert model_file(root, "ts-tiny") == root / "runs" / "ts-tiny" / "latest.pt"
+    best = torch.load(root / "runs" / "ts-tiny" / "best.pt", map_location="cpu")
+    assert latest["step"] > 1 and best.get("scored") is False and best["step"] == latest["step"]
+    assert model_file(root, "ts-tiny") == root / "runs" / "ts-tiny" / "best.pt"

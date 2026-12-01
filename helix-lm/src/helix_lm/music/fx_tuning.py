@@ -24,6 +24,7 @@ import torch
 import torch.nn.functional as F
 
 from .analysis import scale_pitch_classes
+from .fx_space import on_cpu
 from .humanize import HumanStyle, _slow_noise, _smoothstep
 from .inputs import mend_octaves
 
@@ -319,6 +320,7 @@ def tune_rows(log2f: torch.Tensor, voiced: torch.Tensor, rate: float, scale_mask
     return fast * vf, note
 
 
+@on_cpu
 def tune_target(f0_hz: torch.Tensor, frame_rate: float, scale: list[int] | None = None, speed_ms: float = 0.0,
                 reference_hz: float = 440.0, amount: float = 1.0, humanize: float = 0.0, flex_cents: float = 0.0,
                 rate: float | None = None) -> torch.Tensor:  # fmt: skip
@@ -408,6 +410,7 @@ def psola(wave: torch.Tensor, sample_rate: int, log2f: torch.Tensor, voiced: tor
     u = torch.arange(-reach, reach + 1, device=dev)
     out = torch.zeros(b, n, device=dev)
     norm = torch.zeros(b, n, device=dev)
+    table = shifted.reshape(b, -1)  # once: a reshape of a sliced view copied the whole table on every pass
     step = max(1, max_points // max(1, b * u.numel()))                          # marks per pass: bounded memory
     for j in range(0, s_pos.shape[-1], step):
         part_j = slice(j, j + step)
@@ -417,7 +420,7 @@ def psola(wave: torch.Tensor, sample_rate: int, log2f: torch.Tensor, voiced: tor
         weight = torch.where(inside, 0.5 + 0.5 * torch.cos(math.pi * dist.clamp(-1, 1)), torch.zeros_like(dist))
         source = (m + whole[:, part_j, None] + pad).clamp(0, n + 2 * pad - 1)
         flat = (part[:, part_j, None] * (n + 2 * pad) + source).reshape(b, -1)
-        values = shifted.reshape(b, -1).gather(-1, flat).reshape(m.shape)
+        values = table.gather(-1, flat).reshape(m.shape)
         target = m.clamp(0, n - 1).reshape(b, -1)
         out.scatter_add_(-1, target, (values * weight).reshape(b, -1))
         norm.scatter_add_(-1, target, weight.reshape(b, -1))
@@ -477,7 +480,9 @@ def _shift_rows(waves: torch.Tensor, sample_rate: int, f0: torch.Tensor, frame_r
     i1 = (i0 + 1).clamp(max=count - 1)
     w = p - i0
     cents = shift[:, i0] * (1 - w) + shift[:, i1] * w
-    return psola(waves, sample_rate, log2f, voiced, torch.pow(2.0, cents / 1200.0))
+    # on a card a pass may hold four times the grains: the passes are launches, and the card waits on them
+    return psola(waves, sample_rate, log2f, voiced, torch.pow(2.0, cents / 1200.0),
+                 max_points=(1 << 24) if waves.is_cuda else (1 << 22))  # fmt: skip
 
 
 @torch.no_grad()

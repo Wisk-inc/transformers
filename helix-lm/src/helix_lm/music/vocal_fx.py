@@ -345,6 +345,13 @@ def source_mask(spans: list[tuple[int, int]], n: int, sample_rate: int, fade_ms:
 
 
 # ------------------------------------------------------------------------------------------- training --
+def _draws(shape, generator: torch.Generator | None, device) -> torch.Tensor:
+    """Uniform draws on the generator's own device (a generator on the card cannot draw on the CPU), then on
+    ``device``."""
+    where = generator.device if generator is not None else None
+    return torch.rand(shape, generator=generator, device=where).to(device)
+
+
 def production_batch(waves: torch.Tensor, sample_rate: int, prob: float = 0.35,
                      generator: torch.Generator | None = None, frame_rate: float = 93.75,
                      return_chosen: bool = False):  # fmt: skip
@@ -358,18 +365,21 @@ def production_batch(waves: torch.Tensor, sample_rate: int, prob: float = 0.35,
     with torch.no_grad():
         waves = waves.float()
         b = waves.shape[0]
-        chosen = torch.rand(b, generator=generator).to(waves.device) < prob
-        if b == 0 or not bool(chosen.any()):
+        chosen = _draws(b, generator, waves.device) < prob
+        if b == 0 or waves.shape[-1] == 0 or not bool(chosen.any()):  # no clip, or clips of no length
+            chosen = torch.zeros_like(chosen)
             return (waves, chosen) if return_chosen else waves
         rows = chosen.nonzero().flatten()
         part = waves[rows]
-        draw = torch.rand(rows.numel(), PRODUCTION_DRAWS, generator=generator).to(waves.device)
+        draw = _draws((rows.numel(), PRODUCTION_DRAWS), generator, waves.device)
         tune = (draw[:, 0] < 0.45).nonzero().flatten()
         if tune.numel():
             from .inputs import pitch_track
 
             f0 = pitch_track(part[tune], sample_rate, frame_rate)[0]
-            part[tune] = hard_tune_batch(part[tune], sample_rate, f0, frame_rate, draw[tune, 1:_COLOR])
+            # on a card a pass takes four times the rows: the corrector is many small launches there
+            part[tune] = hard_tune_batch(part[tune], sample_rate, f0, frame_rate, draw[tune, 1:_COLOR],
+                                         max_points=(1 << 27) if part.is_cuda else (1 << 25))  # fmt: skip
         part = color_batch(part, sample_rate, draw[:, _COLOR:_SPACE])
         part = doubling_batch(part, sample_rate, draw[:, _DOUBLE:PRODUCTION_DRAWS], prob=0.35)
         part = space_batch(part, sample_rate, draw[:, _SPACE:_DOUBLE])
@@ -390,15 +400,16 @@ def tuned_batch(waves: torch.Tensor, sample_rate: int, prob: float = 0.1,
     with torch.no_grad():
         waves = waves.float()
         b = waves.shape[0]
-        chosen = torch.rand(b, generator=generator).to(waves.device) < prob
-        if b == 0 or not bool(chosen.any()):
+        chosen = _draws(b, generator, waves.device) < prob
+        if b == 0 or waves.shape[-1] == 0 or not bool(chosen.any()):
             return waves
         from .inputs import pitch_track
 
         rows = chosen.nonzero().flatten()
-        draw = torch.rand(rows.numel(), TUNE_DRAWS, generator=generator).to(waves.device)
+        draw = _draws((rows.numel(), TUNE_DRAWS), generator, waves.device)
         f0 = pitch_track(waves[rows], sample_rate, frame_rate)[0]
-        tuned = hard_tune_batch(waves[rows], sample_rate, f0, frame_rate, draw)
+        tuned = hard_tune_batch(waves[rows], sample_rate, f0, frame_rate, draw,
+                                max_points=(1 << 27) if waves.is_cuda else (1 << 25))  # fmt: skip
         out = waves.clone()
         out[rows] = torch.where(torch.isfinite(tuned), tuned, waves[rows]).to(out.dtype)
         return out

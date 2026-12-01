@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -196,10 +197,24 @@ def refresh_pitch(out_dir: Path, manifest: dict, sample_rate: int, device=None, 
     pitch range is measured again too (it picks the high-register clips). ``should_stop()`` True saves the
     progress (``pitch_refresh.json``) and raises :class:`helix_lm.molab.SessionEnding`; the next run goes on.
     """
+    import contextlib
+
+    from .prepare_cache import load_record, pitch_of, save_record
+
     out_dir = Path(out_dir)
     progress_file = out_dir / "pitch_refresh.json"
-    measured_ranges: dict = json.loads(progress_file.read_text()) if progress_file.exists() else {}  # stem: range
+    try:
+        measured_ranges: dict = json.loads(progress_file.read_text()) if progress_file.exists() else {}  # stem: range
+    except (OSError, ValueError):
+        measured_ranges = {}
     clips = [c for c in manifest.get("clips", []) if c.get("accepted")]
+    for clip in clips:  # a clip whose own record is on this tracker already (measured again since): not again
+        stem = Path(clip["path"]).stem
+        if stem not in measured_ranges and pitch_of(out_dir, Path(clip["path"])) == PITCH_TRACKER:
+            kept = load_record(out_dir, Path(clip["path"]), pitch=False)
+            if kept is not None:
+                tags = kept.get("tags") or {}
+                measured_ranges[stem] = [float(tags.get("f0_low", 0.0)), float(tags.get("f0_high", 0.0))]
     todo = [c for c in clips if Path(c["path"]).stem not in measured_ranges]
     log(f"[data] {out_dir.name}: pitch files from an older tracker; {len(todo)} of {len(clips)} to redo with YIN")
     for k, clip in enumerate(todo):
@@ -223,6 +238,15 @@ def refresh_pitch(out_dir: Path, manifest: dict, sample_rate: int, device=None, 
             torch.save(f0, tmp)
             os.replace(tmp, out_dir / f"{stem}.f0.pt")
             measured_ranges[stem] = [low, high]
+            # the clip's own record says so too: the next pass of the prepare stage reads it back, and does not
+            # measure every clip of the folder again (until 2.9.2 it did, each time)
+            with contextlib.suppress(Exception):
+                kept = load_record(out_dir, Path(clip["path"]), pitch=False)
+                if kept is not None:
+                    kept["tags"] = {**(kept.get("tags") or {}), "f0_low": low, "f0_high": high}
+                    if kept.get("accepted") and high <= 0:
+                        kept.update(accepted=False, reason="no voiced frames found (pitch measured again with YIN)")
+                    save_record(out_dir, kept)
         else:
             measured_ranges[stem] = None                     # nothing to measure: the clip stays as it was
         if k % 500 == 499:
@@ -257,12 +281,47 @@ def prepare_clip(path: Path, out_dir: Path, *args, **kwargs) -> ClipRecord:
         elif (Path(out_dir) / f"{Path(path).stem}.vocal.wav").exists():
             cached = repitch(Path(out_dir), Path(path), cached, sample_rate or 24000, kwargs.get("device"))
     if cached is not None:
+        # the names a clip is known by (its singer, its technique, its domain) follow this program's rules, not
+        # those of the run that measured it: a fix to them reaches the clips read back too
+        named = dict(zip(("singer", "accent", "emotion", "language"), args[1:5], strict=False))
+        named.update({k: kwargs[k] for k in ("domain", "technique") if kwargs.get(k) is not None})
+        cached["tags"] = {**cached.get("tags", {}), **named}
         return ClipRecord(**cached)
-    record = measure_clip(Path(path), Path(out_dir), *args, **kwargs)
+    # a file the stage died on (a decoder crash, the out-of-memory killer) leaves this mark behind: after two
+    # such deaths it is left out, not met again at every start of the stage
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    died_on = out_dir / f"{Path(path).stem}.inflight"
+    try:
+        deaths = int(died_on.read_text() or 0) if died_on.exists() else 0
+    except (OSError, ValueError):
+        deaths = 0
+    if deaths >= 2:
+        return ClipRecord(str(path), 0.0, {}, {}, "", False, "skipped: the prepare stage died twice on this file")
+    with contextlib.suppress(OSError):
+        died_on.write_text(str(deaths + 1))
+    try:
+        record = measure_clip(Path(path), out_dir, *args, **kwargs)
+    except Exception as error:
+        import shutil
+
+        died_on.unlink(missing_ok=True)
+        if isinstance(error, OSError) or shutil.disk_usage(out_dir).free < 2e9:
+            raise  # a full disk is not a bad clip
+        if kwargs.get("device") is not None and isinstance(error, (torch.cuda.OutOfMemoryError, RuntimeError)):
+            with contextlib.suppress(Exception):  # measured again on the CPU, once
+                torch.cuda.empty_cache()
+                record = measure_clip(Path(path), out_dir, *args, **{**kwargs, "device": None})
+                with contextlib.suppress(OSError):
+                    save_record(out_dir, asdict(record))
+                return record
+        # one clip that fails is a clip fewer, not a stage that stops (no record: it is tried at the next start)
+        return ClipRecord(str(path), 0.0, {}, {}, "", False, f"failed: {type(error).__name__}: {str(error)[:60]}")
+    died_on.unlink(missing_ok=True)
     if record.reason.startswith("unreadable"):       # may read next time (a file still being written): no record
         return record
     with contextlib.suppress(OSError):                 # a full disk must not lose the clip already measured
-        save_record(Path(out_dir), asdict(record))
+        save_record(out_dir, asdict(record))
     return record
 
 
@@ -364,8 +423,13 @@ def measure_clip(
         domain=domain,
         technique=technique,
     )
-    torch.save(f0, out_dir / f"{stem}.f0.pt")
-    write_wave(out_dir / f"{stem}.vocal.wav", vocal, sample_rate)
+    # each file whole or not at all: a kill in the middle of a write left a short vocal that read as a clip
+    spare = out_dir / f"{stem}.f0.{os.getpid()}.{threading.get_ident()}.tmp"
+    torch.save(f0, spare)
+    os.replace(spare, out_dir / f"{stem}.f0.pt")
+    spare = out_dir / f"{stem}.vocal.{os.getpid()}.{threading.get_ident()}.tmp.wav"
+    write_wave(spare, vocal, sample_rate)
+    os.replace(spare, out_dir / f"{stem}.vocal.wav")
     summary: dict = {}
     if analysis:
         try:

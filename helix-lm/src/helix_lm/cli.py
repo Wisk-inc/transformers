@@ -311,6 +311,10 @@ def cmd_music(args: argparse.Namespace) -> None:
     if args.root and converter.model is None:  # a folder was named: a song that comes back unchanged is no answer
         raise SystemExit(f"no trained model in {args.root}: it needs codec/codec.pt and runs/{args.size}/best.pt "
                          "or latest.pt (--size names the run)")  # fmt: skip
+    if converter.model is not None:  # through the fail-safe loop, as the program's swap stage converts
+        from .music.inputs import gates_for
+
+        converter.gates = gates_for(converter.model.config)
     from .audio.data import read_channels
 
     both = read_channels(args.inputs[0], args.sample_rate)  # a stereo song: the lead is in the middle of it

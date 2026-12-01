@@ -408,13 +408,16 @@ def place_in_mix(
     duck_db: float = 3.0,
     room_decay: float = 0.0,
 ) -> torch.Tensor:
-    """Level the vocal to sit ``vocal_db_above`` dB over the instrumental, duck the instrumental, add the room."""
+    """Level the vocal to sit ``vocal_db_above`` dB over the instrumental, duck the instrumental, add the room. The
+    mix comes back at the instrumental's own level, under the ceiling by plain gain (until 2.9.2 the band was
+    set to full scale first and every mix went through the soft clipper)."""
+    level = instrumental.pow(2).mean().sqrt()
     v = vocal / (vocal.pow(2).mean().sqrt() + 1e-9)
-    i = instrumental / (instrumental.pow(2).mean().sqrt() + 1e-9)
+    i = instrumental / (level + 1e-9)
     v = v * 10 ** (vocal_db_above / 20)
     if room_decay > 0.1:
         v = reverb(v, sample_rate, decay_seconds=room_decay, mix=0.15)
-    mix = duck(i, v, sample_rate, depth_db=duck_db) + v
+    mix = (duck(i, v, sample_rate, depth_db=duck_db) + v) * level
     return limit(mix)
 
 
@@ -429,9 +432,10 @@ def compress(
 
 
 def limit(x: torch.Tensor, ceiling: float = 0.98) -> torch.Tensor:
-    peak = x.abs().max()
-    y = x * (ceiling / peak) if peak > ceiling else x
-    return torch.tanh(y * 1.2) / math.tanh(1.2) * ceiling if y.abs().max() > ceiling * 0.999 else y
+    """``x`` under ``ceiling`` by plain gain. Until 2.9.2 a signal that reached the ceiling went through a soft
+    clipper as well: its quiet parts came up 3 dB and its loud ones gained a third harmonic."""
+    peak = float(x.abs().max()) if x.numel() else 0.0
+    return x * (ceiling / peak) if peak > ceiling else x
 
 
 def normalize_loudness(x: torch.Tensor, target_rms_db: float = -20.0) -> torch.Tensor:

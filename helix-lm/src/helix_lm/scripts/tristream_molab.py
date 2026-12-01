@@ -416,6 +416,16 @@ def take_lock(root: Path) -> bool:
     return True
 
 
+def files_added(folder: Path, manifest: dict | None) -> list:
+    """The sound files in ``folder`` that its prepared manifest does not list: they came after it was made."""
+    from helix_lm.music.data import find_audio
+
+    if manifest is None:
+        return []
+    listed = {str(clip.get("path")) for clip in manifest.get("clips", [])}
+    return [f for f in find_audio([folder]) if str(f) not in listed]
+
+
 def prepared_before(manifest: Path) -> bool:
     """True when a prepared folder's manifest was written under another pitch tracker or dryness rule than this
     program's: stage_prepare measures that folder again, so the prepare stage is not complete."""
@@ -443,8 +453,13 @@ def complete(root: Path, stage: str, args) -> bool:
             manifest = root / "prepared" / folder.replace("/", "_") / "manifest.json"
             if has_audio(root / folder) and not manifest.exists():
                 return False
-            if has_audio(root / folder) and prepared_before(manifest):
-                return False  # by an older program (pitch tracker, dryness rule): stage_prepare measures it again
+            try:
+                if has_audio(root / folder) and prepared_before(manifest):
+                    return False  # by an older program (pitch tracker, dryness rule): stage_prepare measures it again
+                if has_audio(root / folder) and files_added(root / folder, json.loads(manifest.read_text())):
+                    return False  # files came after it was prepared (a speech archive fetched later)
+            except (OSError, ValueError):  # a manifest cut short: stage_prepare makes it again
+                return False
         return True
     if stage == "data":
         # a source that failed (a cut-short download, a corrupt archive) is fetched again on the next run
@@ -1225,22 +1240,59 @@ def spoken_take(path) -> bool:
     return path.parent.name.lower() == "spoken" or path.stem.lower().endswith("_spoken")
 
 
-def prepared_records(root: Path) -> list[dict]:
+def prepared_records(root: Path, args=None) -> list[dict]:
     """Every clip the prepare stage accepted, with the folder its files are in: what the stages after it train
     on, pair and score. A singer's spoken take counts as speech here, whatever set it came in (VocalSet's were
     prepared as singing): it is drawn with the speech, it is never a take for the teacher to sing, and it is the
     one recording of a voice speaking that has the same voice singing next to it."""
-    records = []
+    def vocal_there(folder: Path, stem: str) -> bool:  # what the stages read of a clip: its vocal
+        try:
+            return (folder / f"{stem}.vocal.wav").stat().st_size > 44
+        except OSError:
+            return False
+
+    allowed = noncommercial(args) if args is not None else bool(TRAIN_ON_NONCOMMERCIAL[0])
+    closed = {folder.replace("/", "_") for folder in NONCOMMERCIAL_FOLDERS}
+    records, gone = [], 0
     for manifest in sorted((root / "prepared").rglob("manifest.json")):
-        data = json.loads(manifest.read_text())
-        for clip in data["clips"]:
+        if manifest.parent.name in closed and not allowed:
+            # a set licensed for non-commercial use, prepared by an earlier run (or one that allowed it): never
+            # trained on unless this run allows it (until 2.9.2 whatever was on the disk was trained on)
+            say_once(f"!! prepared/{manifest.parent.name}: licensed for non-commercial use only; left out "
+                     "(--train-on-noncommercial takes it)")  # fmt: skip
+            continue
+        try:
+            data = json.loads(manifest.read_text())
+            clips = list(data["clips"])
+        except (OSError, ValueError, KeyError, TypeError):
+            say_once(f"!! prepared/{manifest.parent.name}: its manifest does not read; its clips are left out "
+                     "until the prepare stage writes it again")  # fmt: skip
+            continue
+        for clip in clips:
             if not clip.get("accepted"):
+                continue
+            if not vocal_there(manifest.parent, Path(clip.get("path", "")).stem):
+                gone += 1  # its vocal is gone or empty (a disk cleaned, a copy cut short)
                 continue
             record = {**clip, "dir": str(manifest.parent)}
             if spoken_take(clip.get("path", "")) and (clip.get("tags") or {}).get("domain") != "speech":
                 record["tags"] = {**clip["tags"], "domain": "speech"}
             records.append(record)
+    if gone:
+        say_once(f"!! prepared: {gone} accepted clips whose vocal is gone are left out")
     return records
+
+
+#: whether this run trains on the sets licensed for non-commercial use (set by main from its arguments)
+TRAIN_ON_NONCOMMERCIAL = [False]
+#: lines already said once in this process
+SAID: set = set()
+
+
+def say_once(line: str) -> None:
+    if line not in SAID:
+        SAID.add(line)
+        log(line)
 
 
 def hub_api():
@@ -2359,8 +2411,12 @@ def stage_setup(args) -> None:
     for package in ("soundfile", "huggingface_hub", "demucs"):
         if importlib.util.find_spec(package) is not None:
             continue
-        if package == "demucs" and importlib.util.find_spec("torchaudio") is None:
-            # demucs would bring a torchaudio, and with it a torch, other than the one built for this machine
+        if package == "demucs" and not getattr(args, "uploads_are_mixtures", False):
+            continue  # only uploads that are full songs need the separator
+        if package == "demucs" and subprocess.run([sys.executable, "-c", "import torchaudio"],
+                                                  capture_output=True).returncode != 0:  # fmt: skip
+            # demucs would bring a torchaudio, and with it a torch, other than the one built for this machine (and
+            # one that is installed but does not import, made for another torch, stopped the check)
             log("no song separator (demucs needs a torchaudio made for this torch): full songs cannot be separated, "
                 "which only uploads that are full songs need")  # fmt: skip
             continue
@@ -2900,8 +2956,16 @@ VOCALSET_TECHNIQUES = {"belt": "belting", "breathy": "breathy", "vibrato": "vibr
 
 
 def vocalset_singer(path: Path) -> str:
-    """``f1_arpeggios_belt_c_a.wav`` -> ``vocalset/f1``."""
-    return "vocalset/" + path.stem.split("_")[0]
+    """``f1_arpeggios_belt_c_a.wav`` -> ``vocalset/f1``. When the singer's folder (``FULL/female2``) names a
+    benchmark singer and the file name does not agree, the folder decides: the singers held out must stay out."""
+    name = "vocalset/" + path.stem.split("_")[0].lower()
+    for part in Path(path).parts:
+        found = re.fullmatch(r"(fe)?male(\d+)", part.lower())
+        if found:
+            folder = f"vocalset/{'f' if found.group(1) else 'm'}{found.group(2)}"
+            if folder != name and benchmark_singer(folder):
+                return folder
+    return name
 
 
 def vocalset_technique(path: Path) -> str:
@@ -2920,8 +2984,12 @@ def stage_prepare(args) -> None:
 
     root = Path(args.root)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    separate = try_pretrained("htdemucs")
-    log("separator:", "HT-Demucs (MIT)" if separate else "none (install demucs); full songs will be rejected")
+    # the separator is fetched only when something is to be separated (until 2.9.2 at every start, the rehearsal's
+    # too, through a download with no timeout, for nothing)
+    separate = None
+    if args.uploads_are_mixtures and has_audio(root / "uploads"):
+        separate = try_pretrained("htdemucs")
+        log("separator:", "HT-Demucs (MIT)" if separate else "none (install demucs); full songs will be rejected")
     log(f"measurements on {device}, {loader_workers(args.prepare_workers)} workers")
     manifests = {}
     # folder, full songs, accent, song analysis, singer of a file, domain, the dryness gate, technique of a file.
@@ -2943,8 +3011,20 @@ def stage_prepare(args) -> None:
                 "(--train-on-noncommercial prepares and trains on it)")  # fmt: skip
             continue
         out = root / "prepared" / folder.replace("/", "_")
+        known = None
         if (out / "manifest.json").exists() and not args.force:
-            manifests[folder] = json.loads((out / "manifest.json").read_text())
+            try:
+                known = json.loads((out / "manifest.json").read_text())
+                list(known["clips"])
+            except (OSError, ValueError, KeyError, TypeError):  # cut short: made again from the clips' records
+                log(f"{folder}: its manifest does not read; it is made again from the clips done")
+                known = None
+        added = files_added(path, known) if known is not None else []
+        if added:  # files that came after the folder was prepared (a speech archive fetched later, uploads)
+            log(f"{folder}: {len(added)} files came after it was prepared; they are prepared now")
+            known = None
+        if known is not None:
+            manifests[folder] = known
             if manifests[folder].get("rule") != RULE:  # prepared by 2.6.0 or before: the dryness check was wrong
                 log(f"{folder}: prepared under an older dryness check; its clips are measured again")
                 del manifests[folder]
@@ -2972,25 +3052,32 @@ def stage_prepare(args) -> None:
             left = (total - done) / max(rate, 1e-6) / 60
             log(f"  {folder}: {done:,} of {total:,} clips ({rate:.0f} a second, about {left:.0f} min left)")
 
-        manifests[folder] = prepare_uploads(
-            [path],
-            out,
-            sample_rate=args.sample_rate,
-            singer=folder,
-            accent=accent,
-            mixtures=is_mixture,
-            separate=separate,
-            log=log if folder == "uploads" else (lambda *_: None),
-            device=device,
-            analysis=analysis,
-            workers=loader_workers(args.prepare_workers),
-            singer_of=singer_of,
-            domain=domain,
-            should_stop=should_stop,
-            gate=gate,
-            technique_of=technique_of,
-            progress=said,
-        )
+        workers = loader_workers(args.prepare_workers)
+        threads = torch.get_num_threads()
+        if workers > 1:  # one compute thread for each worker: 22 workers with a full pool each fought for the cores
+            torch.set_num_threads(1)
+        try:
+            manifests[folder] = prepare_uploads(
+                [path],
+                out,
+                sample_rate=args.sample_rate,
+                singer=folder,
+                accent=accent,
+                mixtures=is_mixture,
+                separate=separate,
+                log=log if folder == "uploads" else (lambda *_: None),
+                device=device,
+                analysis=analysis,
+                workers=workers,
+                singer_of=singer_of,
+                domain=domain,
+                should_stop=should_stop,
+                gate=gate,
+                technique_of=technique_of,
+                progress=said,
+            )
+        finally:
+            torch.set_num_threads(threads)
         if manifests[folder].get("pitch_tracker") != PITCH_TRACKER:  # clips kept from a run with an older tracker
             manifests[folder] = refresh_pitch(out, manifests[folder], args.sample_rate, device=device,
                                               should_stop=should_stop, log=log)  # fmt: skip
@@ -2998,14 +3085,15 @@ def stage_prepare(args) -> None:
         clips = max(1, len(made.get("clips", [])))
         log(f"  {folder}: {made['accepted']:,} of {clips:,} clips accepted, "
             f"{made.get('accepted_hours', made['hours']):.1f} h of {made['hours']:.1f} h")  # fmt: skip
-        if made["accepted"] < 0.5 * clips:
-            reasons: dict[str, int] = {}
-            for clip in made.get("clips", []):
-                if not clip.get("accepted"):
-                    key = re.sub(r"[0-9.]+", "N", str(clip.get("reason", "")))[:60]
-                    reasons[key] = reasons.get(key, 0) + 1
-            worst = sorted(reasons.items(), key=lambda kv: -kv[1])[:3]
-            log(f"!! {folder}: under half of the clips were accepted; the reasons: {worst}")
+        reasons: dict[str, int] = {}
+        for clip in made.get("clips", []):
+            if not clip.get("accepted"):
+                key = re.sub(r"[0-9.]+", "N", str(clip.get("reason", "")))[:60]
+                reasons[key] = reasons.get(key, 0) + 1
+        worst = sorted(reasons.items(), key=lambda kv: -kv[1])[:3]
+        if reasons:  # always said: a file that does not read, or that the stage died on, is not silent
+            sure = made["accepted"] >= 0.5 * clips
+            log(f"{'  ' if sure else '!! '}{folder}: the clips turned away, by reason: {worst}")
     hours = sum(m.get("accepted_hours", m.get("hours", 0)) for m in manifests.values())
     accepted = sum(m.get("accepted", 0) for m in manifests.values())
     all_gaps = [g for m in manifests.values() for g in m.get("gaps", [])]
@@ -3262,7 +3350,9 @@ def stage_units(args) -> None:
             f"runs/{size} away first: the model would have to learn again)")  # fmt: skip
         mark(root, "codec")
         return
-    files = [f for f in sorted((root / "prepared").rglob("*.vocal.wav")) if not benchmark_file(f)]
+    # the clips the run trains on (accepted, with their files, in a set it may use), never a benchmark singer's
+    files = sorted({Path(r["dir"]) / f"{Path(r['path']).stem}.vocal.wav" for r in prepared_records(root, args)})
+    files = [f for f in files if not benchmark_file(f)]
     if not files:
         raise CheckFailed("units: no prepared audio to fit the content units on: the data and prepare stages found "
                           "nothing to prepare. Nothing was trained")  # fmt: skip
@@ -5867,6 +5957,16 @@ def stage_swap(args) -> None:
     if not args.song or not args.reference:
         log("swap needs --song and --reference")
         return
+    for name, given in (("--song", args.song), ("--reference", args.reference)):
+        if not Path(given).is_file():
+            log(f"!! swap: {name} {given} is not a file")
+            return
+    from helix_lm.music.separation import try_pretrained
+
+    if try_pretrained() is None:
+        log("!! swap: no song separator here (pip install demucs, with a torchaudio made for this torch): a full "
+            "song would be converted whole, as if it were a dry vocal. Only a dry vocal as --song gives a "
+            "meaningful result now")  # fmt: skip
     try:
         key = float(args.key)  # a number of semitones, as asked
     except ValueError:
@@ -6091,6 +6191,7 @@ def main(argv: list[str] | None = None) -> int:
 
     global SESSION, RUN_ROOT, LOG_FILE
     RUN_ROOT, LOG_FILE = root, root / "run.log"
+    TRAIN_ON_NONCOMMERCIAL[0] = noncommercial(args)
     SESSION = Session.find()
     log(SESSION.describe())
     STOP.clear()
