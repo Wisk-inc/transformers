@@ -5530,6 +5530,7 @@ def stage_train(args) -> None:
                     log(f"train: best.pt scores {here:.4f} on the clips here (it was kept with {best['score']:.4f});"
                         f" the score to beat is {here:.4f}")  # fmt: skip
                     best["score"] = here
+            budget.restart()  # the save and the score above are set-up: the hours count training
         # the lessons that are a help to the model and never a reason to stop the stage: one that fails is left
         # out for that step, and after three failures for the rest of the stage (in the rehearsal it raises)
         lesson_failures = {"tuned": 0, "backed": 0, "produced": 0}
