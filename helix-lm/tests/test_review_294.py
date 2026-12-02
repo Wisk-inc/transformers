@@ -30,7 +30,8 @@ def test_the_melody_loses_the_trackers_jitter_and_keeps_its_vibrato_and_its_step
     # a step from one note to the next stays a step, and an unvoiced gap stays unvoiced
     notes = torch.cat([torch.full((40,), 220.0), torch.full((40,), 330.0), torch.zeros(10), torch.full((30,), 247.0)])
     kept = steady_melody(notes[None], RATE)[0]
-    assert torch.allclose(kept[:38], torch.full((38,), 220.0)) and torch.allclose(kept[42:80], torch.full((38,), 330.0))
+    assert torch.allclose(kept[:38], torch.full((38,), 220.0))
+    assert torch.allclose(kept[42:80], torch.full((38,), 330.0))
     assert bool((kept[80:90] == 0).all()) and torch.allclose(kept[90:], torch.full((30,), 247.0))
     # a run too short to filter is left as it is
     short = torch.tensor([[0.0, 200.0, 210.0, 0.0]])
@@ -54,7 +55,7 @@ def test_the_sampler_controls_change_nothing_unless_asked():
     base = model.sample(batch, steps=16, generator=g())
     assert torch.allclose(base, model.sample(batch, steps=16, generator=g(), temperature=1.0, solver="euler",
                                              finish_at=1.0))  # fmt: skip
-    for asked in (dict(temperature=0.6), dict(solver="midpoint"), dict(finish_at=0.8)):
+    for asked in ({"temperature": 0.6}, {"solver": "midpoint"}, {"finish_at": 0.8}):
         out = model.sample(batch, steps=16, generator=g(), **asked)
         assert bool(torch.isfinite(out).all()) and not torch.allclose(out, base), asked
     # finishing early is one step from where the field is known: it takes fewer steps than the grid has
