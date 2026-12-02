@@ -21,7 +21,7 @@ published result from somewhere else, and is labelled as such. Section 10 lists 
 | two singers on one song, isolate one voice | band-split separator with target-singer extraction (FiLM on the speaker embedding), so "this singer" is pulled out and the other voice stays in the mix | `separation.BandSplitSeparator.extract`, `conversion.swap_voice(singer_reference=...)` |
 | upload a raw song + the voice to switch to | the swap pipeline: separate, analyse, capture the vocal's effects, convert, re-apply the effects, place back in the mix, gates | `conversion.swap_voice`, `helix music swap SONG REFERENCE` |
 | know the instruments, prevent bleed | mask budgeting (the stems' masks sum to one so energy can't be invented), harmonic gating of the vocal stem on its own F0, a bleed report in dB on every result | `separation.separation_loss`, `harmonic_gate`, `bleed_report` |
-| no accent from the training data blending in | every clip carries an accent tag; accents are balanced per batch; the model always sees the tag so at inference the tag is chosen, never inherited; a gradient-reversal accent adversary on the content stream | `regularize.ACCENTS`, `balanced_weights`, `AccentAdversary`, `tristream` (`accent_adv` loss) |
+| no accent from the training data blending in | every clip carries an accent tag; accents are balanced per batch; the model always sees the tag so at inference the tag is chosen, never inherited; an accent adversary on the content stream, bounded since 2.9.3 (section 21.1) | `regularize.ACCENTS`, `balanced_weights`, `AccentAdversary`, `tristream` (`accent_adv` loss) |
 | low notes, high notes | pitch-range buckets (bass .. whistle) balanced in sampling; gaps are reported, not hidden; the melody is moved into the new voice's range by whole octaves (by any interval for a vocal alone), and what still lies outside is sung as written and reported, never squeezed (section 18.5); formant shift keeps the singer's size when the register moves | `regularize.RANGE_BUCKETS`, `report_gaps`, `key.plan_key`, `effects.formant_shift` |
 | echo, muffled, tuned voices, instrument louder than the voice | `augment` turns dry targets into those *input* conditions (room, tempo echo, muffle, autotune-style retune, instrumental up to 2.5x louder, a second singer) while the target stays dry; the swap pipeline measures the room and the retune on the input and re-applies them | `regularize.augment`, `conversion.capture_effects`, `effects.match_reverb/retune` |
 | pauses | rests are first-class in the plan (`-1` notes), a beat of silence is planned before every entry, the duration predictor learns note and rest lengths | `conductor.ENTRY_GAP_BEATS`, `tristream` (duration head) |
@@ -55,7 +55,7 @@ was a training task; validation was singer-disjoint; targets had to be dry.
 | decoder | rectified flow over mel | rectified flow over **codec frames** (the 2.0 codec, 25 Hz, 256-dim continuous latents), 6 layers, with the source-filter sketch added as a structural prior |
 | parameters | ~300M | **765M** (`helix tristream sizes`; 765.1M with the 2.2 additions) |
 | cloning | speaker embedding | speaker embedding **and** in-context prompting through masked-span editing |
-| adversaries | singer | singer **and accent** (gradient reversal, scale 0.1) |
+| adversaries | singer | singer **and accent** (scale 0.1; gradient reversal until 2.9.2, bounded since 2.9.3) |
 | auxiliary heads | - | pitch (256 bins, 0.3), duration (0.1) |
 | controls | F0, phonemes | F0, energy, breath, vibrato, 10 sliders, emotion and accent tags, technique |
 
@@ -1861,6 +1861,69 @@ that would have cost the run something, and what the program does now.
 * The pitch tracker's smoothing flattens breathy vibrato at 25 frames a second. A new tracker would mix two
   kinds of pitch in one run: it waits for the run after this one.
 * The prepare stage's measurements are not pushed: a run on one machine does not need them, and a run that
-  moves to a new machine prepares again (about half an hour).
+  moves to a new machine prepares again (3 h 10 min on the B300, for 300 hours of speech; section 21.4).
 * The flicker gate is about three times lenient at 93.75 frames a second. It reports and does not gate until
   the 71 takes of section 18.3 are measured again with it.
+
+## 21. After the B300 run (2.9.3)
+
+The first paid run, on one B300, made 9,806 pairs with the teacher and trained the singing model for 9 hours
+(17,700 steps). Its score on held-out singers (sung flow) fell from 2.07 to 0.1047 at step 7,645, about 4 hours
+in, and then rose again: 0.1266 at step 8,318, 0.136 at 9,753, 0.2256 at 17,439. Its pushes stopped going
+through after step 7,600. 2.9.3 mends both causes, and a run can go back to its best weights.
+
+### 21.1 The singer adversary ran away
+
+The trunk was trained against a singer classifier through a gradient-reversal layer: the classifier learned to
+name the singer from the trunk's pooled state, and the trunk learned to make the classifier's cross-entropy as
+large as it could. A cross-entropy has no top. The trunk found that out: the singer adversary's loss went from 3
+at the start to 24 by step 7,380 and past 400 later, with a classifier sure of the wrong singer every time. The
+pooled state that served the flow decoder was pushed further and further out, and the flow loss rose with it.
+The accent adversary had the same form, and nearly every clip's accent was `unknown`: it taught the content
+stream against the label "unknown".
+
+Now both are bounded (`regularize.confusion_loss`). The classifier learns from the pooled state detached, so it
+cannot move it. The trunk learns only to leave the classifier guessing: each clip's guess, read through the
+classifier's weights held still, is pulled towards the guess averaged over the batch. That is 0 once every clip
+gets the same guess, and the pull stops there. A clip whose accent is not known is left out of the accent
+adversary. No weight was added or renamed: a checkpoint of 2.9.2 loads as it is.
+
+A test runs both forms on a toy trunk that has room the task does not use, as a 768M trunk has
+(`tests/test_review_293.py`). Through gradient reversal, the task's error went from 0.0046 at step 1,500 to
+0.27 at step 3,000, the features grew from a length of 1.8 to 17,700, and the classifier's loss reached 948.
+With the bounded form the task's error went on falling, from 0.0034 to 0.0023, the features stayed at a length
+of 31, and the classifier's loss at 1.4.
+
+### 21.2 The Hub's storage filled up
+
+Each push replaces the checkpoints and squashes the repo's history to one commit. The Hub still keeps every
+earlier version of every file, and counts them against the owner's storage. The repo held 32 GB of files and 98
+GB in all when the pushes began to fail ("storage limit"). From then on no checkpoint reached the Hub.
+
+Now each push deletes, for good, the stored files that no branch, tag or pull request holds any more: before
+the commit, after an attempt that failed, and after the squash (`free_old_versions`). It leaves alone a file
+pushed in the last 15 minutes (another machine may be about to commit it) and the files of the push under way.
+It deletes nothing when one file in the repo is not among the stored ones: two listings that do not name files
+the same way would make everything look old. With `--no-squash` the history keeps the old versions, and so does
+the clean-up. It never stops a push.
+
+### 21.3 Going back to best.pt
+
+`--from-best` (the cell's `RESTART_FROM_BEST`) starts the singing model again from best.pt, the averaged
+weights that scored best, instead of from latest.pt. The optimizer's moments are not taken: they belong to the
+steps left behind and would steer the weights back that way. The learning rate warms up again over a quarter of
+the first warm-up. The averaged copy starts from best.pt's weights with its long memory. The patience starts
+from zero, and an early end decided on the steps left behind is forgotten. The count of steps goes on from
+latest.pt's, so the Hub takes the next push. The state gone back to is saved at once and kept as the backup
+too: a loss that blows up later goes back to it, never to the steps left behind. Then best.pt's weights are
+scored on the clips of this machine, and that is the score to beat. A new machine prepares the clips again, and
+one clip more or less changes which clips are drawn to score on: the score best.pt was kept with, on the first
+machine's clips, would be beaten there too easily, or never. It all happens once per run: a run that went back
+goes on from latest.pt after a fault or a new start, with the flag still on.
+
+### 21.4 What a second session costs
+
+On a new machine the prepare stage runs again. On the B300 it took 3 h 10 min for 300 hours of speech and the
+singing sets; the check took 8 minutes, the downloads 3, and the content units 18 seconds. The teacher's pairs
+and the units come from the Hub. The machine that ran the first session kept its prepared folder only while it
+existed: a terminated machine starts from the downloads.

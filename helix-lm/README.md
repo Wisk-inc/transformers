@@ -265,6 +265,10 @@ and fallbacks (`docs/TRISTREAM.md` section 12):
   singing-only evaluation; round three (section 14): a sustain-aware alignment prior for melismas, a codebook
   register audit with high-register oversampling, rooms and EQ on every training input against dry targets,
   a per-frame formant curve with a pop detector, and a two-block look-ahead switched on before drops;
+* **2.9.3**: what the first paid run showed ([docs/TRISTREAM.md](docs/TRISTREAM.md) section 21). The singer and
+  accent adversaries can no longer run away: they leave their classifier guessing and stop there. Each push
+  deletes the old versions of the checkpoints from the Hub, so its storage does not fill up and refuse the next
+  one. `--from-best` starts the singing model again from its best weights, once;
 * **2.9.2**: eighteen reviews before the first paid run ([docs/TRISTREAM.md](docs/TRISTREAM.md) section 20). The
   trunk's attention no longer goes NaN on the card, the glitch repair runs there, and an unreadable clip is
   replaced. The Hub is never written over by an older state, a GPU fault restarts the program in a fresh

@@ -40,7 +40,7 @@ from torch import nn
 
 from ..anansi import AnansiConfig, AnansiModel
 from ..audio.singing import PITCH_BINS, TECHNIQUES
-from .regularize import ACCENTS, EMOTIONS, AccentAdversary
+from .regularize import ACCENTS, EMOTIONS, AccentAdversary, confusion_loss
 
 REGISTERS = ("chest", "mixed", "head", "falsetto", "whistle", "fry")
 #: what training gives the model with every clip; left out by a caller, they take their plain value (see
@@ -667,10 +667,11 @@ class TriStreamForSinging(nn.Module):
             target = torch.log1p(batch["durations"].float())
             keep = ~lyric_pad
             losses["duration"] = ((pred - target) ** 2 * keep).sum() / keep.sum().clamp(min=1)
-        # adversaries: the trunk must not name the singer; the content must not name the accent
+        # adversaries: the trunk must not name the singer; the content must not name the accent. Both leave their
+        # head guessing and no more (regularize.confusion_loss): until 2.9.2 they made its error as large as they
+        # could, without end
         if batch.get("singer") is not None:
-            pooled = GradientReversal.apply(hidden.mean(1), c.adversary_scale)
-            losses["singer_adv"] = F.cross_entropy(self.singer_head(pooled), batch["singer"])
+            losses["singer_adv"] = confusion_loss(self.singer_head, hidden.mean(1), batch["singer"], c.adversary_scale)
         if batch.get("accent") is not None:
             losses["accent_adv"] = self.accent_adversary(filt, batch["accent"])
         # formant / pitch decoupling: shift the source stream by up to seven semitones on half the batch; the

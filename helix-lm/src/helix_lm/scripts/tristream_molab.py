@@ -97,6 +97,9 @@ PAIRS_PER_SHARD = 2000                  # the teacher's renditions to one tar on
 #: best.pt): what the teacher's pairs leave free
 CHECKPOINT_ROOM_GB = {"ts-765m": 46.0, "ts-300m": 19.0}  # 2.9.2: 35 left ts-765m 1.3 GB of margin at a save
 PULL_TRIES = 8                          # the run's first pull from the Hub: 1, 2, 4, 8, 15, 15, 15 minutes apart
+#: an old version of a file on the Hub is deleted once it is this old: younger, another machine's push may be
+#: about to commit it (a push of ours keeps its own files whatever their age)
+FREE_AFTER_SECONDS = 900.0
 PAIRS_FOR_FULL_SHARE = 2000             # train: fewer pairs than this get a smaller share of the batches
 #: a network fault (a timeout, a 429 or 5xx, a cut connection) is waited out this many times, from --retry-wait
 #: doubling up to half an hour (about an hour and a half in all), before it counts as a failure of the stage
@@ -504,6 +507,11 @@ def complete(root: Path, stage: str, args) -> bool:
     ended_early = stage == "train" and hours_match(meta.get("finished_at", -1.0), budget or 0.0, at_least=True)
     if budget is not None and meta.get("hours", budget) + 0.02 < budget and not ended_early:
         return False
+    # --from-best on a run that has not gone back yet opens the stage again (once), when it has hours left
+    if (stage == "train" and getattr(args, "from_best", False) and meta.get("restarted_from") is None
+            and budget is not None and meta.get("hours", budget) + 0.02 < budget
+            and 0 < checkpoint_meta(artifact.with_name("best.pt")).get("step", 0) < meta.get("step", 0)):  # fmt: skip
+        return False
     if stage == "eval":
         # the scores belong to a model: after more training they are measured again
         trained = root / "runs" / args.size / "latest.pt"
@@ -625,6 +633,36 @@ def load_or_pull(args, path: Path, device, what: str) -> dict | None:
     for spent in path.parent.glob(f"{path.stem}*.unreadable"):  # nothing will read them, and they are GBs
         spent.unlink(missing_ok=True)
     return state
+
+
+def best_to_go_on_from(args, state: dict | None, best_file: Path, device) -> dict | None:
+    """With --from-best: best.pt, for the singing model to go on from instead of latest.pt (the averaged weights
+    that scored best, and the steps after them left behind). Once per run: a run that went back before goes on
+    from latest.pt, also when the program starts again after a fault. None when there is nothing to go back to.
+    For a run whose later steps went wrong: in the B300 run of 2.9.2 the singer adversary ran away after step
+    7,645, and every score after it was worse than that one."""
+    if not getattr(args, "from_best", False) or state is None:
+        return None
+    if state.get("restarted_from") is not None:
+        log(f"train: this run went back to best.pt (step {state['restarted_from']}) before; it goes on from "
+            "latest.pt")  # fmt: skip
+        return None
+    try:
+        kept = load_checkpoint(best_file, device, "best.pt") if best_file.exists() else None
+    except CheckpointUnreadable as error:
+        log(f"!! train: --from-best: {error}; the run goes on from latest.pt")
+        return None
+    if kept is None or kept.get("model") is None or kept.get("speaker") is None:
+        log("!! train: --from-best: there is no best.pt to go back to; the run goes on from latest.pt")
+        return None
+    if int(kept.get("step", 0)) >= int(state.get("step", 0)):
+        log(f"train: --from-best: best.pt is step {kept.get('step', 0)}, the newest; the run goes on from latest.pt")
+        return None
+    if kept.get("units_id") and state.get("units_id") and kept["units_id"] != state["units_id"]:
+        log(f"!! train: --from-best: best.pt learned on other content units ({kept['units_id']}) than latest.pt "
+            f"({state['units_id']}); the run goes on from latest.pt")  # fmt: skip
+        return None
+    return kept
 
 
 def state_bytes(obj) -> int:
@@ -755,7 +793,8 @@ def save_checkpoint(obj: dict, path: Path, backup: bool = True) -> None:
         side["backend"] = obj["backend"]
     if obj.get("finished_at") is not None:  # the stage ended before its hours did, at this many hours asked for
         side["finished_at"] = float(obj["finished_at"])
-    for key in ("units_id", "supersedes", "score"):  # the units a model learned on; a step gone back from; a score
+    # the units a model learned on; a step gone back from; a score; the best.pt a run went on from (--from-best)
+    for key in ("units_id", "supersedes", "score", "restarted_from"):
         if obj.get(key) is not None:
             side[key] = obj[key]
     with contextlib.suppress(Exception):  # who wrote it: a resumed state says what it was made by
@@ -1693,10 +1732,81 @@ def safe_model_card(root: Path, args) -> str:
                 "(the full page could not be written this time; it comes back with the next push).\n")
 
 
+def seconds_since(when) -> float:
+    """Seconds from ``when`` (a datetime, UTC when it does not say) to now; 0 when it cannot be read."""
+    from datetime import datetime, timezone
+
+    try:
+        if isinstance(when, str):
+            when = datetime.fromisoformat(when.replace("Z", "+00:00"))
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        return time.time() - when.timestamp()
+    except Exception:
+        return 0.0
+
+
+def free_old_versions(api, repo: str, keep=(), older_than: float | None = None) -> int:
+    """Delete for good the stored files that no branch, tag or pull request of ``repo`` holds any more; the bytes
+    freed. A push replaces the checkpoints and the history is squashed to one commit, but the Hub keeps every
+    earlier version of every file and counts it against the owner's storage: in the B300 run of 2.9.2 the repo
+    held 32 GB of files and 98 GB in all, and from then on every push was refused (the storage was full).
+
+    Left alone: a file pushed less than ``older_than`` seconds ago (FREE_AFTER_SECONDS; another machine may be
+    about to commit it), the files whose sha256 is in ``keep`` (the push under way), and everything when one file
+    the repo holds now is not among the stored ones (a listing that is not read right deletes nothing). Never
+    raises: a push goes ahead whether this freed anything or not."""
+    lister, remover = getattr(api, "list_lfs_files", None), getattr(api, "permanently_delete_lfs_files", None)
+    if lister is None or remover is None:  # a huggingface_hub before 0.25 has neither
+        return 0
+    older_than = FREE_AFTER_SECONDS if older_than is None else older_than
+    try:
+        heads = ["main"]
+        try:
+            refs = api.list_repo_refs(repo, include_pull_requests=True)
+            found = {ref.target_commit for kind in ("branches", "tags", "converts", "pull_requests")
+                     for ref in (getattr(refs, kind, None) or [])}  # fmt: skip
+            heads = sorted(found) or heads
+        except Exception as error:
+            log(f"hub: the repo's branches could not be listed ({type(error).__name__}); main only")
+        live = set()
+        for head in heads:
+            for sibling in api.repo_info(repo, revision=head, files_metadata=True).siblings or []:
+                lfs = getattr(sibling, "lfs", None)
+                if not lfs:
+                    continue
+                sha = lfs.get("sha256") if isinstance(lfs, dict) else getattr(lfs, "sha256", None)
+                if not sha:
+                    log(f"hub: old versions not deleted ({sibling.rfilename} has no sha256 in the listing)")
+                    return 0
+                live.add(sha)
+        stored = list(lister(repo))
+        unseen = live - {f.file_oid for f in stored}
+        if unseen:
+            log(f"hub: old versions not deleted ({len(unseen)} of the files in the repo are not among the stored "
+                "ones: this listing is not read right)")  # fmt: skip
+            return 0
+        keep = set(keep)
+        old = [f for f in stored
+               if f.file_oid not in live and f.file_oid not in keep and seconds_since(f.pushed_at) >= older_than]
+        if not old:
+            return 0
+        freed = sum(int(f.size or 0) for f in old)
+        remover(repo, old)
+        log(f"hub: {len(old)} old versions of files the repo no longer holds deleted for good ({freed / 1e9:.1f} GB "
+            "of storage freed)")  # fmt: skip
+        return freed
+    except Exception as error:
+        log(f"hub: old versions not deleted ({type(error).__name__}: {error_text(error)[:80]})")
+        return 0
+
+
 def push_now(args, root: Path, reason: str, files: list[tuple[Path, str]], snapshot: Path | None = None) -> bool:
     """One push: the model card, the markers, the manifests, the eval and ``files``. Nothing is written when
     the Hub holds a checkpoint further on than this machine's (:func:`hub_ahead`). The history is squashed only
-    after the checkpoints were found on the Hub with their sizes and hashes. Never raises."""
+    after the checkpoints were found on the Hub with their sizes and hashes. Old versions of the files are deleted
+    before the push, after an attempt that failed and after the squash (:func:`free_old_versions`), so that the
+    storage they fill cannot refuse it. Never raises."""
     global LAST_PUSH
     try:
         from huggingface_hub import CommitOperationAdd
@@ -1730,6 +1840,11 @@ def push_now(args, root: Path, reason: str, files: list[tuple[Path, str]], snaps
         for op in big:
             with contextlib.suppress(Exception):
                 sums[op.path_in_repo] = op.upload_info.sha256.hex()
+        # the old versions go first: with the history squashed nothing points at them, and they fill the storage
+        # (with --no-squash the history keeps them, and they stay)
+        tidy = not args.no_squash
+        if tidy:
+            free_old_versions(api, args.hf_repo, keep=sums.values())
         for attempt in range(3):
             try:
                 api.create_commit(
@@ -1739,6 +1854,8 @@ def push_now(args, root: Path, reason: str, files: list[tuple[Path, str]], snaps
             except Exception as error:
                 log(f"hub: push attempt {attempt + 1} failed ({type(error).__name__}: {error_text(error)[:80]})")
                 if attempt < 2:
+                    if tidy:  # a full storage refuses a push: what can go, goes before the next attempt
+                        free_old_versions(api, args.hf_repo, keep=sums.values())
                     time.sleep(30 * (attempt + 1))
         else:
             LAST_PUSH = 0.0  # tried again with the next checkpoint
@@ -1751,6 +1868,7 @@ def push_now(args, root: Path, reason: str, files: list[tuple[Path, str]], snaps
         if not args.no_squash:
             try:
                 api.super_squash_history(args.hf_repo)
+                free_old_versions(api, args.hf_repo, keep=sums.values())  # the files this push replaced
             except Exception as error:
                 log(f"hub: history not squashed ({type(error).__name__}: {error_text(error)[:80]})")
         LAST_PUSH = time.time()
@@ -4800,6 +4918,7 @@ def stage_train(args) -> None:
     state = load_or_pull(args, ckpt, device, "singing model")
     if state is not None and state.get("supersedes") is not None:
         supersedes = max(int(state["supersedes"]), supersedes if supersedes is not None else -1)
+    restart = best_to_go_on_from(args, state, best_file, device)
     lr_scale = min(0.5**falls, float((state or {}).get("lr_scale", 1.0)))
     if falls:
         log(f"train: the loss blew up before; the learning rate is at {lr_scale:g} of its schedule")
@@ -4844,28 +4963,45 @@ def stage_train(args) -> None:
     full = full_rates((optimizer,))
     step = 0
     if state is not None:
-        model.load_state_dict(state["model"])
-        speaker_encoder.load_state_dict(state["speaker"])
-        if reader is not None and state.get("reader"):
-            reader.load_state_dict(state["reader"])
-        restore_optimizer(optimizer, state.get("optimizer"), "singing model")
+        start_from = state if restart is None else restart  # (``weights`` is the sampler's: not this name)
+        model.load_state_dict(start_from["model"])
+        speaker_encoder.load_state_dict(start_from["speaker"])
+        if reader is not None and start_from.get("reader"):
+            reader.load_state_dict(start_from["reader"])
+        start_from = None
         step = state["step"]
-        log(f"resumed at step {step} (saved {checkpoint_meta(ckpt).get('saved', '?')})")
+        if restart is None:
+            restore_optimizer(optimizer, state.get("optimizer"), "singing model")
+            log(f"resumed at step {step} (saved {checkpoint_meta(ckpt).get('saved', '?')})")
+        else:  # the moments belong to the steps left behind: they would steer the weights back that way
+            log(f"train: going on from best.pt, the averaged weights of step {restart['step']} that scored best, "
+                f"with fresh optimizer moments; the {step - int(restart['step']):,} steps after it are left behind "
+                f"(the count of steps goes on from {step:,})")  # fmt: skip
         warn_if_codec_moved(root, ckpt, "singing model")
     else:  # a new run: the best checkpoint of an older one in this folder is not this run's
         for old in (best_file, best_file.with_suffix(".json")):
             old.unlink(missing_ok=True)
-    average = Average(taught, args.ema_decay)
-    average.load(state)
+    average = Average(taught, args.ema_decay)  # going on from best.pt: its averaged weights, with a long memory
+    average.load(state if restart is None else {"ema_updates": (state or {}).get("ema_updates", 0)})
     earlier = state or {}
     best = {"score": float(earlier.get("best_score", float("inf"))), "step": int(earlier.get("best_step", 0)),
             "hours": float(earlier.get("best_hours", 0.0))}  # fmt: skip
-    if earlier.get("last_score") is not None:  # the patience goes on where it was, not from the start again
+    if restart is not None:  # the score and the hours of the weights gone back to
+        best.update(step=int(restart["step"]), hours=float(restart.get("hours", best["hours"])))
+        if restart.get("score") is not None:
+            best["score"] = float(restart["score"])
+    elif earlier.get("last_score") is not None:  # the patience goes on where it was, not from the start again
         best["last"] = float(earlier["last_score"])
-    if earlier.get("recent_scores"):
+    if earlier.get("recent_scores") and restart is None:
         best["recent"] = [float(v) for v in earlier["recent_scores"]][-3:]
-    same_hours = earlier.get("horizon") is not None and hours_match(float(earlier["horizon"]), args.train_hours)
-    ended = earlier.get("finished_at")  # an early end decided before a stop: not forgotten
+    # going back to best.pt starts the patience again, and forgets an early end decided on the steps left behind
+    same_hours = (restart is None and earlier.get("horizon") is not None
+                  and hours_match(float(earlier["horizon"]), args.train_hours))  # fmt: skip
+    ended = earlier.get("finished_at") if restart is None else None  # an early end decided before a stop: kept
+    restarted_from = int(restart["step"]) if restart is not None else earlier.get("restarted_from")
+    # fresh moments on trained weights: a short warm-up of the learning rate again (a quarter of the first one)
+    warm_from, warm_steps = (step, max(1, args.warmup_steps // 4)) if restart is not None else (0, args.warmup_steps)
+    went_back, restart = restart is not None, None  # read: its copy of the weights on the card is let go
     # the batch size measured on this card before: a restart does not search again (nor try a size that failed)
     card = torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu"
     if earlier.get("batch") and args.batch <= 0 and earlier.get("batch_card") == card:
@@ -5055,6 +5191,7 @@ def stage_train(args) -> None:
                 "lr_scale": lr_scale,
                 **({"units_id": trained_on} if trained_on else {}),
                 **({"supersedes": supersedes} if supersedes is not None else {}),
+                **({"restarted_from": restarted_from} if restarted_from is not None else {}),
                 "batch": sizer.size,
                 "batch_done": sizer.done,
                 "batch_card": card,
@@ -5372,6 +5509,27 @@ def stage_train(args) -> None:
         # the patience goes on from where it was when the hours asked for are the same; with more hours it starts
         # again (until 2.9.2 every restart gave it back whole: up to six hours past the best in each session)
         waited_from = 0.0 if same_hours else budget.elapsed
+        if went_back:  # the state gone back to is saved at once and kept as the backup too: a loss that blows up
+            save()     # later goes back to it, never to the steps left behind
+            keep_as(ckpt, backup_of(ckpt))
+            keep_as(ckpt.with_suffix(".json"), backup_of(ckpt).with_suffix(".json"))
+            log(f"train: saved at step {step} from best.pt's weights, and kept as the backup")
+            # best.pt's weights scored on the clips here are the score to beat. A new machine prepares the clips
+            # again, and one clip more or less draws other clips to score on: the score best.pt was kept with,
+            # on the first machine's clips, would be beaten there too easily, or never
+            if score_ok:
+                try:
+                    here = score().get(judge, {}).get("flow", float("inf"))
+                except Exception as error:
+                    here = float("nan")
+                    log(f"!! train: best.pt could not be scored here ({type(error).__name__}: "
+                        f"{error_text(error)[:100]}); the score it was kept with stands")  # fmt: skip
+                if device.type == "cuda":
+                    torch.cuda.empty_cache()
+                if math.isfinite(here):
+                    log(f"train: best.pt scores {here:.4f} on the clips here (it was kept with {best['score']:.4f});"
+                        f" the score to beat is {here:.4f}")  # fmt: skip
+                    best["score"] = here
         # the lessons that are a help to the model and never a reason to stop the stage: one that fails is left
         # out for that step, and after three failures for the rest of the stage (in the rehearsal it raises)
         lesson_failures = {"tuned": 0, "backed": 0, "produced": 0}
@@ -5413,7 +5571,8 @@ def stage_train(args) -> None:
                 log(f"curriculum: speech share now {share:.0%}"
                     + (f" ({drawn:.0%} of the recordings drawn: the teacher's pairs are all sung)"
                        if drawn != share else ""))  # fmt: skip
-            set_rates((optimizer,), full, lr_scale * cosine_rate(step, progress, args.warmup_steps, args.lr_floor))
+            lr_now = cosine_rate(step - warm_from, progress, warm_steps, args.lr_floor)  # (``rate``: the frames')
+            set_rates((optimizer,), full, lr_scale * lr_now)
             # in the rehearsal the first steps are one of each lesson, so that none is left to a draw: a conversion
             # with a prompt, transposed, heard in another voice; an edit; a pair from the teacher; an edit
             each = getattr(args, "every_lesson", False) and step - first_step < 4
@@ -6010,7 +6169,9 @@ def stage_eta(args) -> None:
     for name, hours, note in rows:
         log(f"  {name:34} {hours:8.1f}   {note}")
     log(f"  {'total':34} {total:8.1f}   = {total / 24:.1f} days")
-    log(f"  pushes every {args.push_every_hours:.0f} h to {args.hf_repo or '(no repo)'}")
+    log(f"  pushes every {args.push_every_hours:g} h to {args.hf_repo or '(no repo)'}")
+    if getattr(args, "from_best", False):
+        log("  the singing model goes on from best.pt (the weights that scored best), once")
     if total > 24 * 7.5:                       # only worth saying when the plan is longer than the shorter one
         log("shorter plan: --codec-hours 72 --refiner-hours 24 --train-hours 72 is about 7.5 days")
 
@@ -6177,6 +6338,9 @@ def main(argv: list[str] | None = None) -> int:
         ("--patience-after", float, 0.4, "train: share of the hours before which the stage never ends early"),
     ):
         parser.add_argument(flag, type=kind, default=default, help=text)
+    parser.add_argument("--from-best", action="store_true",
+                        help="train: go on from best.pt (the weights that scored best) with fresh optimizer "
+                             "moments and the patience from zero, leaving the steps after it behind; once per run")
     parser.add_argument("--skip", nargs="*", default=[])
     parser.add_argument(
         "--uploads-are-mixtures", action="store_true", help="prepare: the uploads are full songs (separate them)"

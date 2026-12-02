@@ -7,8 +7,8 @@ Each rule answers a failure the brief names:
 * **accents must not blend into a song** -- every clip carries an explicit accent tag (from metadata, a
   classifier, or ``unknown``); the sampler balances accents per batch instead of letting the biggest corpus
   set the default; the model always sees the tag, so at inference the tag is chosen, never inherited; and the
-  content stream is trained against an accent classifier through a gradient-reversal head
-  (:func:`accent_adversarial_loss`), the same device TriStream-1 used against singer memorisation;
+  content stream is trained to leave an accent classifier guessing (:func:`accent_adversarial_loss`,
+  :func:`confusion_loss`), the device TriStream-1 used against singer memorisation, in a form with a floor;
 * **low notes, high notes, whistle, bass** -- clips are bucketed by their F0 range and the buckets are
   sampled to a target distribution (:func:`range_buckets`, :func:`balanced_weights`), so the model is not
   mostly alto-tenor by accident; the gaps (whistle register, true bass) are reported as gaps;
@@ -570,8 +570,38 @@ class GradientReversal(torch.autograd.Function):
         return -ctx.scale * grad, None
 
 
+def confusion_loss(
+    head: nn.Module, features: torch.Tensor, labels: torch.Tensor, scale: float, keep: torch.Tensor | None = None
+) -> torch.Tensor:
+    """An adversary that cannot run away. The head learns to name ``labels`` from the features, detached: it
+    cannot move them. The features learn to leave the head with nothing to go on: each row's guess, read through
+    the head's weights held still, is pulled towards the guess averaged over the batch (the KL divergence, 0 once
+    every row gets the same guess, whatever it is). At 0 the features have nothing more to gain, so the pull
+    stops there. ``keep`` (one flag a row) leaves out the rows whose label says nothing, such as an accent that is
+    not known.
+
+    Until 2.9.2 the features went through a gradient-reversal layer to make the head's cross-entropy as large as
+    they could. A cross-entropy has no top: in the B300 run of 2.9.2 the trunk had pushed the singer head's from 3
+    to 24 by step 7,400 and past 400 later (a head sure of the wrong singer every time), and each score of the
+    model on held-out singers after step 7,645 was worse than that one."""
+    weight = (
+        torch.ones(labels.shape[0], device=features.device)
+        if keep is None
+        else keep.to(device=features.device, dtype=torch.float32)
+    )
+    count = weight.sum().clamp(min=1.0)
+    learn = F.cross_entropy(head(features.detach()).float(), labels, reduction="none")
+    held = {name: p.detach() for name, p in head.named_parameters()}
+    guess = torch.func.functional_call(head, held, (features,)).float().log_softmax(-1)
+    with torch.no_grad():  # the batch's guess: where every row is sent, so the head learns nothing from any one
+        shared = (guess.exp() * weight[:, None]).sum(0) / count
+    spread = (shared * (shared.clamp(min=1e-12).log() - guess)).sum(-1)
+    return ((learn + scale * spread) * weight).sum() / count
+
+
 class AccentAdversary(nn.Module):
-    """A classifier over accents on the content stream through a gradient-reversal layer."""
+    """A classifier over accents on the content stream, and the content trained to leave it guessing
+    (:func:`confusion_loss`; through a gradient-reversal layer until 2.9.2)."""
 
     def __init__(self, dim: int, num_accents: int = len(ACCENTS), scale: float = 0.1) -> None:
         super().__init__()
@@ -579,8 +609,10 @@ class AccentAdversary(nn.Module):
         self.head = nn.Sequential(nn.Linear(dim, dim // 2), nn.GELU(), nn.Linear(dim // 2, num_accents))
 
     def forward(self, content: torch.Tensor, accent_ids: torch.Tensor) -> torch.Tensor:
-        pooled = GradientReversal.apply(content.mean(dim=1), self.scale)
-        return F.cross_entropy(self.head(pooled), accent_ids)
+        # a clip whose accent is not known says nothing about accents: until 2.9.2 the head learned "unknown" from
+        # nearly every clip, and the content was pushed against that
+        known = accent_ids != ACCENTS.index("unknown")
+        return confusion_loss(self.head, content.mean(dim=1), accent_ids, self.scale, known)
 
 
 def accent_adversarial_loss(

@@ -1,7 +1,7 @@
 # TriStream-V2-SVS: one cell, plain Python. Runs in Jupyter, in molab, or as "python tristream_molab_cell.py" on
 # a rented GPU (written for one B300 with 24 CPU cores). Paste your Hugging Face token below and run it.
 #
-# What it does, in order: stops any earlier run, installs helix-lm 2.9.2, pulls the latest checkpoints from the
+# What it does, in order: stops any earlier run, installs helix-lm 2.9.3, pulls the latest checkpoints from the
 # private repo, then checks the machine before anything long starts: the disk has room, the GPU does the work (a
 # bf16 step, the trunk's attention, the transforms, the production lessons, the glitch repair), the pretrained
 # parts are fetched and run, the token reads the speech data and writes to the repo (a large file too), the
@@ -25,16 +25,22 @@
 #
 # While it trains: a checkpoint every 20 minutes and a backup of an earlier one, pushed to the Hub in the
 # background and checked there (a push never writes over a newer state on the Hub); the averaged model is scored
-# on singers it is not taught, the best is kept as best.pt, and the stage ends early when the score stays past its
-# best for six hours. A loss that blows up starts again slower, then from the backup. A stop of this cell (or a
+# on singers it is not taught, the best is kept as best.pt, and the stage ends early once PATIENCE_HOURS of it pass
+# with no new best. A loss that blows up starts again slower, then from the backup. Old versions of the
+# checkpoints are deleted from the Hub at each push, so its storage does not fill up. A stop of this cell (or a
 # SIGTERM from the machine) saves and pushes first. If the GPU faults, the program starts again by itself in a
 # fresh process. Everything it says also goes to <folder>/run.log. Run the cell again at any time and it goes on
 # from where it stopped.
+#
+# With RESTART_FROM_BEST = True the singing model goes on from best.pt (the weights that scored best) instead of
+# from its last checkpoint, once, with fresh optimizer moments. For a run whose later steps went wrong: in the
+# B300 run of 2.9.2 the singer adversary ran away after step 7,645, and every score after it was worse.
 # ruff: noqa: E402  (the settings come first, so they are the first thing seen in the notebook)
 
 HF_TOKEN = "PASTE_YOUR_ORG_TOKEN_HERE"      # a Hugging Face write token for the CorxLabs organisation
 HF_REPO = "CorxLabs/Tristream-V2-SVS"       # private: checkpoints, backups, markers, benchmark results
-GPU_HOURS = 32                              # the GPU hours you have in total for this model; 0 = the full budgets
+GPU_HOURS = 24                              # the GPU hours you have in total for this model; 0 = the full budgets.
+                                            # 24 caps the singing model at about 20 h in all (9 are done)
 MACHINE_HOURS = 0                           # the hours the machine is rented for, counted from its start (0: no
                                             # end): the run saves and pushes 30 minutes before that
 SIZE = "ts-765m"                            # "ts-300m" for a smaller, faster model
@@ -48,7 +54,10 @@ BACKEND = "pretrained"                      # "pretrained": published vocoder an
 TEACHER = True                              # True: about a twentieth of the hours (half an hour to two) go to making
                                             # pairs of one take in two voices with a published converter first
                                             # (with BACKEND = "pretrained"; with "own" those hours go to training)
-HELIX = "2.9.2"
+RESTART_FROM_BEST = True                    # True: training goes on from best.pt, once (see above)
+PATIENCE_HOURS = 3                          # training ends once this many hours of it pass with no new best score
+                                            # (0: it trains to the end of its hours)
+HELIX = "2.9.3"
 
 import contextlib
 import os
@@ -259,7 +268,9 @@ def plan(gpu_hours: float, backend: str, teacher: bool = False) -> list:
 
 
 COMMAND = ([sys.executable, "-m", PROGRAM, "--root", root, "--stage", "all", "--hf-repo", HF_REPO, "--size", SIZE]
-           + plan(GPU_HOURS, BACKEND, TEACHER) + (["--train-on-noncommercial"] if NONCOMMERCIAL else []))  # fmt: skip
+           + plan(GPU_HOURS, BACKEND, TEACHER) + (["--train-on-noncommercial"] if NONCOMMERCIAL else [])
+           + (["--from-best"] if RESTART_FROM_BEST else [])
+           + ["--patience-hours", str(PATIENCE_HOURS), "--patience-margin", "0"])  # fmt: skip
 # 5. the run, started again in a fresh process when the GPU faulted (code 75), when the Hub could not be reached
 #    at the start (code 4), or when something killed the program; a stop of this cell is never started again
 again = {75: 3, 4: 2, "killed": 2, 1: 1}
