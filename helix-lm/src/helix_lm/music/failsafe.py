@@ -33,6 +33,7 @@ from ..audio.singing import estimate_f0
 from .artifacts import artifact_report, own_report, summarize_report
 from .effects import detect_glitches, limit, repair_glitches
 from .humanize import fine_from_frames
+from .tristream import SAMPLE_FINISH_AT, SAMPLE_TEMPERATURE
 
 
 @dataclass
@@ -51,6 +52,8 @@ class Gates:
     use_sketch_fallback: bool = True
     frame_rate: float = 25.0
     fine_rate: float = 100.0
+    temperature: float = SAMPLE_TEMPERATURE  # the flow's starting noise (TriStream.sample)
+    finish_at: float = SAMPLE_FINISH_AT      # the end of the path in one step from here
 
 
 @dataclass
@@ -229,7 +232,8 @@ def synthesize_with_gates(
         g = torch.Generator(device="cpu").manual_seed(seed + round_index)
         this_batch = batch if frames is None else dict(batch, frames=frames)
         this_mask = full if repair is None else repair
-        frames = model.sample(this_batch, steps=steps, mask=this_mask, guidance=guidance, generator=g)
+        frames = model.sample(this_batch, steps=steps, mask=this_mask, guidance=guidance, generator=g,
+                              temperature=gates.temperature, finish_at=gates.finish_at)  # fmt: skip
         wave = render(frames)
         rep = listen(wave)
         entry = {

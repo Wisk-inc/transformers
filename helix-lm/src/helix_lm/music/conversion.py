@@ -44,7 +44,7 @@ from .lead import split_lead
 from .regularize import align_frames, shift_timbre
 from .seams import taper_end
 from .separation import BandSplitSeparator, bleed_report, harmonic_gate, try_pretrained
-from .tristream import resample_pitch, source_features, stretch_known
+from .tristream import SAMPLE_FINISH_AT, SAMPLE_TEMPERATURE, resample_pitch, source_features, stretch_known
 from .vocal_fx import (
     FxProfile,
     analyze_fx,
@@ -572,6 +572,10 @@ def converter_from_state(state: dict, codec, device: str | torch.device | None =
     converter.candidates = 3
     converter.guidance = 2.0 if getattr(config, "guide_prompt", False) else 1.0  # a model taught for guidance
     converter.texture = 1.0 if measured(config) else 0.0  # the breath of the new voice, not of the old one
+    # measured on held-out singers (2.9.4): a colder start, the end of the path in one step, the tracker's jitter
+    # off the melody, and the input's voice hidden as training hid it
+    converter.temperature, converter.finish_at = SAMPLE_TEMPERATURE, SAMPLE_FINISH_AT
+    converter.steady = converter.hide_voice = True
     return converter
 
 

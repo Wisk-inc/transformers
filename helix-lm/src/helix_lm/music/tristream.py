@@ -276,6 +276,14 @@ def shift_ahead(x: torch.Tensor, frames: int) -> torch.Tensor:
     return torch.cat([x[:, frames:], tail], dim=1)[:, :t]
 
 
+#: how a conversion samples the flow (2.9.4), measured on held-out VocalSet singers with best.pt of the B300 run:
+#: a colder start (0.6 of the noise) took the clarity from 11.9 to 14.1 dB, the frames that lost their pitch from
+#: 9.7% to 5.8% and the timbre's flutter from 0.100 to 0.084; ending the path in one step from 0.8, where a model
+#: trained with logit-normal flow times still knows it, took them to 13.3 dB and 6.1% on its own
+SAMPLE_TEMPERATURE = 0.6
+SAMPLE_FINISH_AT = 0.8
+
+
 def sway_schedule(steps: int, strength: float = -1.0, device=None) -> torch.Tensor:
     """F5-TTS's sway sampling: ``t + s (cos(pi t / 2) - 1 + t)``; ``s < 0`` spends more steps near ``t = 0``, where
     the flow decides the coarse structure. Returns ``steps + 1`` times from 0 to 1."""
