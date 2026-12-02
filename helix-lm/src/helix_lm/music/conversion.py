@@ -536,9 +536,7 @@ def load_converter(root: str | Path, size: str = "ts-765m", device: str | torch.
     ``helix_lm.scripts.tristream_molab`` writes them). Without both files it returns the pass-through converter,
     so the pipeline still runs and the report says that no model was used.
     """
-    from ..audio import SpeakerEncoder
     from ..audio.pretrained import codec_from_state
-    from .tristream import TriStreamConfig, TriStreamForSinging
 
     root = Path(root)
     device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
@@ -553,6 +551,16 @@ def load_converter(root: str | Path, size: str = "ts-765m", device: str | torch.
         if state["units_id"] != units_id(codec.units):  # the model would read other words into every code
             raise ValueError(f"{model_path.name} learned on the content units {state['units_id']}, and "
                              f"{codec_path} holds others: take the codec.pt saved with that model")  # fmt: skip
+    return converter_from_state(state, codec, device)
+
+
+def converter_from_state(state: dict, codec, device: str | torch.device | None = None) -> Converter:
+    """A :class:`Converter` from a checkpoint already loaded (its averaged weights when it kept them) and a
+    codec, set up as :func:`load_converter` sets one up."""
+    from ..audio import SpeakerEncoder
+    from .tristream import TriStreamConfig, TriStreamForSinging
+
+    device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
     config = TriStreamConfig.saved(state["config"])
     model = TriStreamForSinging(config).to(device).eval()
     model.load_state_dict(state.get("ema_model") or state["model"])  # the averaged weights when training kept them

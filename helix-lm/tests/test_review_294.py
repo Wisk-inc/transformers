@@ -93,3 +93,65 @@ def test_voice_hiding_stays_inside_the_range_training_used():
     from helix_lm.music.conversion import HIDE_MOST
 
     assert abs(HIDE_MOST - math.exp(0.18)) < 1e-3  # the +-20% the conversion lessons move a voice by
+
+
+def test_the_end_of_training_listens_to_both_weights_and_keeps_the_better_voice(tmp_path, monkeypatch):
+    import json
+    import os
+
+    os.environ.setdefault("HELIX_TINY_PRETRAINED", "1")
+    os.environ.setdefault("HELIX_ALLOW_CPU", "1")
+    import helix_lm.scripts.tristream_molab as molab
+    from helix_lm.audio import MelCodec
+    from helix_lm.audio.data import synthetic_voice, write_wave
+
+    monkeypatch.setenv("HELIX_LISTEN_JUDGE", "encoder")  # no download in a test: the model's own encoder hears
+    monkeypatch.setenv("HELIX_SESSION_HOURS", "0")
+    monkeypatch.setattr(molab, "SAVE_SECONDS", 0.5)
+    said = []
+    monkeypatch.setattr(molab, "log", lambda *parts: said.append(" ".join(map(str, parts))))
+    sr = 24000
+    root = tmp_path / "run"
+    codec = MelCodec.tiny(64)
+    molab.save_checkpoint({**codec.state(), "step": 1, "hours": 0.0}, root / "codec" / "codec.pt")
+    folder = root / "prepared" / "raw_vocalset"
+    folder.mkdir(parents=True)
+    clips = []
+    for k, singer in enumerate(("f2", "f8", "m3", "m1")):  # three the model is never taught, one it is
+        for i, technique in enumerate(("belting", "plain")):
+            stem = f"{singer}_take{i}_{technique}"
+            write_wave(folder / f"{stem}.vocal.wav", 0.5 * synthetic_voice(1.6, sr, f0=150.0 + 40 * k + 20 * i,
+                                                                            seed=len(clips)), sr)  # fmt: skip
+            clips.append({"path": f"FULL/{singer}/{technique}/{stem}.wav", "accepted": True,
+                          "tags": {"singer": f"vocalset/{singer}", "technique": technique, "f0_high": 300.0,
+                                   "f0_low": 150.0, "accent": "unknown", "domain": "singing"}})  # fmt: skip
+    (folder / "manifest.json").write_text(json.dumps({"clips": clips}))
+    for stage in ("setup", "check", "data", "prepare", "codec", "refiner", "air", "teacher"):
+        molab.mark(root, stage)
+    pairs = molab.listening_pairs(root, sr)
+    assert len(pairs) == 3 and pairs[0].name == "vocalset/f2 as vocalset/f8"
+
+    def train(hours, *more):
+        return molab.main(["--root", str(root), "--hf-repo", "", "--emilia-hours", "0", "--allow-cpu", "--size",
+                           "ts-tiny", "--batch", "2", "--loader-mode", "thread", "--loader-workers", "1",
+                           "--backend", "pretrained", "--codec-hours", "0", "--refiner-hours", "0",
+                           "--clip-seconds", "2", "--train-hours", str(hours), "--val-clips", "2", "--stage",
+                           "train", *more])  # fmt: skip
+
+    assert train(0.003) == 0, "\n".join(said[-20:])
+    run = root / "runs" / "ts-tiny"
+    if molab.checkpoint_meta(run / "best.pt").get("step", 0) >= molab.checkpoint_meta(run / "latest.pt")["step"]:
+        # best.pt is the last step: an earlier one stands in for it, so that there are two to listen to
+        latest = torch.load(run / "latest.pt", map_location="cpu")
+        molab.save_checkpoint({"model": latest["ema_model"], "speaker": latest["ema_speaker"], "averaged": True,
+                               "step": 1, "config": latest["config"], "hours": 0.0001},
+                              run / "best.pt", backup=False)  # fmt: skip
+        said.clear()
+        molab.pick_by_listening(molab.argparse.Namespace(size="ts-tiny", sample_rate=sr), root,
+                                molab.load_codec(root, torch.device("cpu")), torch.device("cpu"))  # fmt: skip
+    heard = [line for line in said if line.startswith("train: listened to")]
+    assert len(heard) == 2 and "best.pt" in heard[0] and "the last averaged weights" in heard[1], "\n".join(said)
+    verdict = json.loads((root / "eval" / "pick.json").read_text())
+    assert verdict["kept"] in ("best", "last") and "margin" in verdict["best"] and "margin" in verdict["last"]
+    if verdict["kept"] == "last":  # then best.pt holds the last averaged weights, and says how it was picked
+        assert torch.load(run / "best.pt", map_location="cpu")["picked"] == "listening"

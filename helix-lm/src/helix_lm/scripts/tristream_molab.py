@@ -5852,9 +5852,115 @@ def stage_train(args) -> None:
     save()
     log(f"saved at step {step}")
     stop_if_session_ends(args, "train")
+    if step > 0 and not STOP.is_set() and not getattr(args, "no_pick", False):
+        pick_by_listening(args, root, codec, device)
     mark(root, "train")
     # the last weights and best.pt go to the Hub now, not at the next push: the evaluation takes a while
     push_patiently(args, "train done")
+
+
+def listening_pairs(root: Path, sample_rate: int, most: int = 6, seconds: float = 10.0) -> list:
+    """Conversions to listen to: a sung clip of each singer the model is never taught, sung in the voice of the
+    next such singer (shown one of that singer's clips, and heard against another). Empty when there are fewer
+    than two such singers with two clips each."""
+    from helix_lm.audio.data import read_wave
+    from helix_lm.music.listen import Pair
+    from helix_lm.music.regularize import ClipTags
+
+    records = prepared_records(root)
+    tags = [ClipTags(**r["tags"]) for r in records]
+    split = singer_split(tags)
+    by_singer: dict[str, list[dict]] = {}
+    for record, tag in zip(records, tags, strict=True):
+        if split[tag.singer] == "validation" and tag.domain != "speech":
+            by_singer.setdefault(tag.singer, []).append(record)
+    singers = sorted(name for name, clips in by_singer.items() if len(clips) >= 2)[:most]
+    if len(singers) < 2:
+        return []
+
+    def wave(record: dict):
+        path = Path(record["dir"]) / f"{Path(record['path']).stem}.vocal.wav"
+        return read_wave(path, sample_rate).reshape(-1)[: int(seconds * sample_rate)].float()
+
+    pairs = []
+    for i, singer in enumerate(singers):
+        voice = singers[(i + 1) % len(singers)]
+        heard, shown, target = by_singer[singer][0], by_singer[voice][0], by_singer[voice][1]
+        pairs.append(Pair(wave(heard), wave(shown), wave(target), f"{singer} as {voice}"))
+    return pairs
+
+
+def pick_by_listening(args, root: Path, codec, device) -> None:
+    """The end of training: best.pt (the averaged weights that scored best on the flow) and the averaged weights
+    the stage ended with each convert singers the model was never taught into the voices of other such singers,
+    and are heard for the voice, the sound and the notes (:mod:`helix_lm.music.listen`). The ended-with weights
+    become best.pt when they take on the voice asked for clearly better and sound no worse.
+
+    The flow score measures how well a singer is sung back in their own voice, and not whether a new voice is
+    taken on: until 2.9.4 a run whose later weights took on voices better than best.pt's handed on best.pt.
+    Never stops the stage: a pick that cannot be made is said, and best.pt stays."""
+    import torch
+
+    from helix_lm.music.conversion import converter_from_state
+    from helix_lm.music.listen import Judge, better, hear
+
+    run = root / "runs" / args.size
+    best_file, latest_file = run / "best.pt", run / "latest.pt"
+    try:
+        if not best_file.exists() or not latest_file.exists():
+            return
+        if checkpoint_meta(best_file).get("step", 0) >= checkpoint_meta(latest_file).get("step", 0):
+            return  # best.pt is the weights the stage ended with
+        pairs = listening_pairs(root, args.sample_rate)
+        if not pairs:
+            log("train: no pick by listening (fewer than two held-out singers with two clips each)")
+            return
+        judge = None if os.environ.get("HELIX_LISTEN_JUDGE") == "encoder" else Judge.speaker_verification(device)
+        heard = {}
+        for name, path in (("best.pt", best_file), ("the last averaged weights", latest_file)):
+            state = load_checkpoint(path, device, name)
+            if state is None or not (state.get("ema_model") or state.get("averaged")):
+                log(f"train: no pick by listening ({name} holds no averaged weights)")
+                return
+            converter = converter_from_state(state, codec, device)
+            if judge is None:  # one encoder for both: the first candidate's
+                judge = Judge.from_encoder(codec, converter.speaker_encoder)
+            heard[name] = hear(converter, pairs, args.sample_rate, judge)
+            log(f"train: listened to {name} (step {state.get('step', '?')}) on {len(pairs)} conversions between "
+                f"held-out singers: {heard[name].said()}")  # fmt: skip
+            if name != "best.pt":
+                ended = state
+            converter = state = None
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+        old, new = heard["best.pt"], heard["the last averaged weights"]
+        verdict = {"judge": judge.name, "best": vars(old) | {"margin": old.margin},
+                   "last": vars(new) | {"margin": new.margin}}  # fmt: skip
+        if better(new, old):
+            save_checkpoint(
+                {
+                    "model": ended["ema_model"], "speaker": ended["ema_speaker"],
+                    **({"reader": ended["ema_reader"]} if ended.get("ema_reader") else {}),
+                    "averaged": True, "step": ended["step"], "config": ended["config"],
+                    "hours": ended.get("hours", 0.0), "picked": "listening",
+                    **({"units_id": ended["units_id"]} if ended.get("units_id") else {}), "recipe": 4,
+                },
+                best_file,
+                backup=False,
+            )  # fmt: skip
+            verdict["kept"] = "last"
+            log(f"train: the last averaged weights take on the voice asked for better (margin {new.margin:+.3f} "
+                f"against {old.margin:+.3f}) and sound no worse: they are best.pt now")  # fmt: skip
+        else:
+            verdict["kept"] = "best"
+            log("train: best.pt stays (the last averaged weights do not take on the voice asked for clearly "
+                "better, or sound worse)")  # fmt: skip
+        write_json(root / "eval" / "pick.json", verdict)
+    except Exception as error:
+        if getattr(args, "every_lesson", False):  # the rehearsal shows it
+            raise
+        log(f"!! train: the pick by listening failed ({type(error).__name__}: {error_text(error)[:120]}); "
+            "best.pt stays")  # fmt: skip
 
 
 # ------------------------------------------------------------------------------------------- eval --
@@ -6346,6 +6452,8 @@ def main(argv: list[str] | None = None) -> int:
         ("--patience-after", float, 0.4, "train: share of the hours before which the stage never ends early"),
     ):
         parser.add_argument(flag, type=kind, default=default, help=text)
+    parser.add_argument("--no-pick", action="store_true",
+                        help="train: keep best.pt by the flow score alone, without listening to the last weights")
     parser.add_argument("--from-best", action="store_true",
                         help="train: go on from best.pt (the weights that scored best) with fresh optimizer "
                              "moments and the patience from zero, leaving the steps after it behind; once per run")

@@ -56,6 +56,8 @@ TEACHER = True                              # True: about a twentieth of the hou
                                             # (with BACKEND = "pretrained"; with "own" those hours go to training)
 RESTART_FROM_BEST = True                    # True: training goes on from best.pt, once (see above)
 PATIENCE_HOURS = 3                          # training ends once this many hours of it pass with no new best score
+VOICE_LESSONS = True                        # True: more of the lessons that teach the voice to come from the voice
+                                            # sample and not from the singer heard (see below)
                                             # (0: it trains to the end of its hours)
 HELIX = "2.9.3"
 
@@ -198,6 +200,10 @@ if installed()[0] != HELIX:
 for module in ("torch", "soundfile", "huggingface_hub", "hf_xet"):   # added if missing
     if not have(module):
         run(PIP + [module])
+# the ear the end of training listens with (speaker verification, WavLM): without it the model's own encoder
+# hears the conversions, and the run goes on either way
+if not have("transformers"):
+    run(PIP + ["transformers"])
 missing = [m for m in ("torch", "soundfile", "huggingface_hub") if not have(m)]
 if missing:
     raise SystemExit(f"These packages could not be installed: {', '.join(missing)}; the error is above.")
@@ -270,7 +276,14 @@ def plan(gpu_hours: float, backend: str, teacher: bool = False) -> list:
 COMMAND = ([sys.executable, "-m", PROGRAM, "--root", root, "--stage", "all", "--hf-repo", HF_REPO, "--size", SIZE]
            + plan(GPU_HOURS, BACKEND, TEACHER) + (["--train-on-noncommercial"] if NONCOMMERCIAL else [])
            + (["--from-best"] if RESTART_FROM_BEST else [])
-           + ["--patience-hours", str(PATIENCE_HOURS), "--patience-margin", "0"])  # fmt: skip
+           + ["--patience-hours", str(PATIENCE_HOURS), "--patience-margin", "0"]
+           # the voice of best.pt stayed near the singer it heard (speaker verification 0.73 to the new voice, a
+           # singer's own two takes 0.93 to 0.97): more lessons where the singer heard is not the singer asked for.
+           # The teacher's pairs (0.4 -> 0.6 of the conversion lessons), mostly the way round that asks for the real
+           # take (0.5 -> 0.7), and the words heard in another voice (0.25 -> 0.5); the flow's lessons spread to the
+           # end of its path, where the last noise in the frames is taken off
+           + (["--distill-share", "0.6", "--distill-forward", "0.3", "--cycle-share", "0.5", "--flow-times",
+               "uniform"] if VOICE_LESSONS else []))  # fmt: skip
 # 5. the run, started again in a fresh process when the GPU faulted (code 75), when the Hub could not be reached
 #    at the start (code 4), or when something killed the program; a stop of this cell is never started again
 again = {75: 3, 4: 2, "killed": 2, 1: 1}
