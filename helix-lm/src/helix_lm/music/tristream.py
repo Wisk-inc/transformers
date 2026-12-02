@@ -98,7 +98,7 @@ class TriStreamConfig:
     formant_smoothness_weight: float = 0.02  # the envelope may not jump between frames of a held pitch
     transition_lookahead_blocks: int = 2  # extra look-ahead, gated by upcoming downbeats and section changes
     # 2.6.2: where the flow is trained and how a voice is shown to the model
-    time_sampling: str = "logit_normal"  # flow times drawn near the middle of the path; or "uniform"
+    time_sampling: str = "logit_normal"  # flow times near the middle of the path; "uniform" or "mixed"
     prompt_seconds: float = 0.0  # set by training: seconds of the reference laid before the clip as a voice prompt
     # 2.7: set by training, so a model is used the way it was taught (docs/TRISTREAM.md section 17)
     noise_input: str = "frames"  # what the noise stream reads: "frames" (a projection of them), or "measured"
@@ -629,9 +629,14 @@ class TriStreamForSinging(nn.Module):
 
         # rectified flow on the masked frames
         z = torch.randn_like(target)
-        if getattr(c, "time_sampling", "uniform") == "logit_normal":
-            # most draws near the middle of the path, few at its ends (Esser et al. 2024): the ends are easy
+        how = getattr(c, "time_sampling", "uniform")
+        if how == "logit_normal":
+            # most draws near the middle of the path, few at its ends (Esser et al. 2024). For frames of sound the
+            # end is not easy: 1.4% of the draws past 0.9 left the last noise in every frame (2.9.4)
             tt = torch.sigmoid(torch.randn(b, device=frames.device))
+        elif how == "mixed":  # half of each
+            tt = torch.where(torch.rand(b, device=frames.device) < 0.5, torch.rand(b, device=frames.device),
+                             torch.sigmoid(torch.randn(b, device=frames.device)))
         else:
             tt = torch.rand(b, device=frames.device)
         noisy = (1 - tt[:, None, None]) * z + tt[:, None, None] * target
@@ -720,13 +725,21 @@ class TriStreamForSinging(nn.Module):
         adaptive: bool = False,
         tolerance: float = 0.02,
         generator: torch.Generator | None = None,
+        temperature: float = 1.0,
+        solver: str = "euler",
+        finish_at: float = 1.0,
     ) -> torch.Tensor:
         """
         Frames for the masked positions (all positions when ``mask`` is None) by Euler integration of the flow
         from noise to data; unmasked positions keep the input frames. ``guidance > 1`` applies classifier-free
         guidance against the no-voice / no-sliders condition (sharper identity and control), ``sway`` bends the
         time grid towards the start (F5-TTS), ``adaptive`` stops early once the velocity field has settled and
-        records the count in ``self.last_steps``. Returns ``(B, T, frame_dim)``.
+        records the count in ``self.last_steps``. ``temperature`` scales the starting noise (below 1: a steadier,
+        less varied rendition, as Grad-TTS samples). ``solver="midpoint"`` takes each step from the velocity half
+        a step on (two evaluations a step, a second-order error). ``finish_at`` below 1 ends the path there with
+        one step to its end: the clean frames the model estimates from that point. A model trained with
+        logit-normal flow times saw 1.4% of them past 0.9, and its last steps leave noise in the frames.
+        Returns ``(B, T, frame_dim)``.
         """
         self.eval()
         c = self.config
@@ -766,14 +779,25 @@ class TriStreamForSinging(nn.Module):
         # the noise is drawn where the generator lives and then moved: a seeded CPU generator (the fail-safe loop's)
         # gives the same noise on any card, where drawing it on the GPU with a CPU generator is an error
         noise_device = generator.device if generator is not None else device
-        x = torch.randn(b, t, c.frame_dim, device=noise_device, generator=generator).to(device)
+        x = temperature * torch.randn(b, t, c.frame_dim, device=noise_device, generator=generator).to(device)
+
+        def field(x_: torch.Tensor, tt_: torch.Tensor) -> torch.Tensor:
+            v_ = self.velocity(x_, tt_, hidden, sketch)
+            if guidance != 1.0:
+                v_ = v_ + (guidance - 1.0) * (v_ - self.velocity(x_, tt_, hidden_u, sketch_u))
+            return v_
+
         previous, settled, used = None, 0, steps
         for i in range(steps):
             tt = times[i].expand(b)
             dt = float(times[i + 1] - times[i])
-            v = self.velocity(x, tt, hidden, sketch)
-            if guidance != 1.0:
-                v = v + (guidance - 1.0) * (v - self.velocity(x, tt, hidden_u, sketch_u))
+            v = field(x, tt)
+            if float(times[i]) >= finish_at:  # the rest of the path in one step, from where the field is known
+                x = x + v * float(1.0 - times[i])
+                used = i + 1
+                break
+            if solver == "midpoint":
+                v = field(x + v * (dt / 2), (times[i] + dt / 2).expand(b))
             if adaptive and previous is not None and i >= steps // 2:
                 change = float((v - previous).norm() / (v.norm() + 1e-6))
                 settled = settled + 1 if change < tolerance else 0

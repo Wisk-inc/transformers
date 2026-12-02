@@ -34,15 +34,17 @@ from .inputs import (
     measured,
     pitch_track,
     prompt_inputs,
+    steady_melody,
     texture_of,
     texture_of_wave,
     with_texture,
 )
 from .key import moved, plan_for_reference, transpose
 from .lead import split_lead
+from .regularize import align_frames, shift_timbre
 from .seams import taper_end
 from .separation import BandSplitSeparator, bleed_report, harmonic_gate, try_pretrained
-from .tristream import resample_pitch, stretch_known
+from .tristream import resample_pitch, source_features, stretch_known
 from .vocal_fx import (
     FxProfile,
     analyze_fx,
@@ -95,6 +97,15 @@ class Converter:
         self.chunk_seconds = 30.0
         self.candidates = 1  # tries per conversion; the best by voice and words is kept (see best_of)
         self.guidance = 1.0  # above 1 sharpens the voice; load_converter sets it for a model taught for it
+        self.temperature = 1.0  # the starting noise of the flow: below 1 a steadier rendition (TriStream.sample)
+        self.solver = "euler"   # "midpoint": two evaluations a step, a second-order error
+        self.finish_at = 1.0    # below 1: the flow's last stretch in one step (TriStream.sample)
+        self.steady = False     # True: the tracker's jitter taken off the melody first (inputs.steady_melody)
+        # True: what the model hears of the vocal is played at the speed that moves its formants towards the new
+        # voice's (within the +-20% training moved them by), as every conversion lesson in training hides the
+        # input's voice: the content codes know the singer, and less of the old one reaches the model
+        self.hide_voice = False
+        self._hide = 1.0
         # how much of the new voice's texture (how breathy, how rough it is while it sings) replaces the
         # vocal's own in what the noise stream is told (see inputs.with_texture); load_converter sets 1
         self.texture = 0.0
@@ -188,7 +199,9 @@ class Converter:
         want = torch.nn.functional.normalize(speaker.float(), dim=-1)
         for seed in range(max(1, self.candidates)):
             frames = self.model.sample(batch, steps=steps, guidance=self.guidance,
-                                       generator=torch.Generator().manual_seed(1000 + seed))  # fmt: skip
+                                       generator=torch.Generator().manual_seed(1000 + seed),
+                                       temperature=self.temperature, solver=self.solver,
+                                       finish_at=self.finish_at)  # fmt: skip
             with torch.no_grad():
                 heard = torch.nn.functional.normalize(self.speaker_encoder(frames).float(), dim=-1)
                 score = float((heard * want).sum(-1).mean())
@@ -248,6 +261,17 @@ class Converter:
             self._texture = self._textures(vocal * gain, reference, sample_rate)
         except Exception:  # the texture is a help: without it the noise stream hears the vocal's own
             self._texture = None
+        self._hide = 1.0
+        if self.hide_voice and torch.is_tensor(reference):
+            try:
+                from .register import tract_scale
+
+                own = tract_scale(vocal.float().cpu(), sample_rate)
+                new = tract_scale(reference.float().cpu(), sample_rate)
+                ratio = own / new  # the speed that moves the vocal's formants to the new voice's
+                self._hide = float(min(HIDE_MOST, max(1.0 / HIDE_MOST, ratio)))
+            except Exception:  # a help: without it the vocal is heard as it is
+                self._hide = 1.0
         try:
             out, how = self._convert(vocal * gain, f0_hz, speaker, sample_rate, steps, reference, quality,
                                      tract_ratio)  # fmt: skip
@@ -302,6 +326,15 @@ class Converter:
             tract_ratio = tract_ratio.to(device)
         config = self.model.config
         made = clip_inputs(self.codec, config, vocal[None], sample_rate, f0=f0_hz[None])  # as training made them
+        if abs(self._hide - 1.0) > 0.01:  # the words and the breath as heard at the new voice's size
+            heard = shift_timbre(vocal[None], self._hide)
+            of_heard = clip_inputs(self.codec, config, heard, sample_rate)
+            t_in = made["frames"].shape[1]
+            made["semantic"] = align_frames(of_heard["semantic"], t_in, self._hide)
+            made["noise"] = align_frames(of_heard["noise"], t_in, self._hide)
+        if self.steady:
+            made["f0"] = steady_melody(made["f0"], float(self.codec.config.frame_rate))
+            made["source"] = source_features(made["f0"], made["energy"])
         frames, f0, codes = made["frames"], made["f0"], made["semantic"]
         t = frames.shape[1]
         noise = made["noise"]
@@ -347,7 +380,8 @@ class Converter:
             out_frames = self.best_of(batch, steps, speaker, vocal, f0[0], sample_rate)
             how += f", the best of {self.candidates} tries by voice, words, held notes, pitch and consonants"
         else:
-            out_frames = self.model.sample(batch, steps=steps, guidance=self.guidance)
+            out_frames = self.model.sample(batch, steps=steps, guidance=self.guidance, temperature=self.temperature,
+                                           solver=self.solver, finish_at=self.finish_at)  # fmt: skip
         if "prompt_frames" in batch:
             how += ", with a voice prompt"
         if self.guidance != 1.0:
@@ -532,6 +566,9 @@ def load_converter(root: str | Path, size: str = "ts-765m", device: str | torch.
     converter.texture = 1.0 if measured(config) else 0.0  # the breath of the new voice, not of the old one
     return converter
 
+
+#: the most a conversion plays its input faster or slower to hide its voice: the training range (exp 0.18)
+HIDE_MOST = 1.197
 
 FX_SAID = {"tuning": "the pitch correction", "color": "the colour (compression, saturation, band)",
            "doubling": "the double", "echo": "the delay", "reverb": "the long reverb"}

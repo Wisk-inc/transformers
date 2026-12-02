@@ -4952,6 +4952,10 @@ def stage_train(args) -> None:
         sample_rate=args.sample_rate,
         semantic_codebook=codec.config.codebook_size,  # the content codes come from this codec
         frame_rate=rate,
+        # where on the flow's path the lessons fall: training only, so a run may change it as it goes. Until
+        # 2.9.4 logit-normal, which put 1.4% of them past 0.9: the model never learned the end of the path, and
+        # its frames kept noise that sounded breathy and wavering, worst on low notes
+        time_sampling=getattr(args, "flow_times", "logit_normal"),
         **recipe,
     )
     model = TriStreamForSinging(config).to(device)
@@ -6260,6 +6264,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--speech-share-start", type=float, default=0.5, help="train: speech share of a batch, start")
     parser.add_argument("--speech-share-end", type=float, default=0.1, help="train: speech share of a batch, end")
+    parser.add_argument("--flow-times", default="uniform", choices=["uniform", "logit_normal", "mixed"],
+                        help="train: where on the flow's path the lessons fall (uniform: the end of the path, "
+                             "where the last noise is taken off, as often as the middle)")  # fmt: skip
     parser.add_argument("--speech-loss-weight", type=float, default=0.5, help="train: loss weight of a spoken clip")
     parser.add_argument(
         "--spoken-prompt", type=float, default=0.25,
