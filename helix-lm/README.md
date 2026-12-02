@@ -265,6 +265,10 @@ and fallbacks (`docs/TRISTREAM.md` section 12):
   singing-only evaluation; round three (section 14): a sustain-aware alignment prior for melismas, a codebook
   register audit with high-register oversampling, rooms and EQ on every training input against dry targets,
   a per-frame formant curve with a pop detector, and a two-block look-ahead switched on before drops;
+* **2.9.4**: best.pt listened to ([docs/TRISTREAM.md](docs/TRISTREAM.md) section 22). Conversions sample the flow
+  colder and end its path before the stretch training skipped, steady the melody and hide the input's voice:
+  11.9 to 14.8 dB of clarity, 9.7% to 5.1% of the notes lost. The next run learns the end of the path, more
+  lessons in another voice, and keeps the weights that take on a voice best by listening to them;
 * **2.9.3**: what the first paid run showed ([docs/TRISTREAM.md](docs/TRISTREAM.md) section 21). The singer and
   accent adversaries can no longer run away: they leave their classifier guessing and stop there. Each push
   deletes the old versions of the checkpoints from the Hub, so its storage does not fill up and refuse the next

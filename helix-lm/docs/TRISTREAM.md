@@ -1927,3 +1927,73 @@ On a new machine the prepare stage runs again. On the B300 it took 3 h 10 min fo
 singing sets; the check took 8 minutes, the downloads 3, and the content units 18 seconds. The teacher's pairs
 and the units come from the Hub. The machine that ran the first session kept its prepared folder only while it
 existed: a terminated machine starts from the downloads.
+
+## 22. Listening to best.pt (2.9.4)
+
+best.pt of the B300 run (step 7,645) was heard converting singers it was never taught: four conversions between
+the held-out VocalSet singers f2, f8, m3, m5 and m10 (female to male, male to female, male to male, female to
+female), each sung in the voice of another and heard against another take of that singer. It sounded wavering,
+breathy on low notes, and still like the singer it heard. Measured, with real singing alongside:
+
+* clarity, the harmonics-to-noise ratio: 11.9 dB, where real singing has 19.3;
+* notes lost, the sung frames that came out without a pitch: 9.7% (19% from female to male, 18% male to male);
+* pitch wobble on held notes: 16.4 cents, where the source moves 10.9;
+* timbre flutter, the frame-to-frame change of the spectrum on a held note: 0.100, the source 0.073;
+* the voice, by speaker verification (WavLM base plus, fine-tuned for it): 0.729 from another take of the singer
+  asked for and 0.680 from the singer heard. A singer's own two takes score 0.93 to 0.97, and two different
+  singers of the same sex about 0.90.
+
+### 22.1 What was wrong
+
+* **The end of the flow's path was never learned.** The model was trained with logit-normal flow times, which
+  put 1.4% of its lessons past 0.9 and 0.16% past 0.95: the stretch where the last noise is taken off the
+  frames. Its frames kept that noise. Measured on the frames themselves, their fine structure was 0.078 against
+  0.050 to 0.060 for real singing, and 32 flow steps (more of them in that stretch) were worse than 16. The
+  noise sounds breathy and wavering, and on a low note, where the harmonics in the frames are a fine ripple,
+  it drowns them: a male singer converted into his own voice, at his own pitch, came out at 6.1 dB with 24% of
+  his notes lost, while every conversion that ended above 330 Hz stayed at 17 to 21 dB.
+* **The content codes know the singer.** With 2,048 units the codes carry part of who sang them, and the
+  conversion lessons of training mostly heard the same singer slightly moved (+-20%): the model learned to take
+  the voice from the codes. The lesson that hears the words in another voice starts after 30% of the hours,
+  8.3 hours into the B300 run: best.pt, from hour 4, never had it.
+* **The tracker's jitter was sung.** The pitch track moves 13 to 21 cents from one frame to the next on a held
+  note (the 90th percentile, more on a low voice), and the model sings what it is given.
+
+What was not wrong: the vocoder (a real male take through it keeps 16.9 of its 17.5 dB), the separator and the
+production steps (the model alone gave the same 7.3 dB), the texture of the new voice (7.3 dB with it, 7.1
+without), the noise stream (four measurements of breath and noise, nothing of whose voice it is).
+
+### 22.2 What a conversion does now
+
+| (four conversions, one try each) | clarity | notes lost | in tune | wobble | flutter | voice: to target / heard |
+|---|---|---|---|---|---|---|
+| as 2.9.3 converted | 11.9 dB | 9.7% | 91% | 16.4 c | 0.100 | 0.729 / 0.680 |
+| starting at 0.6 of the noise | 14.1 dB | 5.8% | 93% | 14.8 c | 0.084 | 0.774 / 0.733 |
+| the path ended from 0.8 | 13.3 dB | 6.1% | 91% | 16.4 c | 0.094 | 0.785 / 0.728 |
+| guidance 1 (instead of 2) | 12.4 dB | 7.0% | 91% | 15.2 c | 0.100 | 0.774 / 0.707 |
+| 2.9.4: 0.6, ended from 0.7, steadied, hidden | 14.8 dB | 5.1% | 94% | 14.8 c | 0.081 | 0.780 / 0.683 |
+
+* `TriStream.sample(temperature=, finish_at=, solver=)`: the converter and the fail-safe loop now start at 0.6 of
+  the noise and end the path in one step from 0.7 (`SAMPLE_TEMPERATURE`, `SAMPLE_FINISH_AT`);
+* `inputs.steady_melody`: the tracker's jitter is taken off a held note before the model sings it, nine tenths of
+  a vibrato's depth kept;
+* `Converter.hide_voice`: what the model hears of the vocal is played at the speed that moves its formants to
+  the new voice's, within the +-20% training moved them by, as every conversion lesson hid the input's voice.
+
+From male to female and female to female the result is now within 0.5 to 3 dB of real singing, with no notes
+lost. Into a male voice it is not: 8.8 and 9.3 dB, 9% and 11% of the notes lost, and from male to male the
+result is still nearer the singer heard (0.770) than the one asked for (0.712). Those are the model's own, and
+the next run is for them.
+
+### 22.3 What the next run does
+
+* `--flow-times uniform` (the default now): the lessons fall as often at the end of the path as in its middle,
+  about nine times as many past 0.9 as before;
+* the cell's `VOICE_LESSONS`: the teacher's pairs 0.6 of the conversion lessons (0.4 before), the way round that
+  hears the teacher's rendition and asks for the real take 0.7 of them (0.5), and the words heard in another
+  voice 0.5 of the lessons (0.25), from the start of a run that goes on from best.pt;
+* `pick_by_listening` at the end of training (`music/listen.py`): best.pt and the last averaged weights each
+  convert held-out singers into each other's voices and are heard for the voice (speaker verification), the
+  sound and the notes; the last weights become best.pt when their voice margin is 0.02 better and they sound no
+  worse (`eval/pick.json`). The flow score that keeps best.pt measures a singer sung back in their own voice,
+  and a run that learned voices better would otherwise have handed on its old best.pt.
