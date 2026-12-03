@@ -2137,3 +2137,21 @@ None of this makes the model better by itself, and a few dozen conversions do no
 and environment; it is not wired in here, so it is not compared yet. A claim against either converter waits for
 people to do the blind listen.
 
+Checked here on a CPU: best.pt of the B300 run (taught before the 2.9.4 lessons) against the real SoulX-Singer-SVC,
+on two held-out pairs (f2 sung as m3, m3 sung as f2), heard by WavLM, through the same code the run uses:
+
+| | TriStream best.pt | SoulX-Singer-SVC |
+|---|---|---|
+| the voice asked for | 0.60 | 0.93 |
+| into the man's voice: asked for (the singer heard) | 0.50 (0.75) | 0.94 (0.39) |
+| clarity | 18.0 dB | 19.6 dB |
+| notes lost | 0.2% | 0.9% |
+| words kept | 0.61 | 0.71 |
+| consonants kept (onset flux) | 0.73 | 0.74 |
+| warble, against the take | x1.02 | x1.18 |
+
+The published converter takes on the new voice far better, a man's voice most of all, where this best.pt still
+sounds like the woman who sang. It keeps more of the words too. This best.pt loses fewer notes and wavers less.
+Two pairs say little about a model, but a gap this wide is not noise: the next run's voice lessons (22.3) are
+where it has to close, and the head-to-head at the end of that run says whether it did.
+
