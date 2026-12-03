@@ -90,6 +90,7 @@ class VoiceStyle:
         converter.vibrato = float(self.vibrato)
         converter.tune, converter.tune_speed_ms = float(self.tune), float(self.tune_speed_ms)
         converter.steady = bool(self.steady)
+        converter.sampler_set = True
         converter.style = self
 
 

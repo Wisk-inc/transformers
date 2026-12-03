@@ -265,6 +265,12 @@ and fallbacks (`docs/TRISTREAM.md` section 12):
   singing-only evaluation; round three (section 14): a sustain-aware alignment prior for melismas, a codebook
   register audit with high-register oversampling, rooms and EQ on every training input against dry targets,
   a per-frame formant curve with a pop detector, and a two-block look-ahead switched on before drops;
+* **2.9.5**: a review of 2.9.4 before the paid run. A run that goes on under another loss (2.9.4 moved where the
+  flow's lessons fall and how a low voice's bands count) scores best.pt again on the new one first: an old score
+  could never be beaten, and the patience would have ended the run with the old best.pt. The end of training picks
+  its sampler by how it sounds (clearer, fewer notes lost) with the voice as a guard, and loads the checkpoints it
+  listens to on the CPU. Depth takes a stereo voice sample as one voice, the strength holds through the fail-safe
+  loop's climb, and a converter built by hand keeps the loop's own sampler;
 * **2.9.4**: best.pt listened to ([docs/TRISTREAM.md](docs/TRISTREAM.md) section 22). Conversions sample the flow
   colder in the notes and warmer in the air above 4 kHz, end its path before the stretch training skipped, steady
   the melody, hide the input's voice and calm the vowels' wavering to the take's own: 11.9 to 14.8 dB of clarity,

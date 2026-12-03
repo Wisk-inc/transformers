@@ -38,7 +38,7 @@ BACKING = "keep"    # harmonies and doubles of a stereo song: "keep" as they are
 VOCAL_DB = None     # how many dB the voice sits above the band; None: where the original lead sat
 SIZE = "ts-765m"
 MODEL = "auto"      # "auto": the training run's own folder when this is the machine that trained it, else the repo
-HELIX = "2.9.4"
+HELIX = "2.9.5"
 
 import os
 import shutil

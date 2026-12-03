@@ -168,4 +168,21 @@ def better(new: Heard, old: Heard, margin: float = 0.02, clarity_db: float = 1.0
             and new.notes_lost <= old.notes_lost + notes and alive)  # fmt: skip
 
 
-__all__ = ["SV_MODEL", "Heard", "Judge", "Pair", "better", "hear"]
+def sounds_better(new: Heard, old: Heard, clarity_db: float = 0.5, notes: float = 0.02, margin: float = 0.01,
+                  liveliness: float = 0.1) -> bool:  # fmt: skip
+    """For two samplers of the same weights: whether ``new`` sounds clearly better than ``old`` (``clarity_db``
+    clearer, or ``notes`` fewer of its notes lost) and worse in nothing: no more than ``margin`` of voice lost, no
+    clarity or notes given up for the other, its tone no further from the take's than ``liveliness``. The voice is
+    a guard here, not the aim: a sampler draws the same voice, and :func:`better` (which asks for a better voice)
+    would never let a cleaner one be chosen."""
+    values = (new.margin, old.margin, new.clarity_db, old.clarity_db, new.notes_lost, old.notes_lost)
+    if not all(math.isfinite(v) for v in values):
+        return False
+    gain = new.clarity_db >= old.clarity_db + clarity_db or new.notes_lost <= old.notes_lost - notes
+    alive = (not (math.isfinite(new.liveliness) and math.isfinite(old.liveliness))
+             or new.liveliness <= old.liveliness + liveliness)  # fmt: skip
+    return (gain and new.margin >= old.margin - margin and new.clarity_db >= old.clarity_db - 0.25
+            and new.notes_lost <= old.notes_lost + 0.005 and alive)  # fmt: skip
+
+
+__all__ = ["SV_MODEL", "Heard", "Judge", "Pair", "better", "hear", "sounds_better"]

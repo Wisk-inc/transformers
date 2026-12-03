@@ -4993,13 +4993,19 @@ def stage_train(args) -> None:
     earlier = state or {}
     best = {"score": float(earlier.get("best_score", float("inf"))), "step": int(earlier.get("best_step", 0)),
             "hours": float(earlier.get("best_hours", 0.0))}  # fmt: skip
+    # the scores of a run are comparable only while the loss they are read from stays the same: where the flow's
+    # lessons fall and how a low voice's bands count. A run that goes on under another recipe (2.9.4 changed both)
+    # has best.pt scored again on the new one before any score is held against it: an old score on the old scale
+    # was never beaten (or beaten at once), and the patience then ended a paid run with the old best.pt
+    scored_with = scoring_recipe(earlier.get("config", {}))
+    rescore = restart is None and state is not None and scored_with != scoring_recipe(config.__dict__)
     if restart is not None:  # the score and the hours of the weights gone back to
         best.update(step=int(restart["step"]), hours=float(restart.get("hours", best["hours"])))
         if restart.get("score") is not None:
             best["score"] = float(restart["score"])
-    elif earlier.get("last_score") is not None:  # the patience goes on where it was, not from the start again
+    elif earlier.get("last_score") is not None and not rescore:  # the patience goes on where it was
         best["last"] = float(earlier["last_score"])
-    if earlier.get("recent_scores") and restart is None:
+    if earlier.get("recent_scores") and restart is None and not rescore:
         best["recent"] = [float(v) for v in earlier["recent_scores"]][-3:]
     # going back to best.pt starts the patience again, and forgets an early end decided on the steps left behind
     same_hours = (restart is None and earlier.get("horizon") is not None
@@ -5376,6 +5382,40 @@ def stage_train(args) -> None:
                 seen += n
         return {name: value / max(seen, 1) for name, value in totals.items()}
 
+    def score_best_again(kept_with: float) -> float:
+        """best.pt's averaged weights scored on the clips here with this run's loss: they are put in the averaged
+        copies for the score and the copies are put back. The score it was kept with when it cannot be read or
+        scored; none at all (the next score is the best) when there is no best.pt."""
+        if not score_ok:
+            return kept_with
+        kept = None
+        with contextlib.suppress(Exception):
+            kept = load_checkpoint(best_file, torch.device("cpu"), "best.pt") if best_file.exists() else None
+        if kept is None or kept.get("model") is None:
+            log("train: no best.pt to score again; the next score is the best")
+            return float("inf")
+        held_back = {name: {k: v.detach().to("cpu", copy=True) for k, v in copy_.state_dict().items()}
+                     for name, copy_ in average.copies.items()}  # fmt: skip
+        here = float("nan")
+        try:
+            for name, key in (("model", "model"), ("speaker", "speaker"), ("reader", "reader")):
+                if name in average.copies and kept.get(key) is not None:
+                    average.copies[name].load_state_dict(kept[key])
+            here = score().get(judge, {}).get("flow", float("nan"))
+        except Exception as error:
+            log(f"!! train: best.pt could not be scored again ({type(error).__name__}: {error_text(error)[:100]})")
+        finally:
+            for name, weights in held_back.items():
+                average.copies[name].load_state_dict(weights)
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+        if not math.isfinite(here):
+            log("train: the next score is the best (best.pt could not be scored on this run's loss)")
+            return float("inf")
+        log(f"train: best.pt scores {here:.4f} with this run's loss (it was kept with {kept_with:.4f}); the score to "
+            f"beat is {here:.4f}")  # fmt: skip
+        return here
+
     def keep_best() -> None:
         """Score the averaged model and keep it as best.pt when no earlier one scored better. A stage that
         runs past the point where more steps help (little singing data, many hours) then still hands on its
@@ -5538,6 +5578,11 @@ def stage_train(args) -> None:
                         f" the score to beat is {here:.4f}")  # fmt: skip
                     best["score"] = here
             budget.restart()  # the save and the score above are set-up: the hours count training
+        elif rescore:
+            log(f"train: the scores were read with {describe_recipe(scored_with)}; this run reads them with "
+                f"{describe_recipe(scoring_recipe(config.__dict__))}: best.pt is scored again first")  # fmt: skip
+            best["score"] = score_best_again(best["score"])
+            budget.restart()  # the score above is set-up: the hours count training
         # the lessons that are a help to the model and never a reason to stop the stage: one that fails is left
         # out for that step, and after three failures for the rest of the stage (in the rehearsal it raises)
         lesson_failures = {"tuned": 0, "backed": 0, "produced": 0}
@@ -5862,6 +5907,21 @@ def stage_train(args) -> None:
     push_patiently(args, "train done")
 
 
+def scoring_recipe(config: dict) -> tuple:
+    """What a held-out flow score depends on besides the weights: where the flow's lessons fall and how a low
+    voice's low bands count (a checkpoint from before 2.9.4 has neither field: logit-normal, no weights)."""
+    bands = int(config.get("low_bands", 0) or 0)
+    weight = float(config.get("low_band_weight", 1.0) or 1.0)
+    if bands <= 0 or weight == 1.0:
+        bands, weight = 0, 1.0
+    return str(config.get("time_sampling", "logit_normal")), bands, weight
+
+
+def describe_recipe(recipe: tuple) -> str:
+    how, bands, weight = recipe
+    return f"{how} flow times" + (f" and {bands} low bands counted x{weight:g}" if bands else "")
+
+
 def low_bands_of(codec, below_hz: float = 1500.0) -> int:
     """How many of the codec's frame bands lie below ``below_hz`` (:func:`helix_lm.music.inputs.bands_below`): 0
     for the codec of this package, whose frames are not bands of a spectrum."""
@@ -5914,8 +5974,8 @@ def pick_by_listening(args, root: Path, codec, device) -> None:
     the stage ended with each convert singers the model was never taught into the voices of other such singers,
     and are heard for the voice, the sound, the notes and how alive the tone is (:mod:`helix_lm.music.listen`).
     The ended-with weights become best.pt when they take on the voice asked for clearly better and sound no
-    worse. Then the weights kept are heard with each of :data:`SAMPLERS`, and a sampler that is better by the same
-    rule is saved with them (the converter reads it).
+    worse. Then the weights kept are heard with each of :data:`SAMPLERS`, and a sampler that sounds clearly better
+    (clearer, or fewer notes lost) and worse in nothing is saved with them (the converter reads it).
 
     The flow score measures how well a singer is sung back in their own voice, and not whether a new voice is
     taken on: until 2.9.4 a run whose later weights took on voices better than best.pt's handed on best.pt.
@@ -5923,7 +5983,7 @@ def pick_by_listening(args, root: Path, codec, device) -> None:
     import torch
 
     from helix_lm.music.conversion import converter_from_state
-    from helix_lm.music.listen import Judge, better, hear
+    from helix_lm.music.listen import Judge, better, hear, sounds_better
 
     run = root / "runs" / args.size
     best_file, latest_file = run / "best.pt", run / "latest.pt"
@@ -5939,7 +5999,9 @@ def pick_by_listening(args, root: Path, codec, device) -> None:
         def listen(name: str, path: Path, sampler: dict | None = None):
             """(what was heard, the state) of the averaged weights in ``path``, or (None, None)."""
             nonlocal judge
-            state = load_checkpoint(path, device, name)
+            # on the CPU: latest.pt holds the optimizer's moments too, and the card still holds the training's
+            # model, optimizer and averaged copies; the converter moves only the averaged weights to the card
+            state = load_checkpoint(path, torch.device("cpu"), name)
             if state is None or not (state.get("ema_model") or state.get("averaged")):
                 log(f"train: no pick by listening ({name} holds no averaged weights)")
                 return None, None
@@ -5998,7 +6060,7 @@ def pick_by_listening(args, root: Path, codec, device) -> None:
         kept_sampler = dict(SAMPLERS[0])
         for sampler in SAMPLERS[1:]:
             heard, _ = listen("best.pt", best_file, sampler)
-            if heard is not None and better(heard, now):
+            if heard is not None and sounds_better(heard, now):
                 kept_sampler, now = dict(sampler), heard
         verdict["sampler"] = kept_sampler
         if kept_sampler != SAMPLERS[0] or saved_sampler not in (None, kept_sampler):

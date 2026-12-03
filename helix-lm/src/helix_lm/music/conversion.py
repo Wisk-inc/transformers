@@ -146,6 +146,9 @@ class Converter:
         # True: the wavering of the new voice's vowels (their envelope at 2 to 13 Hz) is brought down to the
         # vocal's own before the frames are heard (postfilter.calm_warble; the pretrained backend's frames)
         self.calm = False
+        # True once the sampler above was set for these weights (converter_from_state, a VoiceStyle): the fail-safe
+        # loop then samples with it. A converter built by hand keeps the loop's own (Gates.temperature, finish_at)
+        self.sampler_set = False
 
     def device(self) -> torch.device:
         """Where the model runs. Audio comes in on any device (read from disk: the CPU) and is moved here; until
@@ -324,7 +327,8 @@ class Converter:
         if abs(self.depth) > 1e-6 and torch.is_tensor(reference):  # a bigger (+) or smaller (-) voice was asked for
             from .style import DEPTH_MOST
 
-            reference = shift_timbre(reference.float().reshape(1, -1), math.exp(-DEPTH_MOST * self.depth))[0]
+            mono = reference.float().reshape(-1, reference.shape[-1]).mean(0, keepdim=True)  # channels averaged
+            reference = shift_timbre(mono, math.exp(-DEPTH_MOST * self.depth))[0]
             speaker = self.embed(reference, sample_rate)
         gain, top = 1.0, float(vocal.abs().max()) if vocal.numel() else 0.0
         if self.level() > 0 and top > 1e-4:
@@ -443,8 +447,10 @@ class Converter:
             gates = self.gates or gates_for(config, steps=steps)
             # the sampler the converter has (the one best.pt was saved with, moved by the style's liveliness), and
             # the loop's guidance scaled by the style's strength: until 2.9.4 the loop kept its own
-            gates = replace(gates, temperature=self.temperature, finish_at=float(self.finish_at),
-                            guidance=1.0 + (gates.guidance - 1.0) * self.strength)  # fmt: skip
+            # the strength scales the guidance the loop starts at and the steps it climbs by when a round fails
+            sampler = {"temperature": self.temperature, "finish_at": float(self.finish_at)} if self.sampler_set else {}
+            gates = replace(gates, guidance=1.0 + (gates.guidance - 1.0) * self.strength,
+                            guidance_step=gates.guidance_step * self.strength, **sampler)  # fmt: skip
             tries = max(1, int(self.candidates))
             wave, report = synthesize_with_gates(
                 self.model, self.codec, batch, sample_rate, f0[0], refiner=self.refiner,
@@ -671,6 +677,7 @@ def converter_from_state(state: dict, codec, device: str | torch.device | None =
     # off the melody, and the input's voice hidden as training hid it
     converter.temperature = band_temperature(codec, SAMPLE_TEMPERATURE, SAMPLE_TEMPERATURE_TOP)
     converter.finish_at = SAMPLE_FINISH_AT
+    converter.sampler_set = True
     converter.steady = converter.hide_voice = True
     # the vowels' wavering brought down to the vocal's own: on eight conversions x1.25 of the take's to x1.13, with
     # 6.4% of the notes lost (7.2%), the clarity, the words and the voice as they were or a little better (2.9.4)

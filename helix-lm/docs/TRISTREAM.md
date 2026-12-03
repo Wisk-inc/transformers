@@ -2089,3 +2089,20 @@ flux by nature, failed the consonant check in all three rounds, and the swap ret
 onsets no longer lead to the sketch or the take as it came in; the input's transients are put into the new voice,
 and the report says the consonants are soft. A failure of the sound itself (buzz, pitch, glitches, the level, the
 air) still falls back as before.
+
+### 22.7 A review before the paid run (2.9.5)
+
+* **Scores on two scales.** 2.9.4 changed the loss a held-out score is read from (uniform flow times, a low voice's
+  bands counted twice). A run that went on from latest.pt kept the best score of the old loss: on the new scale no
+  step could beat it (or every step did), and the patience would have ended a paid run with the old best.pt. The
+  recipe a score is read with is now compared with the checkpoint's (`scoring_recipe`), and when it differs best.pt's
+  weights are scored again on the clips here before training goes on (`--from-best` already did this when it went
+  back).
+* **The sampler pick.** It used the rule for weights, which asks for a better voice: a sampler draws the same
+  voice, so a cleaner one could never be chosen. `listen.sounds_better` asks for 0.5 dB more clarity or 2% fewer
+  notes lost, with the voice, the clarity, the notes and the tone as guards. The checkpoints it listens to are read
+  on the CPU (latest.pt holds the optimizer too, beside the training's own model on the card).
+* **Smaller ones.** Depth averaged a stereo voice sample's channels into one voice (it laid them end to end); the
+  strength scales the fail-safe loop's climb in guidance as well as its start; a converter built by hand keeps the
+  loop's own sampler (`Converter.sampler_set`); the liveliness measures read a wave on the card.
+

@@ -29,7 +29,7 @@ def log_mel(wave: torch.Tensor, sample_rate: int, n_fft: int = 1024, bands: int 
     from ...audio.codec import mel_filterbank
 
     hop = n_fft // 4
-    wave = wave.reshape(-1).float()
+    wave = wave.reshape(-1).float().cpu()  # a measure: a wave on the card is read here
     if wave.numel() < n_fft:
         wave = torch.nn.functional.pad(wave, (0, n_fft - wave.numel()))
     spec = torch.stft(wave, n_fft, hop, window=torch.hann_window(n_fft), return_complex=True).abs().pow(2)
@@ -40,7 +40,7 @@ def log_mel(wave: torch.Tensor, sample_rate: int, n_fft: int = 1024, bands: int 
 
 
 def _voiced(wave: torch.Tensor, sample_rate: int, frames: int, rate: float) -> torch.Tensor:
-    f0 = estimate_f0(wave.reshape(1, -1).float(), sample_rate, rate)[0]
+    f0 = estimate_f0(wave.reshape(1, -1).float().cpu(), sample_rate, rate)[0]
     voiced = torch.zeros(frames, dtype=torch.bool)
     n = min(frames, f0.numel())
     voiced[:n] = f0[:n] > 0
