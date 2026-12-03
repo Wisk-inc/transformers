@@ -82,7 +82,7 @@ if TORCH:
     held.write_text(f"torch=={TORCH}\n")
     PIP += ["-c", str(held)]
 SOURCE = ("helix-lm @ git+https://github.com/Wisk-inc/transformers.git"
-          "@495fe3edc89c378d0b10f8a598cdf36e2f94c4a6#subdirectory=helix-lm")  # fmt: skip
+          "@ab535b52b31775fa631c485c955920419e689f3a#subdirectory=helix-lm")  # fmt: skip
 if installed() != HELIX:
     run(PIP + [f"helix-lm=={HELIX}"])
 if installed() != HELIX:
