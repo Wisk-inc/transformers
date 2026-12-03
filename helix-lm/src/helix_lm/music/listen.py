@@ -14,7 +14,10 @@ the voices of other such singers, and is heard for:
 * the notes: the share of the sung frames that came out without a pitch;
 * how alive the tone is (2.9.4): how much the top band moves and the envelope warbles, against the take the
   conversion was made from, whose performance it keeps (:mod:`helix_lm.bench.metrics.liveliness`). A cleaner
-  result whose breaths and consonants have gone flat, or one that warbles, is not a better one.
+  result whose breaths and consonants have gone flat, or one that warbles, is not a better one;
+* the words and the consonants (2.9.6): the content model's features of the result against the source's, aligned,
+  and how much of the source's onset flux it keeps. Hiding the singer heard harder takes on the new voice better
+  and, pushed too far, blurs fast consonants and the words with them; a pick never trades those for the voice.
 
 Without ``transformers`` the voice is heard with a speaker encoder given by the caller instead (one encoder for
 every candidate, so they are heard alike).
@@ -85,6 +88,7 @@ class Pair:
     reference: torch.Tensor
     target: torch.Tensor
     name: str = ""
+    group: str = ""  # the voice asked for, when known: "male" or "female", or "low" or "high" (each summed up)
 
 
 @dataclass
@@ -97,6 +101,8 @@ class Heard:
     top_movement: float = math.nan  # the top band's movement over the source take's (1 is theirs; below is flat)
     warble: float = math.nan        # the envelope's warble over the source take's (above 1 is wavy)
     liveliness: float = math.nan    # how far the two are from the source take's (0 is theirs)
+    words: float = math.nan         # the source's words kept: its content features and the result's, aligned
+    onsets: float = math.nan        # the source's consonant onsets kept (their flux, 1 is all of it)
 
     @property
     def margin(self) -> float:
@@ -105,15 +111,56 @@ class Heard:
     def said(self) -> str:
         return (f"voice {self.voice:.3f} (the singer heard {self.old_voice:.3f}, margin {self.margin:+.3f}), "
                 f"clarity {self.clarity_db:.1f} dB, notes lost {self.notes_lost:.1%}, tone movement "
-                f"x{self.top_movement:.2f} and warble x{self.warble:.2f} of the take heard")  # fmt: skip
+                f"x{self.top_movement:.2f} and warble x{self.warble:.2f} of the take heard, words {self.words:.3f}, "
+                f"onsets {self.onsets:.2f}")  # fmt: skip
+
+    def of(self, group: str) -> Heard:
+        """The same, over the conversions into one group of voices (``"male"``, ``"low"``: :class:`Pair`)."""
+        return heard_from([row for row in self.rows if row.get("group") == group])
 
 
-def hear(converter, pairs: list[Pair], sample_rate: int, judge: Judge) -> Heard:
+def words_kept(codec, made: torch.Tensor, source: torch.Tensor) -> float:
+    """How much of the source's words a result keeps: the content model's features of both (``codec.features``,
+    50 a second), aligned by dynamic time warping, and their cosine along the path (1 is the same words, said the
+    same way). NaN for a codec without a content model, or when it cannot be read."""
+    features = getattr(codec, "features", None)
+    if features is None:
+        return math.nan
+    try:
+        import numpy as np
+
+        from ..bench.metrics.dtw import dtw
+
+        device = getattr(getattr(codec, "mel_basis", None), "device", None) or next(codec.parameters()).device
+        with torch.no_grad():
+            a = features(made.reshape(1, -1).float().to(device))[0].float().cpu().numpy()
+            b = features(source.reshape(1, -1).float().to(device))[0].float().cpu().numpy()
+        a = a / np.maximum(np.linalg.norm(a, axis=1, keepdims=True), 1e-8)
+        b = b / np.maximum(np.linalg.norm(b, axis=1, keepdims=True), 1e-8)
+        rows, cols, _ = dtw(1.0 - a @ b.T)
+        return float(np.mean(np.sum(a[rows] * b[cols], axis=1))) if len(rows) else math.nan
+    except Exception:
+        return math.nan
+
+
+def heard_from(rows: list) -> Heard:
+    """The means of conversions heard (:func:`hear`'s rows), each over the ones where it could be measured."""
+
+    def mean(key: str) -> float:
+        known = [r[key] for r in rows if key in r and math.isfinite(r[key])]
+        return float(sum(known) / len(known)) if known else math.nan
+
+    return Heard(mean("voice"), mean("old_voice"), mean("clarity_db"), mean("notes_lost"), list(rows),
+                 mean("top_movement"), mean("warble"), mean("liveliness"), mean("words"), mean("onsets"))  # fmt: skip
+
+
+def hear(converter, pairs: list[Pair], sample_rate: int, judge: Judge, keep: list | None = None) -> Heard:
     """Every pair converted by ``converter`` (the melody moved by whole octaves to the voice, as a swap moves it)
-    and heard."""
+    and heard. ``keep``, a list, is given each result's sound (for listening to it later)."""
     from ..audio.singing import estimate_f0
     from ..bench.metrics.liveliness import liveliness_metrics
     from ..bench.metrics.periodicity import hnr_db
+    from .artifacts import consonant_sharpness
     from .key import plan_for_reference
 
     rate = float(converter.codec.config.frame_rate)
@@ -132,26 +179,40 @@ def hear(converter, pairs: list[Pair], sample_rate: int, judge: Judge) -> Heard:
             made, _ = converter.convert(source, f0, converter.embed(reference, sample_rate), sample_rate,
                                         reference=reference)  # fmt: skip
         made = made.reshape(-1).float().cpu()
+        if keep is not None:
+            keep.append(made)
         asked = estimate_f0(source[None], sample_rate, 100.0)[0] * ratio
         got = estimate_f0(made[None], sample_rate, 100.0)[0]
         n = min(asked.numel(), got.numel())
         sung = asked[:n] > 0
         lost = float((sung & (got[:n] <= 0)).float().sum() / sung.float().sum().clamp(min=1))
         alive = liveliness_metrics(made, source, sample_rate)  # the performance it keeps
+        m = min(made.numel(), source.numel())
+        try:  # the consonants: how much of the source's onset flux the result keeps at the source's onsets
+            onsets = min(1.5, float(consonant_sharpness(made[:m], source.cpu()[:m], sample_rate)["ratio"]))
+        except Exception:
+            onsets = math.nan
         rows.append({
-            "pair": pair.name, "voice": judge.similarity(made, pair.target, sample_rate),
+            "pair": pair.name, "group": pair.group, "voice": judge.similarity(made, pair.target, sample_rate),
             "old_voice": judge.similarity(made, source, sample_rate),
             "clarity_db": hnr_db(made[None], sample_rate), "notes_lost": lost,
             "top_movement": alive["top_movement_ratio"], "warble": alive["warble_ratio"],
-            "liveliness": alive["liveliness_error"],
+            "liveliness": alive["liveliness_error"], "words": words_kept(converter.codec, made, source),
+            "onsets": onsets,
         })  # fmt: skip
+    return heard_from(rows)
 
-    def mean(key: str) -> float:  # over the pairs where it could be measured
-        known = [r[key] for r in rows if math.isfinite(r[key])]
-        return float(sum(known) / len(known)) if known else math.nan
 
-    return Heard(mean("voice"), mean("old_voice"), mean("clarity_db"), mean("notes_lost"), rows,
-                 mean("top_movement"), mean("warble"), mean("liveliness"))  # fmt: skip
+def _kept(new: float, old: float, loss: float) -> bool:
+    """``new`` no more than ``loss`` under ``old``; a guard only where both could be measured."""
+    return not (math.isfinite(new) and math.isfinite(old)) or new >= old - loss
+
+
+def kept_the_song(new: Heard, old: Heard, words: float = 0.02, onsets: float = 0.1) -> bool:
+    """Whether ``new`` keeps the words and the consonants as well as ``old`` (within ``words`` and ``onsets``).
+    Hiding the singer heard harder takes on the new voice better, and past a point blurs fast consonants and the
+    words with them: a pick that asked only for the voice would choose that."""
+    return _kept(new.words, old.words, words) and _kept(new.onsets, old.onsets, onsets)
 
 
 def better(new: Heard, old: Heard, margin: float = 0.02, clarity_db: float = 1.0, notes: float = 0.02,
@@ -165,7 +226,7 @@ def better(new: Heard, old: Heard, margin: float = 0.02, clarity_db: float = 1.0
     alive = (not (math.isfinite(new.liveliness) and math.isfinite(old.liveliness))
              or new.liveliness <= old.liveliness + liveliness)  # fmt: skip
     return (new.margin >= old.margin + margin and new.clarity_db >= old.clarity_db - clarity_db
-            and new.notes_lost <= old.notes_lost + notes and alive)  # fmt: skip
+            and new.notes_lost <= old.notes_lost + notes and alive and kept_the_song(new, old))  # fmt: skip
 
 
 def sounds_better(new: Heard, old: Heard, clarity_db: float = 0.5, notes: float = 0.02, margin: float = 0.01,
@@ -182,7 +243,25 @@ def sounds_better(new: Heard, old: Heard, clarity_db: float = 0.5, notes: float 
     alive = (not (math.isfinite(new.liveliness) and math.isfinite(old.liveliness))
              or new.liveliness <= old.liveliness + liveliness)  # fmt: skip
     return (gain and new.margin >= old.margin - margin and new.clarity_db >= old.clarity_db - 0.25
-            and new.notes_lost <= old.notes_lost + 0.005 and alive)  # fmt: skip
+            and new.notes_lost <= old.notes_lost + 0.005 and alive and kept_the_song(new, old))  # fmt: skip
 
 
-__all__ = ["SV_MODEL", "Heard", "Judge", "Pair", "better", "hear", "sounds_better"]
+def keeps_more_of_the_song(new: Heard, old: Heard, words: float = 0.01, onsets: float = 0.05, margin: float = 0.01,
+                           liveliness: float = 0.1) -> bool:  # fmt: skip
+    """For the same weights converting two ways (the singer heard hidden in ``old``, not in ``new``): whether
+    ``new`` keeps clearly more of the words (by ``words``) or of the consonants (by ``onsets``) and is worse in
+    nothing else: no more than ``margin`` of the voice lost, no clarity or notes given up, its tone no further from
+    the take's than ``liveliness``. Without the words and the consonants measured on both, the answer is no."""
+    values = (new.words, old.words, new.onsets, old.onsets, new.margin, old.margin, new.clarity_db, old.clarity_db,
+              new.notes_lost, old.notes_lost)  # fmt: skip
+    if not all(math.isfinite(v) for v in values):
+        return False
+    gain = new.words >= old.words + words or new.onsets >= old.onsets + onsets
+    alive = (not (math.isfinite(new.liveliness) and math.isfinite(old.liveliness))
+             or new.liveliness <= old.liveliness + liveliness)  # fmt: skip
+    return (gain and new.margin >= old.margin - margin and new.clarity_db >= old.clarity_db - 0.25
+            and new.notes_lost <= old.notes_lost + 0.005 and alive and kept_the_song(new, old))  # fmt: skip
+
+
+__all__ = ["SV_MODEL", "Heard", "Judge", "Pair", "better", "hear", "heard_from", "keeps_more_of_the_song",
+           "kept_the_song", "sounds_better", "words_kept"]

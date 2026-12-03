@@ -2106,3 +2106,34 @@ air) still falls back as before.
   strength scales the fail-safe loop's climb in guidance as well as its start; a converter built by hand keeps the
   loop's own sampler (`Converter.sampler_set`); the liveliness measures read a wave on the card.
 
+### 22.8 Two traps, and a published converter beside the model (2.9.6)
+
+A note from outside named two ways this work could still fall short. Both are real, and neither showed in the
+numbers above.
+
+* **Hiding the singer heard too hard.** The converter plays what the model hears of the input at the speed that
+  moves its formants to the new voice's (22.2), within the +-20% training used. Pushed further, it blurs fast
+  consonants and the words with them. On the four pairs of 22.2 it cost 0.005 of the words measure: too few pairs
+  to say it costs nothing. Two guards now. No pick at the end of training may take a better voice at the cost of
+  the words (the content model's features of the result against the take's, aligned: 0.02 at most) or of the
+  consonants (the take's onset flux kept: 0.1 at most). And the end of training converts every held-out pair a
+  second time without hiding. When that keeps clearly more of the words (0.01) or the consonants (0.05) and gives
+  up nothing else (0.01 of the voice at most), best.pt is saved to convert without hiding.
+* **A few pairs are not a verdict.** Four or five conversions can confirm a fix. They cannot rank a model. The pick
+  and the evaluation now hear every held-out singer sung into every other: VocalSet's five benchmark singers make
+  20 conversions (12 into a man's voice, 8 into a woman's), and other held-out singers raise it to 30. Every
+  number is also given for men's and women's voices apart.
+* **A published converter beside it.** After training, SoulX-Singer-SVC (Soul AI Lab, Apache-2.0, the teacher of
+  the conversion lessons) converts the same pairs, one draw each on the same noise, and both are heard by the same
+  judges (`eval/head_to_head.json`). `eval/blind`, pushed with the scores, holds each take, the voice asked for,
+  and the two results as A and B in an order drawn for each pair; the key is in `key.json`, for people to listen
+  before they look. With `--soulx-eval` (the cell's `SOULX_EVAL`) both are also compared on SoulX-Singer-Eval: 50
+  singers neither model was taught, 25 singing in Mandarin and 25 in English, put with the low or the high voices
+  by their pitch. It is licensed CC BY-NC 4.0, so it is off by default, never trained on, and its sound stays on
+  the machine.
+
+None of this makes the model better by itself, and a few dozen conversions do not crown anything. HQ-SVC (AAAI
+2026), the other converter the note named, publishes its code and weights (Apache-2.0) but runs from its own code
+and environment; it is not wired in here, so it is not compared yet. A claim against either converter waits for
+people to do the blind listen.
+

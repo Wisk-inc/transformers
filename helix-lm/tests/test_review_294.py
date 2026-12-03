@@ -130,7 +130,7 @@ def test_the_end_of_training_listens_to_both_weights_and_keeps_the_better_voice(
     for stage in ("setup", "check", "data", "prepare", "codec", "refiner", "air", "teacher"):
         molab.mark(root, stage)
     pairs = molab.listening_pairs(root, sr)
-    assert len(pairs) == 3 and pairs[0].name == "vocalset/f2 as vocalset/f8"
+    assert len(pairs) == 6 and pairs[0].name == "vocalset/f2 as vocalset/f8"  # every ordered pair (2.9.6)
 
     def train(hours, *more):
         return molab.main(["--root", str(root), "--hf-repo", "", "--emilia-hours", "0", "--allow-cpu", "--size",
@@ -151,10 +151,12 @@ def test_the_end_of_training_listens_to_both_weights_and_keeps_the_better_voice(
         molab.pick_by_listening(molab.argparse.Namespace(size="ts-tiny", sample_rate=sr), root,
                                 molab.load_codec(root, torch.device("cpu")), torch.device("cpu"))  # fmt: skip
     heard = [line for line in said if line.startswith("train: listened to")]
-    # both weights on the default sampler, then the weights kept on each other sampler of the list
-    assert len(heard) == 1 + len(molab.SAMPLERS), "\n".join(said)
+    # both weights on the default sampler, then the weights kept on each other sampler of the list, then on the
+    # sampler kept without hiding the singer heard (2.9.6)
+    assert len(heard) == 2 + len(molab.SAMPLERS), "\n".join(said)
     assert "best.pt (step" in heard[0] and "the last averaged weights" in heard[1], "\n".join(said)
     assert all("best.pt (temperature" in line for line in heard[2:]), "\n".join(said)
+    assert "the singer heard not hidden" in heard[-1], "\n".join(said)
     verdict = json.loads((root / "eval" / "pick.json").read_text())
     assert verdict["kept"] in ("best", "last") and "margin" in verdict["best"] and "margin" in verdict["last"]
     assert verdict["sampler"] in [dict(x) for x in molab.SAMPLERS]
@@ -162,8 +164,9 @@ def test_the_end_of_training_listens_to_both_weights_and_keeps_the_better_voice(
     kept = torch.load(run / "best.pt", map_location="cpu")
     if verdict["kept"] == "last":  # then best.pt holds the last averaged weights, and says how it was picked
         assert kept["picked"] == "listening"
-    # the sampler heard best is the converter's (the default one is never written)
+    # the sampler heard best is the converter's (the default one is never written), and so is the hiding
     assert kept.get("sampler", dict(molab.SAMPLERS[0])) == verdict["sampler"]
+    assert kept.get("hide_voice", True) == verdict["hide_voice"] and "words" in verdict["not_hidden"]
 
 
 def test_the_converter_sings_with_the_sampler_saved_with_its_weights():

@@ -41,6 +41,12 @@
 # breathy), and more lessons where the voice asked for is not the voice heard. At the end of training it listens:
 # best.pt and the last weights each convert held-out singers into each other's voices, and the one that takes on
 # the new voice better without sounding worse, flatter or more wavy is kept, with the sampler it sounds best with.
+#
+# Since 2.9.6 every held-out singer is sung into every other (20 conversions, not 5), and no pick may blur the
+# words or the consonants for a better voice. Hiding the singer heard is kept only when it costs neither. After
+# training, the model and a published converter (SoulX-Singer-SVC) convert the same held-out pairs and are heard the
+# same way, for men's and women's voices apart; eval/blind on the Hub holds both results for a blind listen. With
+# SOULX_EVAL = True they are also compared on the 50 singers of SoulX-Singer-Eval.
 # ruff: noqa: E402  (the settings come first, so they are the first thing seen in the notebook)
 
 HF_TOKEN = "PASTE_YOUR_ORG_TOKEN_HERE"      # a Hugging Face write token for the CorxLabs organisation
@@ -64,7 +70,10 @@ RESTART_FROM_BEST = True                    # True: training goes on from best.p
 PATIENCE_HOURS = 3                          # training ends once this many hours of it pass with no new best score
                                             # (0: it trains to the end of its hours)
 VOICE_LESSONS = True                        # True: the lessons 2.9.4 adds (see above and below)
-HELIX = "2.9.5"
+SOULX_EVAL = False                          # True: the comparison also runs on SoulX-Singer-Eval's 50 singers
+                                            # (CC BY-NC 4.0: only for non-commercial use; 60 MB, never trained on,
+                                            # its sound stays on this machine)
+HELIX = "2.9.6"
 
 import contextlib
 import os
@@ -280,6 +289,7 @@ def plan(gpu_hours: float, backend: str, teacher: bool = False) -> list:
 
 COMMAND = ([sys.executable, "-m", PROGRAM, "--root", root, "--stage", "all", "--hf-repo", HF_REPO, "--size", SIZE]
            + plan(GPU_HOURS, BACKEND, TEACHER) + (["--train-on-noncommercial"] if NONCOMMERCIAL else [])
+           + (["--soulx-eval"] if SOULX_EVAL else [])
            + (["--from-best"] if RESTART_FROM_BEST else [])
            + ["--patience-hours", str(PATIENCE_HOURS), "--patience-margin", "0"]
            # the voice of best.pt stayed near the singer it heard (speaker verification 0.73 to the new voice, a

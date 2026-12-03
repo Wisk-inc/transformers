@@ -687,6 +687,8 @@ def converter_from_state(state: dict, codec, device: str | torch.device | None =
         low = float(sampler.get("temperature", SAMPLE_TEMPERATURE))
         converter.temperature = band_temperature(codec, low, float(sampler.get("top", low)))
         converter.finish_at = float(sampler.get("finish_at", converter.finish_at))
+    if isinstance(state.get("hide_voice"), bool):  # whether hiding the singer heard sounded better (2.9.6)
+        converter.hide_voice = state["hide_voice"]
     return converter
 
 

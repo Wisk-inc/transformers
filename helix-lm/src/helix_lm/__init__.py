@@ -30,7 +30,7 @@ from .model import (
 )
 from .tokenizer import HelixTokenizer, train_tokenizer
 
-__version__ = "2.9.5"
+__version__ = "2.9.6"
 __author__ = "Nathan"
 
 __all__ = [

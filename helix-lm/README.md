@@ -265,6 +265,12 @@ and fallbacks (`docs/TRISTREAM.md` section 12):
   singing-only evaluation; round three (section 14): a sustain-aware alignment prior for melismas, a codebook
   register audit with high-register oversampling, rooms and EQ on every training input against dry targets,
   a per-frame formant curve with a pop detector, and a two-block look-ahead switched on before drops;
+* **2.9.6**: two traps closed ([docs/TRISTREAM.md](docs/TRISTREAM.md) section 22.8). No pick may buy a better
+  voice with blurred words or consonants, and hiding the singer heard is kept only when it costs neither, judged on
+  every held-out pair. The pick and the evaluation hear every held-out singer sung into every other (20
+  conversions, not 5), men's and women's voices apart. After training, the model and SoulX-Singer-SVC convert the
+  same pairs and are heard the same way, with a blind A/B listen in `eval/blind`; `--soulx-eval` adds the 50
+  singers of SoulX-Singer-Eval (licensed for non-commercial use, off by default);
 * **2.9.5**: a review of 2.9.4 before the paid run. A run that goes on under another loss (2.9.4 moved where the
   flow's lessons fall and how a low voice's bands count) scores best.pt again on the new one first: an old score
   could never be beaten, and the patience would have ended the run with the old best.pt. The end of training picks

@@ -1829,6 +1829,7 @@ def push_now(args, root: Path, reason: str, files: list[tuple[Path, str]], snaps
         PUSH_REFUSED.clear()
         ops = [CommitOperationAdd(path_in_repo="README.md", path_or_fileobj=safe_model_card(root, args).encode())]
         small = list((root / "markers").glob("*")) + list((root / "eval").glob("*.json"))
+        small += list((root / "eval" / "blind").glob("*"))  # the head-to-head's blind listen (2.9.6)
         small += list((root / "prepared").rglob("manifest.json")) + list((root / "prepared").glob("summary.json"))
         small += [p for p in (root / "data_found.json", root / "codec" / "audit.json") if p.exists()]
         for path in small:
@@ -5930,12 +5931,17 @@ def low_bands_of(codec, below_hz: float = 1500.0) -> int:
     return bands_below(codec, below_hz)
 
 
-def listening_pairs(root: Path, sample_rate: int, most: int = 6, seconds: float = 10.0) -> list:
-    """Conversions to listen to: a sung clip of each singer the model is never taught, sung in the voice of the
-    next such singer (shown one of that singer's clips, and heard against another). Empty when there are fewer
-    than two such singers with two clips each."""
+def listening_pairs(root: Path, sample_rate: int, most: int = 6, seconds: float = 10.0, most_pairs: int = 30) -> list:
+    """Conversions to listen to: a sung clip of each singer the model is never taught, sung in the voice of each
+    other such singer (shown one of that singer's clips, and heard against another), up to ``most_pairs``.
+    VocalSet's five benchmark singers come first. The pairs come round by round, every singer into the next one
+    and then into the one after, so a cap still asks for every voice. Each pair says whether the voice asked for is
+    a man's or a woman's (from VocalSet's names), and :class:`helix_lm.music.listen.Heard` sums each up apart.
+    Empty when there are fewer than two such singers with two clips each.
+
+    Until 2.9.6 each singer was sung into the next one only: five conversions can confirm a fix and say little
+    about a model."""
     from helix_lm.audio.data import read_wave
-    from helix_lm.music.listen import Pair
     from helix_lm.music.regularize import ClipTags
 
     records = prepared_records(root)
@@ -5945,20 +5951,89 @@ def listening_pairs(root: Path, sample_rate: int, most: int = 6, seconds: float 
     for record, tag in zip(records, tags, strict=True):
         if split[tag.singer] == "validation" and tag.domain != "speech":
             by_singer.setdefault(tag.singer, []).append(record)
-    singers = sorted(name for name, clips in by_singer.items() if len(clips) >= 2)[:most]
+    singers = sorted((name for name, clips in by_singer.items() if len(clips) >= 2),
+                     key=lambda name: (not benchmark_singer(name), name))[:most]  # fmt: skip
     if len(singers) < 2:
         return []
+    read: dict = {}
 
-    def wave(record: dict):
-        path = Path(record["dir"]) / f"{Path(record['path']).stem}.vocal.wav"
-        return read_wave(path, sample_rate).reshape(-1)[: int(seconds * sample_rate)].float()
+    def clip(singer: str, which: int):
+        if (singer, which) not in read:  # each clip read once, however many pairs it is in
+            record = by_singer[singer][which]
+            path = Path(record["dir"]) / f"{Path(record['path']).stem}.vocal.wav"
+            read[(singer, which)] = read_wave(path, sample_rate).reshape(-1)[: int(seconds * sample_rate)].float()
+        return read[(singer, which)].clone()  # a pair's own copy: nothing one conversion does reaches another
+
+    def group(singer: str) -> str:
+        found = re.match(r"vocalset/([mf])\d+$", singer, re.IGNORECASE)
+        return ("male" if found.group(1).lower() == "m" else "female") if found else ""
+
+    return ring_pairs(singers, clip, group, most_pairs)
+
+
+def ring_pairs(singers: list, clip, group, most_pairs: int) -> list:
+    """Each singer sung in the voice of each other, round by round (every singer into the next one, then into the
+    one after), up to ``most_pairs``: ``clip(singer, 0)`` is the take, ``clip(voice, 0)`` the voice shown and
+    ``clip(voice, 1)`` the take of that voice the result is heard against; ``group(voice)`` the pair's group."""
+    from helix_lm.music.listen import Pair
 
     pairs = []
-    for i, singer in enumerate(singers):
-        voice = singers[(i + 1) % len(singers)]
-        heard, shown, target = by_singer[singer][0], by_singer[voice][0], by_singer[voice][1]
-        pairs.append(Pair(wave(heard), wave(shown), wave(target), f"{singer} as {voice}"))
+    for offset in range(1, len(singers)):
+        for i, singer in enumerate(singers):
+            if len(pairs) >= most_pairs:
+                return pairs
+            voice = singers[(i + offset) % len(singers)]
+            pairs.append(Pair(clip(singer, 0), clip(voice, 0), clip(voice, 1), f"{singer} as {voice}", group(voice)))
     return pairs
+
+
+#: SoulX-Singer-Eval (Soul AI Lab, 2026): two sung segments by each of 50 singers its models were never taught, 25
+#: singing in Mandarin and 25 in English. CC BY-NC 4.0, so it is listened to only when asked (--soulx-eval)
+SOULX_EVAL_REPO = "Soul-AILab/SoulX-Singer-Eval-Dataset"
+#: a voice whose sung pitch (its median) is under this is counted with the low voices
+LOW_VOICE_HZ = 200.0
+
+
+def soulx_eval_pairs(root: Path, sample_rate: int, most_pairs: int = 50, seconds: float = 10.0) -> list:
+    """Conversions between the 50 singers of SoulX-Singer-Eval, fetched once (about 60 MB) into
+    ``eval_sets/soulx-singer-eval``: each singer's first segment sung in the voice of another singer (shown that
+    singer's first segment, heard against their second), round by round as :func:`ring_pairs` makes them. The first
+    50 have every singer sung once and every voice asked for once. The set does not say who is a man or a woman, so
+    a pair goes with the low voices or the high ones by the median pitch of the voice asked for (under
+    LOW_VOICE_HZ is low). Its licence is CC BY-NC 4.0: it is fetched only when asked for, only listened to, and
+    none of its sound goes to the Hub."""
+    from huggingface_hub import snapshot_download
+
+    from helix_lm.audio.data import read_wave
+    from helix_lm.audio.singing import estimate_f0
+
+    where = root / "eval_sets" / "soulx-singer-eval"
+    snapshot_download(SOULX_EVAL_REPO, repo_type="dataset", local_dir=where, token=token(),
+                      allow_patterns=["README.md", "soulx-singer-eval/audio/prompt/*.wav"])  # fmt: skip
+    takes: dict[str, dict[int, Path]] = {}
+    for path in sorted((where / "soulx-singer-eval" / "audio" / "prompt").glob("*.wav")):
+        found = re.fullmatch(r"(EN|ZH)_SPK_(\d+)_([01])", path.stem)
+        if found:
+            takes.setdefault(f"{found.group(1)}_SPK_{int(found.group(2)):02d}", {})[int(found.group(3))] = path
+    singers = sorted(name for name, two in takes.items() if len(two) == 2)
+    if len(singers) < 2:
+        return []
+    read: dict = {}
+
+    def clip(singer: str, which: int):
+        if (singer, which) not in read:
+            wave = read_wave(takes[singer][which], sample_rate).reshape(-1)
+            read[(singer, which)] = wave[: int(seconds * sample_rate)].float()
+        return read[(singer, which)].clone()
+
+    def group(singer: str) -> str:
+        f0 = estimate_f0(clip(singer, 0)[None], sample_rate, 25.0)[0]
+        sung = f0[f0 > 0]
+        if sung.numel() < 10:
+            return ""
+        return "low" if float(sung.median()) < LOW_VOICE_HZ else "high"
+
+    return ring_pairs(singers, clip, group, most_pairs)
 
 
 #: the sampler settings the end of training listens to on the weights it keeps (2.9.4), the first the default
@@ -5983,21 +6058,23 @@ def pick_by_listening(args, root: Path, codec, device) -> None:
     import torch
 
     from helix_lm.music.conversion import converter_from_state
-    from helix_lm.music.listen import Judge, better, hear, sounds_better
+    from helix_lm.music.listen import Judge, better, hear, keeps_more_of_the_song, sounds_better
 
     run = root / "runs" / args.size
     best_file, latest_file = run / "best.pt", run / "latest.pt"
     try:
         if not best_file.exists():
             return
-        pairs = listening_pairs(root, args.sample_rate)
+        # every held-out singer into every other (2.9.6); one round of them when under an hour is left
+        pairs = listening_pairs(root, args.sample_rate, most_pairs=30 if session().left_hours() > 1.0 else 6)
         if not pairs:
             log("train: no pick by listening (fewer than two held-out singers with two clips each)")
             return
         judge = None if os.environ.get("HELIX_LISTEN_JUDGE") == "encoder" else Judge.speaker_verification(device)
 
-        def listen(name: str, path: Path, sampler: dict | None = None):
-            """(what was heard, the state) of the averaged weights in ``path``, or (None, None)."""
+        def listen(name: str, path: Path, sampler: dict | None = None, hide: bool = True):
+            """(what was heard, the state) of the averaged weights in ``path``, or (None, None); ``hide`` False
+            converts without hiding the singer heard."""
             nonlocal judge
             # on the CPU: latest.pt holds the optimizer's moments too, and the card still holds the training's
             # model, optimizer and averaged copies; the converter moves only the averaged weights to the card
@@ -6013,6 +6090,7 @@ def pick_by_listening(args, root: Path, codec, device) -> None:
             asked = sampler or SAMPLERS[0]
             converter.temperature = band_temperature(codec, asked["temperature"], asked["top"])
             converter.finish_at = asked["finish_at"]
+            converter.hide_voice = hide
             if judge is None:  # one encoder for every candidate: the first one's
                 judge = Judge.from_encoder(codec, converter.speaker_encoder)
             heard = hear(converter, pairs, args.sample_rate, judge)
@@ -6020,7 +6098,8 @@ def pick_by_listening(args, root: Path, codec, device) -> None:
             if device.type == "cuda":
                 torch.cuda.empty_cache()
             how = "" if sampler is None else (f" (temperature {sampler['temperature']:g}, top {sampler['top']:g}, "
-                                              f"finish {sampler['finish_at']:g})")  # fmt: skip
+                                              f"finish {sampler['finish_at']:g}"
+                                              + ("" if hide else ", the singer heard not hidden") + ")")  # fmt: skip
             log(f"train: listened to {name}{how} (step {state.get('step', '?')}) on {len(pairs)} conversions between "
                 f"held-out singers: {heard.said()}")  # fmt: skip
             return heard, state
@@ -6029,7 +6108,8 @@ def pick_by_listening(args, root: Path, codec, device) -> None:
         now, state = listen("best.pt", best_file)
         if now is None:
             return
-        saved_sampler, state = state.get("sampler"), None  # the weights are not held on the card from here
+        saved_sampler, saved_hide = state.get("sampler"), state.get("hide_voice")
+        state = None  # the weights are not held on the card from here
         verdict["best"] = vars(now) | {"margin": now.margin}
         verdict["kept"] = "best"
         if latest_file.exists() and checkpoint_meta(best_file).get("step", 0) < checkpoint_meta(latest_file).get(
@@ -6046,7 +6126,7 @@ def pick_by_listening(args, root: Path, codec, device) -> None:
                         "hours": ended.get("hours", 0.0), "picked": "listening",
                         **({"units_id": ended["units_id"]} if ended.get("units_id") else {}), "recipe": 4,
                     }, best_file, backup=False)  # fmt: skip
-                    saved_sampler = None
+                    saved_sampler = saved_hide = None
                     verdict["kept"] = "last"
                     log(f"train: the last averaged weights take on the voice asked for better (margin "
                         f"{last.margin:+.3f} against {now.margin:+.3f}) and sound no worse: they are best.pt "
@@ -6063,13 +6143,31 @@ def pick_by_listening(args, root: Path, codec, device) -> None:
             if heard is not None and sounds_better(heard, now):
                 kept_sampler, now = dict(sampler), heard
         verdict["sampler"] = kept_sampler
+        # the singer heard hidden or not (2.9.6), on the sampler kept. Hiding takes on the new voice better and,
+        # pushed too far, blurs fast consonants and the words with them: it stays unless the words or the
+        # consonants come through clearly better without it and nothing else is worse, on every held-out pair
+        plain, _ = listen("best.pt", best_file, kept_sampler, hide=False)
+        hide = not (plain is not None and keeps_more_of_the_song(plain, now))
+        if plain is not None:
+            verdict["not_hidden"] = vars(plain) | {"margin": plain.margin}
+        verdict["hide_voice"] = hide
+        if not hide:
+            log(f"train: without hiding the singer heard, best.pt keeps more of the words ({plain.words:.3f} against "
+                f"{now.words:.3f}) or of the consonants ({plain.onsets:.2f} against {now.onsets:.2f}) and is worse in "
+                "nothing: it converts that way")  # fmt: skip
+        changes = {}
         if kept_sampler != SAMPLERS[0] or saved_sampler not in (None, kept_sampler):
+            changes["sampler"] = kept_sampler
+        if not hide or saved_hide is not None:
+            changes["hide_voice"] = hide
+        if changes:
             state = load_checkpoint(best_file, torch.device("cpu"), "best.pt")
             if state is not None:
-                save_checkpoint({**state, "sampler": kept_sampler}, best_file, backup=False)
+                save_checkpoint({**state, **changes}, best_file, backup=False)
                 log(f"train: best.pt sings with temperature {kept_sampler['temperature']:g} ({kept_sampler['top']:g} "
-                    f"in the top band) and finishes the flow at {kept_sampler['finish_at']:g} (saved with it: the "
-                    "converter reads it)")  # fmt: skip
+                    f"in the top band), finishes the flow at {kept_sampler['finish_at']:g} and "
+                    + ("hides" if hide else "does not hide") + " the singer heard (saved with it: the converter "
+                    "reads it)")  # fmt: skip
             state = None
         write_json(root / "eval" / "pick.json", verdict)
     except Exception as error:
@@ -6077,6 +6175,150 @@ def pick_by_listening(args, root: Path, codec, device) -> None:
             raise
         log(f"!! train: the pick by listening failed ({type(error).__name__}: {error_text(error)[:120]}); "
             "best.pt stays")  # fmt: skip
+
+
+class _TeacherConverter:
+    """SoulX-Singer-SVC as :func:`helix_lm.music.listen.hear` calls a converter: the melody moved by the same
+    whole octaves as TriStream's, and the words read by this run's codec, so the two are heard alike."""
+
+    def __init__(self, teacher, codec) -> None:
+        self.teacher, self.codec = teacher, codec
+
+    def embed(self, reference, sample_rate):
+        return None  # the teacher hears the voice from the clip itself
+
+    def convert(self, source, f0, speaker, sample_rate, reference=None):
+        import torch
+
+        from helix_lm.audio.singing import estimate_f0
+        from helix_lm.audio.teacher import sinc_resample
+        from helix_lm.music.distill import teacher_pitch
+        from helix_lm.music.key import plan_for_reference
+
+        source, reference = source.reshape(-1).float().cpu(), reference.reshape(-1).float().cpu()
+        plan = plan_for_reference(estimate_f0(source[None], sample_rate, 25.0)[0],
+                                  estimate_f0(reference[None], sample_rate, 25.0)[0], "octave", "sung")  # fmt: skip
+        rate, hop = int(self.teacher.config.sample_rate), int(self.teacher.config.hop)
+        params = getattr(self.teacher, "parameters", None)
+        device = next(params()).device if callable(params) else torch.device("cpu")
+        take = sinc_resample(source[None], sample_rate, rate).to(device)
+        voice = sinc_resample(reference[None], sample_rate, rate)[:, : int(25 * rate)].to(device)  # under 30 s
+        shift = int(round(float(plan["semitones"])))
+        pitch = (teacher_pitch(take, rate, hop), teacher_pitch(voice, rate, hop))
+        for half in ((None, False) if device.type == "cuda" else (None,)):  # full precision when half fails
+            made, _ = self.teacher.convert(take, voice, *pitch, shift=shift, half=half)
+            if bool(torch.isfinite(made).all()):
+                break
+        made = sinc_resample(made.float().cpu(), rate, sample_rate)[0, : source.shape[-1]]
+        return made, "SoulX-Singer-SVC"
+
+
+def head_to_head(args, root: Path, device, most_pairs: int = 30) -> dict:
+    """This run's model against a published one, SoulX-Singer-SVC (Soul AI Lab, Apache-2.0; the teacher of the
+    conversion lessons), on the same conversions between singers neither was taught: VocalSet's held-out singers,
+    and with ``--soulx-eval`` the 50 of SoulX-Singer-Eval too. Each converter converts each pair once, on the same
+    noise, and both are heard by the same judges (:func:`helix_lm.music.listen.hear`): the voice, the sound, the
+    notes, the tone, the words and the consonants, over all and for each group of voices apart (men's and women's
+    in VocalSet, low and high in SoulX-Singer-Eval). The numbers go to ``eval/head_to_head.json`` (and
+    ``eval/head_to_head_soulx_eval.json``). The results are also laid out for a blind listen, in ``eval/blind``
+    (and ``eval/blind_soulx_eval``, which stays on this machine): for each pair the take, the voice asked for, and
+    the two results as A and B in an order drawn for that pair, the key in ``key.json``.
+
+    Numbers on a handful of singers say whether the model holds up against a published converter on voices it
+    never heard; a claim past that needs more singers and people listening. Returns what was heard for each set of
+    singers (empty when nothing could be run: no held-out singers, no model); an error (the teacher could not be
+    fetched) is the caller's to say."""
+    import torch
+
+    from helix_lm.music.conversion import load_converter
+    from helix_lm.music.listen import Judge, hear
+
+    suites = [("held-out singers", "head_to_head", "blind", listening_pairs(root, args.sample_rate,
+                                                                            most_pairs=most_pairs))]  # fmt: skip
+    if getattr(args, "soulx_eval", False):
+        try:
+            suites.append(("SoulX-Singer-Eval", "head_to_head_soulx_eval", "blind_soulx_eval",
+                           soulx_eval_pairs(root, args.sample_rate)))  # fmt: skip
+        except Exception as error:
+            log(f"[head-to-head] SoulX-Singer-Eval not fetched ({type(error).__name__}: {error_text(error)[:120]}); "
+                "the held-out singers only")  # fmt: skip
+    suites = [suite for suite in suites if suite[3]]
+    if not suites:
+        log("[head-to-head] not run: fewer than two held-out singers with two clips each")
+        return {}
+    converter = load_converter(root, args.size, device)
+    if converter.model is None:
+        log("[head-to-head] not run: no model to compare")
+        return {}
+    converter.candidates = 1  # one draw each, as the published converter makes
+    judge = None if os.environ.get("HELIX_LISTEN_JUDGE") == "encoder" else Judge.speaker_verification(device)
+    if judge is None:
+        judge = Judge.from_encoder(converter.codec, converter.speaker_encoder)
+    codec = converter.codec
+    made = {name: ([], []) for name, *_ in suites}
+    ours = {name: hear(converter, pairs, args.sample_rate, judge, keep=made[name][0]) for name, _, _, pairs in suites}
+    converter = None
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+    teacher = _TeacherConverter(new_teacher(device), codec)
+    theirs = {name: hear(teacher, pairs, args.sample_rate, judge, keep=made[name][1]) for name, _, _, pairs in suites}
+    teacher = None
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+    results = {}
+    for name, file, folder, pairs in suites:
+        results[name] = heard_side_by_side(args, root, name, file, folder, pairs, ours[name], theirs[name],
+                                           *made[name], judge.name)  # fmt: skip
+    return results
+
+
+def heard_side_by_side(args, root: Path, name: str, file: str, folder: str, pairs: list, ours, theirs, ours_made: list,
+                       theirs_made: list, judge: str) -> dict:  # fmt: skip
+    """One set of singers of :func:`head_to_head`: the numbers to ``eval/<file>.json``, the blind listen to
+    ``eval/<folder>``, and both said."""
+    import random
+
+    from helix_lm.audio.data import write_wave
+
+    groups = sorted({pair.group for pair in pairs if pair.group})
+
+    def means(heard) -> dict:
+        return {k: v for k, v in vars(heard).items() if k != "rows"} | {"margin": heard.margin,
+                                                                          "pairs": len(heard.rows)}  # fmt: skip
+
+    def summed(heard) -> dict:
+        parts = {group: heard.of(group) for group in groups}
+        return means(heard) | {group: means(part) for group, part in parts.items() if part.rows}
+
+    result = {"singers": name, "judge": judge, "pairs": [p.name for p in pairs], "tristream": summed(ours),
+              "soulx_singer_svc": summed(theirs),
+              "rows": {"tristream": ours.rows, "soulx_singer_svc": theirs.rows}}  # fmt: skip
+    write_json(root / "eval" / f"{file}.json", result, indent=1)
+    blind = root / "eval" / folder
+    shutil.rmtree(blind, ignore_errors=True)
+    blind.mkdir(parents=True, exist_ok=True)
+    draw, key = random.SystemRandom(), {}
+    for i, (pair, a, b) in enumerate(zip(pairs, ours_made, theirs_made, strict=True), start=1):
+        first = draw.random() < 0.5  # which side TriStream is on: drawn for each pair, kept only in the key
+        key[f"{i:02d}"] = {"A": "tristream" if first else "soulx-singer-svc",
+                           "B": "soulx-singer-svc" if first else "tristream", "pair": pair.name, "group": pair.group}
+        write_wave(blind / f"{i:02d}_take.wav", pair.source, args.sample_rate)
+        write_wave(blind / f"{i:02d}_voice.wav", pair.reference, args.sample_rate)
+        write_wave(blind / f"{i:02d}_A.wav", a if first else b, args.sample_rate)
+        write_wave(blind / f"{i:02d}_B.wav", b if first else a, args.sample_rate)
+    write_json(blind / "key.json", key, indent=1)
+    (blind / "README.txt").write_text(
+        "Each number is one conversion: NN_take.wav was sung in the voice of NN_voice.wav by two converters, and\n"
+        "NN_A.wav and NN_B.wav are their results, in an order drawn for each number. For each, say which keeps the\n"
+        "take better and which sounds more like the voice, then open key.json to see which converter was which.\n")
+    for side, heard in (("TriStream", ours), ("SoulX-Singer-SVC", theirs)):
+        log(f"[head-to-head] {side} on {len(pairs)} conversions between {name}: {heard.said()}")
+        for group in groups:
+            part = heard.of(group)
+            if part.rows:
+                log(f"[head-to-head]   into a {group} voice ({len(part.rows)}): {part.said()}")
+    log(f"[head-to-head] eval/{file}.json; the {len(pairs)} pairs for a blind listen in eval/{folder}")
+    return result
 
 
 # ------------------------------------------------------------------------------------------- eval --
@@ -6311,6 +6553,24 @@ def stage_eval(args) -> None:
             f"{row['own_passed']:.0%}, {pitch} with {row['own_f0_gross']:.1%} of frames far off and "
             f"{row['own_f0_missing']:.0%} without the pitch asked for, onsets kept {row['own_onsets']:.2f}; the "
             f"take handed back on {row['handed_back']:.0%}")  # fmt: skip
+    # this model against a published converter on singers neither was taught (2.9.6); never stops the run
+    model = speaker_encoder = None  # what comes next loads its own
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+    if getattr(args, "every_lesson", False) or getattr(args, "no_head_to_head", False):
+        pass  # the rehearsal: made-up voices against a real converter say nothing, and its 3 GB stay unfetched
+    elif session().left_hours() < 1.0:
+        log("[head-to-head] not run: under an hour of this session is left; it runs at the next start")
+    elif time.monotonic() - began > hours * 3600 - 900:
+        log(f"[head-to-head] not run: under a quarter of an hour of the {hours:g} h for the evaluation is left")
+    else:
+        try:
+            head_to_head(args, root, device)
+        except Exception as error:
+            log(f"[head-to-head] not run to its end ({type(error).__name__}: {error_text(error)[:160]})")
+        if device.type == "cuda":
+            with contextlib.suppress(Exception):
+                torch.cuda.empty_cache()
     # the benchmark suite against the baselines, the change from the last run, results to the Hub; never stops
     # the run (a benchmark that cannot run is said, and the model is still pushed)
     whole = True
@@ -6639,6 +6899,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--eval-clips", type=int, default=50)
     parser.add_argument("--no-bench", action="store_true", help="eval: leave the benchmark suite out")
+    parser.add_argument("--no-head-to-head", action="store_true",
+                        help="eval: leave out the comparison with SoulX-Singer-SVC on held-out singers")  # fmt: skip
+    parser.add_argument("--soulx-eval", action="store_true",
+                        help="eval: also compare on the 50 singers of SoulX-Singer-Eval (CC BY-NC 4.0: for "
+                             "non-commercial use; about 60 MB fetched, listened to only, never pushed)")  # fmt: skip
     parser.add_argument("--eval-hours", type=float, default=1.0,
                         help="eval: the most hours the evaluation and the benchmark take together")  # fmt: skip
     parser.add_argument("--song", default="")
