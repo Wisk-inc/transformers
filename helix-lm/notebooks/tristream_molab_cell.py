@@ -1,7 +1,7 @@
 # TriStream-V2-SVS: one cell, plain Python. Runs in Jupyter, in molab, or as "python tristream_molab_cell.py" on
 # a rented GPU (written for one B300 with 24 CPU cores). Paste your Hugging Face token below and run it.
 #
-# What it does, in order: stops any earlier run, installs helix-lm 2.9.5, pulls the latest checkpoints from the
+# What it does, in order: stops any earlier run, installs helix-lm 2.9.6, pulls the latest checkpoints from the
 # private repo, then checks the machine before anything long starts: the disk has room, the GPU does the work (a
 # bf16 step, the trunk's attention, the transforms, the production lessons, the glitch repair), the pretrained
 # parts are fetched and run, the token reads the speech data and writes to the repo (a large file too), the
