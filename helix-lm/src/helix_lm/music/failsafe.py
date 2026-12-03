@@ -159,11 +159,19 @@ def synthesize_with_gates(
     mask: torch.Tensor | None = None,
     seed: int = 0,
     log=None,
+    shape_frames=None,
+    tries: int = 1,
+    judge=None,
 ) -> tuple[torch.Tensor, FailsafeReport]:
     """
     ``batch``: one TriStream record (batch size 1); ``f0_hz (T,)`` the control curve at the frame rate;
     ``f0_fine (T * subframes,)`` optional; ``reference_wave`` the voice to match; ``source_wave`` the original
     vocal (conversion) for the consonant and air checks and the transplant. Returns ``(wave (N,), report)``.
+
+    2.9.4: ``shape_frames(frames) -> frames`` is done to every sampled set of frames before it is heard (the
+    converter's :func:`helix_lm.music.postfilter.calm_warble`). ``tries`` draws are made in the first round and
+    the one heard nearest the voice asked for (by ``judge``, a :class:`helix_lm.music.listen.Judge`, else by the
+    speaker encoder), with the fewest pitch errors, goes on through the gates.
     """
     gates = gates or Gates()
     report = FailsafeReport()
@@ -228,13 +236,36 @@ def synthesize_with_gates(
         rep["ok"] = not rep["failed"]
         return rep
 
+    def heard_score(w: torch.Tensor) -> float:
+        """How a try sounds for the pick among the first round's draws: its voice, less its pitch errors."""
+        score = 0.0
+        if reference_wave is not None:
+            try:
+                if judge is not None:
+                    score += judge.similarity(w.detach().float().cpu(), reference_wave.float().cpu(), sample_rate)
+                elif speaker_encoder is not None:
+                    score += voice_similarity(codec, speaker_encoder, w, reference_wave.to(device))
+            except Exception:  # a judge that cannot be run picks nothing
+                pass
+        pitch = pitch_errors(w, f0_hz, sample_rate, gates.frame_rate)
+        return score - 2.0 * pitch["gross"] - pitch["missing"]
+
     for round_index in range(gates.max_rounds):
-        g = torch.Generator(device="cpu").manual_seed(seed + round_index)
         this_batch = batch if frames is None else dict(batch, frames=frames)
         this_mask = full if repair is None else repair
-        frames = model.sample(this_batch, steps=steps, mask=this_mask, guidance=guidance, generator=g,
-                              temperature=gates.temperature, finish_at=gates.finish_at)  # fmt: skip
-        wave = render(frames)
+        best = None
+        for k in range(max(1, tries) if round_index == 0 and repair is None else 1):
+            g = torch.Generator(device="cpu").manual_seed(seed + round_index + 1000 * k)
+            drawn = model.sample(this_batch, steps=steps, mask=this_mask, guidance=guidance, generator=g,
+                                 temperature=gates.temperature, finish_at=gates.finish_at)  # fmt: skip
+            heard_frames = shape_frames(drawn) if shape_frames is not None else drawn
+            heard_wave = render(heard_frames)
+            score = heard_score(heard_wave) if tries > 1 and round_index == 0 else 0.0
+            if best is None or score > best[0]:
+                best = (score, drawn, heard_wave)
+        _, frames, wave = best
+        if tries > 1 and round_index == 0 and repair is None:
+            report.applied.append(f"the best of {tries} tries")
         rep = listen(wave)
         entry = {
             "round": round_index,

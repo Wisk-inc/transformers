@@ -5,6 +5,7 @@ and flow times for the next run that cover the end of the path."""
 
 import math
 
+import pytest
 import torch
 
 from helix_lm.music.inputs import steady_melody
@@ -150,8 +151,128 @@ def test_the_end_of_training_listens_to_both_weights_and_keeps_the_better_voice(
         molab.pick_by_listening(molab.argparse.Namespace(size="ts-tiny", sample_rate=sr), root,
                                 molab.load_codec(root, torch.device("cpu")), torch.device("cpu"))  # fmt: skip
     heard = [line for line in said if line.startswith("train: listened to")]
-    assert len(heard) == 2 and "best.pt" in heard[0] and "the last averaged weights" in heard[1], "\n".join(said)
+    # both weights on the default sampler, then the weights kept on each other sampler of the list
+    assert len(heard) == 1 + len(molab.SAMPLERS), "\n".join(said)
+    assert "best.pt (step" in heard[0] and "the last averaged weights" in heard[1], "\n".join(said)
+    assert all("best.pt (temperature" in line for line in heard[2:]), "\n".join(said)
     verdict = json.loads((root / "eval" / "pick.json").read_text())
     assert verdict["kept"] in ("best", "last") and "margin" in verdict["best"] and "margin" in verdict["last"]
+    assert verdict["sampler"] in [dict(x) for x in molab.SAMPLERS]
+    assert all(key in verdict["best"] for key in ("top_movement", "warble", "liveliness"))  # how alive, too
+    kept = torch.load(run / "best.pt", map_location="cpu")
     if verdict["kept"] == "last":  # then best.pt holds the last averaged weights, and says how it was picked
-        assert torch.load(run / "best.pt", map_location="cpu")["picked"] == "listening"
+        assert kept["picked"] == "listening"
+    # the sampler heard best is the converter's (the default one is never written)
+    assert kept.get("sampler", dict(molab.SAMPLERS[0])) == verdict["sampler"]
+
+
+def test_the_converter_sings_with_the_sampler_saved_with_its_weights():
+    import helix_lm.scripts.tristream_molab as molab
+    from helix_lm.audio import MelCodec
+    from helix_lm.music.conversion import converter_from_state
+    from helix_lm.music.inputs import band_temperature
+    from helix_lm.music.tristream import SAMPLE_FINISH_AT, SAMPLE_TEMPERATURE, SAMPLE_TEMPERATURE_TOP
+
+    assert molab.SAMPLERS[0] == {"temperature": SAMPLE_TEMPERATURE, "top": SAMPLE_TEMPERATURE_TOP,
+                                 "finish_at": SAMPLE_FINISH_AT}  # fmt: skip
+    codec = MelCodec.tiny(64)
+    cfg = TriStreamConfig.named("ts-tiny", frame_dim=codec.config.dim, semantic_codebook=64)
+    model = TriStreamForSinging(cfg)
+    from helix_lm.audio import SpeakerEncoder
+
+    speaker = SpeakerEncoder(frame_dim=codec.config.dim, embedding_dim=cfg.speaker_dim)
+    state = {"model": model.state_dict(), "speaker": speaker.state_dict(), "config": vars(cfg)}
+    plain = converter_from_state(state, codec, "cpu")
+    # the low bands start at SAMPLE_TEMPERATURE, the top band at SAMPLE_TEMPERATURE_TOP
+    low = band_temperature(codec, SAMPLE_TEMPERATURE, SAMPLE_TEMPERATURE_TOP)
+    assert torch.allclose(plain.temperature, low) and plain.finish_at == SAMPLE_FINISH_AT
+    assert float(low[0]) == SAMPLE_TEMPERATURE and float(low[-1]) == pytest.approx(SAMPLE_TEMPERATURE_TOP)
+    assert plain.calm is True and plain.steady is True and plain.hide_voice is True
+    picked = converter_from_state({**state, "sampler": {"temperature": 0.8, "top": 0.8, "finish_at": 1.0}}, codec,
+                                  "cpu")  # fmt: skip
+    assert (picked.temperature, picked.finish_at) == (0.8, 1.0)  # the same start throughout: a plain number
+    older = converter_from_state({**state, "sampler": {"temperature": 0.7, "finish_at": 0.9}}, codec, "cpu")
+    assert (older.temperature, older.finish_at) == (0.7, 0.9)  # a sampler saved without a top band's start
+
+
+# ------------------------------------------------------------------------------------- how alive the tone is --
+def lively_voice(seconds=3.0, sr=24000, bursts=True, wavy=False, seed=0):
+    """A sung tone with breaths and consonant-like noise in the top band: in bursts that come and go (as a singer's
+    do), or spread evenly at the same mean power (as a cold sampler leaves them); ``wavy`` makes the upper
+    harmonics swell and fade six times a second."""
+    g = torch.Generator().manual_seed(seed)
+    t = torch.arange(int(seconds * sr)) / sr
+    phase = 2 * torch.pi * torch.cumsum(220 * (1 + 0.01 * torch.sin(2 * torch.pi * 5.5 * t)), 0) / sr
+    swell = (1 + 0.6 * torch.sin(2 * torch.pi * 6 * t)) if wavy else torch.ones_like(t)
+    tone = sum(torch.sin(k * phase) / k * (swell if k > 4 else 1) for k in range(1, 13))
+    hiss = torch.randn(t.shape, generator=g)
+    hiss = hiss - torch.nn.functional.avg_pool1d(hiss[None, None], 5, 1, 2, count_include_pad=False)[0, 0]  # top only
+    gate = ((t * 3.3) % 1.0 < 0.2).float() if bursts else torch.full_like(t, 0.2)
+    return 0.3 * tone + 0.25 * hiss * gate.sqrt() / 0.2**0.5 * 0.45
+
+
+def test_a_flat_top_band_and_a_warbling_envelope_are_both_read_against_the_real_singer():
+    from helix_lm.bench.metrics.liveliness import liveliness_metrics, tone_movement, warble
+
+    sr = 24000
+    real, flat = lively_voice(), lively_voice(bursts=False)
+    steady, wavy = lively_voice(bursts=False), lively_voice(bursts=False, wavy=True)
+    assert tone_movement(flat, sr)["top"] < 0.8 * tone_movement(real, sr)["top"]
+    same = liveliness_metrics(real, real, sr)
+    assert abs(same["top_movement_ratio"] - 1) < 1e-6 and abs(same["warble_ratio"] - 1) < 1e-6
+    assert same["liveliness_error"] < 1e-6
+    assert liveliness_metrics(flat, real, sr)["top_movement_ratio"] < 0.8  # flat reads below 1
+    assert warble(wavy, sr) > 1.2 * warble(steady, sr)
+    assert liveliness_metrics(wavy, steady, sr)["warble_ratio"] > 1.2  # wavy reads above 1
+    # silence cannot be read: not a number, never a perfect 0
+    assert math.isnan(liveliness_metrics(torch.zeros(sr), real, sr)["liveliness_error"])
+
+
+def test_a_new_pick_that_sounds_flatter_is_not_a_better_one():
+    from helix_lm.music.listen import Heard, better
+
+    old = Heard(0.80, 0.70, 15.0, 0.05, [], 0.95, 1.05, 0.10)
+    voice_better = Heard(0.86, 0.70, 15.0, 0.05, [], 0.95, 1.05, 0.10)
+    assert better(voice_better, old)
+    flatter = Heard(0.86, 0.70, 15.0, 0.05, [], 0.70, 1.05, 0.40)
+    assert not better(flatter, old)
+    unknown = Heard(0.86, 0.70, 15.0, 0.05, [], math.nan, math.nan, math.nan)  # not measured: no guard
+    assert better(unknown, old)
+
+
+# ------------------------------------------------------------------------------------- the low voice's bands --
+def test_the_low_bands_of_a_low_voice_count_more_and_the_loss_keeps_its_scale():
+    from helix_lm.music.tristream import low_voice_weighted
+
+    f0 = torch.tensor([[100.0, 200.0, 400.0, 0.0]])
+    source = source_features(f0, torch.ones(1, 4))
+    error = torch.ones(1, 4, 10)
+    out = low_voice_weighted(error, source, bands=3, weight=3.0)
+    # 100 Hz: three bands at 3; 200 Hz: at 1 + 2 * 2/3; 400 Hz and unvoiced: plain; all over the mean weight 1.25
+    assert torch.allclose(out, torch.tensor([[1.28, 1.12, 0.8, 0.8]]), atol=1e-4), out
+    assert torch.equal(low_voice_weighted(error, source, bands=0, weight=3.0), error.mean(-1))
+    assert torch.equal(low_voice_weighted(error, source, bands=3, weight=1.0), error.mean(-1))
+    # the weighted loss trains
+    cfg = TriStreamConfig.named("ts-tiny", low_bands=8, low_band_weight=2.0)
+    torch.manual_seed(0)
+    model = TriStreamForSinging(cfg).train()
+    batch = tiny_batch(cfg, b=2)
+    batch["source"] = source_features(torch.full((2, 24), 120.0), torch.rand(2, 24))
+    losses = model({**batch, "target_frames": batch["frames"], "mask_all": True})
+    assert torch.isfinite(losses["total"])
+    losses["total"].backward()
+
+
+def test_the_low_bands_are_counted_on_the_pretrained_backends_mel_and_never_on_a_learned_codec():
+    import helix_lm.scripts.tristream_molab as molab
+    from helix_lm.audio import MelCodec
+
+    codec = MelCodec.tiny(64)
+    n = molab.low_bands_of(codec)
+    assert 0 < n < codec.config.dim
+    assert molab.low_bands_of(codec, below_hz=100000.0) == codec.config.dim
+
+    class Learned:
+        backend = "own"
+
+    assert molab.low_bands_of(Learned()) == 0

@@ -1997,3 +1997,91 @@ the next run is for them.
   sound and the notes; the last weights become best.pt when their voice margin is 0.02 better and they sound no
   worse (`eval/pick.json`). The flow score that keeps best.pt measures a singer sung back in their own voice,
   and a run that learned voices better would otherwise have handed on its old best.pt.
+
+### 22.4 Flat, and wavy: what the first listening missed
+
+Heard next to the real singer, the 2.9.4 conversions sounded flat: clean, and lifeless. Nothing measured that.
+Clarity, notes, pitch and voice all said better, and the colder sampler that made them better had taken the life
+out of the top band. Two measures now hear it (`bench/metrics/liveliness.py`), each a ratio to the take the
+conversion was made from, since a conversion keeps that performance:
+
+* **tone movement**: how much the top band (4 kHz and up: the breaths, the s and the t, the air) moves over the
+  voiced frames (its global variance, the measure of over-smoothed speech since Toda et al. 2007). Below 1 is flat;
+* **warble**: how much the vowels' envelope (below 4 kHz, smoothed across bands so the harmonics moving with the
+  melody are not counted) moves at 2 to 13 Hz. Above 1 is wavy: the "rowww rows" a listener described.
+
+On conversions between held-out VocalSet singers (the first two rows: the four of 22.2; the others: eight, four
+of them into a male voice, every variant on the same noise):
+
+| | tone movement | warble |
+|---|---|---|
+| 2.9.3 as it converted (temperature 1) | x1.05 | x1.29 |
+| temperature 0.6 | x0.90 | x1.21 |
+| 0.6, ended from 0.7, steadied, hidden (2.9.4 first) | x0.91 | x1.25 |
+| 0.6 in the notes, 1.0 in the top band | x1.07 | x1.29 |
+| 0.5 in the notes, 0.9 in the top band | x1.02 | x1.27 |
+| 0.6, the vowels' wavering calmed (`calm_warble`) | x0.90 | x1.13 |
+| **2.9.4: 0.5 in the notes, 0.9 in the top band, calmed** | **x1.02** | **x1.14** |
+
+Against the first 2.9.4 conversions on the same eight, the last row also has 15.1 dB of clarity (14.9), 6.3% of the
+notes lost (7.2%; into a male voice 12.6%, from 14.2%), the words at 0.748 (0.743) and the voice where it was
+(0.799 from the singer asked for, 0.733 from the singer heard).
+
+The colder start flattened the top band and took a little of the warble off; no sampler took the warble off.
+None of the knobs left it: the 2 to 13 Hz wavering is in the model's frames, 1.2 to 1.4 times the take's, and the
+trunk's blocks are not the cause (the modulation at their rate, 2.93 Hz, and the jump at their edges are the
+take's own).
+
+* `inputs.band_temperature`, `SAMPLE_TEMPERATURE = 0.5`, `SAMPLE_TEMPERATURE_TOP = 0.9`: the notes' bands start at
+  0.5 of the noise, the top band at 0.9, rising from 1.5 kHz to 4 kHz. Against one start of 0.6 for every band,
+  on the eight conversions: tone movement x1.02 (x0.91), clarity 15.0 dB (14.9), notes lost 6.6% (7.2%), the
+  voice's margin over the singer heard 0.080 (0.065), the words as they were (0.744 and 0.743);
+* `postfilter.calm_warble`, `Converter.calm` (on by default): the vowels' envelope is followed in time and what
+  moves at 2 to 13 Hz is scaled down to the take's own, term by term, never up (an exact split in frequency, the
+  curves mirrored at their ends). What moves slower (the vowel, a crescendo) and faster (onsets), the harmonics and
+  the top band are kept. On the eight conversions: warble x1.25 to x1.13, notes lost 7.2% to 6.4%, clarity 14.9
+  to 15.0 dB, the words 0.743 to 0.746, the voice as it was (0.801 and 0.799);
+* the pick by listening keeps no weights or sampler that sounds flatter or wavier than what it replaces (a guard
+  of 0.1 on the two ratios' distance from 1), and the benchmark reports `liveliness_error`.
+
+### 22.5 The low voice
+
+Into a male voice the conversions stay breathy: 9 dB of clarity where real male singing has 15 to 17, and 13% to
+14% of the notes lost. The vocoder is not why: a real male take through it keeps 16.9 of its 17.5 dB. The frames
+are. A note's harmonics sit about three mel bands apart below 1 kHz in a low voice (nine in a high one), and their
+comb is what the vocoder hears a note in. Fitted against a flat harmonic series on the melody asked for, real
+singers' frames hold 0.50 to 0.66 of its depth, the conversions into a female voice 0.63 to 0.69, and those into
+a male voice 0.37 to 0.46. Deepening the comb after the model, at the pitch asked for, gave 0.2 to 0.4 dB: the
+vocoder does not hear a comb painted on. It has to be learned.
+
+* `--low-band-weight 2` (the default): in the flow's loss, the bands below 1.5 kHz of a voiced frame sung below
+  300 Hz count up to twice (fully from 150 Hz down). Each band's loss is still a squared error, so the frames the
+  model should make do not move, only where its effort goes;
+* with uniform flow times (22.3) the end of the path, where the fine structure of the frames is finished, is
+  taught as often as its middle;
+* the pick by listening also chooses the sampler (`SAMPLERS`): a model taught the whole path may sing better
+  finishing it. The one heard best is saved with best.pt (`"sampler"`) and the converter uses it.
+
+### 22.6 Controls for the person converting
+
+`music/style.py`'s `VoiceStyle`, `swap_voice(style=)`, the swap command's flags and `notebooks/
+tristream_convert_cell.py`. Every control changes what the model is given or how its sound is drawn; nothing is
+painted on afterwards, and the defaults change nothing:
+
+| control | range | what it moves |
+|---|---|---|
+| `strength` | 0 to 2 | the guidance on the voice (and the fail-safe loop's) |
+| `depth` | -1 to 1 | the voice sample heard bigger or smaller, within the +-20% training moved voices |
+| `breath` | 0 to 1 | how much of the new voice's breath and grit replaces the singer's |
+| `liveliness` | 0 to 1 | the sampler, around the one the model sounds best with |
+| `vibrato` | 0 to 2 | the vibrato's depth in the melody the model sings |
+| `tune` | 0 to 1 | pitch correction of that melody (`tune_speed_ms` how fast) |
+| `steady` | on, off | the tracker's jitter off held notes |
+
+The model's ten slider inputs (breathiness, power, warmth and the rest) are not offered: training never gave it
+any, so they move nothing it learned.
+
+Two things the song swap did not do until now: the fail-safe loop it goes through kept its own sampler (best.pt's
+sampler and the style now reach it), and it made one try, where a direct conversion made three (the first round
+now makes `candidates` tries, and keeps the one heard nearest the voice by speaker verification, with the fewest
+pitch errors).

@@ -40,6 +40,8 @@ _ROWS = [
     ("shimmer_error", "share", "lower", "period-to-period amplitude shimmer difference"),
     ("formant_error_hz", "Hz", "lower", "F1 and F2 error"),
     ("tilt_error_db", "dB/oct", "lower", "spectral tilt difference"),
+    ("liveliness_error", "", "lower", "the top band's movement and the envelope's warble against the source "
+     "take's (|log ratio| summed; flat or wavy reads high)"),
     ("speaker_similarity", "", "higher", "voice similarity: embedding cosine, or the envelope print (1 = same)"),
     ("fad", "", "lower", "Frechet distance between embedding distributions"),
     ("quality_proxy", "", "higher", "signal-based quality proxy (not a listening test)"),

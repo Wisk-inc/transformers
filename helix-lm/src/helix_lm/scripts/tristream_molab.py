@@ -4956,6 +4956,9 @@ def stage_train(args) -> None:
         # 2.9.4 logit-normal, which put 1.4% of them past 0.9: the model never learned the end of the path, and
         # its frames kept noise that sounded breathy and wavering, worst on low notes
         time_sampling=getattr(args, "flow_times", "logit_normal"),
+        # and how the flow loss weighs a low voice's low bands (2.9.4; training only, like the above)
+        low_bands=low_bands_of(codec) if getattr(args, "low_band_weight", 1.0) != 1.0 else 0,
+        low_band_weight=float(getattr(args, "low_band_weight", 1.0)),
         **recipe,
     )
     model = TriStreamForSinging(config).to(device)
@@ -5859,6 +5862,14 @@ def stage_train(args) -> None:
     push_patiently(args, "train done")
 
 
+def low_bands_of(codec, below_hz: float = 1500.0) -> int:
+    """How many of the codec's frame bands lie below ``below_hz`` (:func:`helix_lm.music.inputs.bands_below`): 0
+    for the codec of this package, whose frames are not bands of a spectrum."""
+    from helix_lm.music.inputs import bands_below
+
+    return bands_below(codec, below_hz)
+
+
 def listening_pairs(root: Path, sample_rate: int, most: int = 6, seconds: float = 10.0) -> list:
     """Conversions to listen to: a sung clip of each singer the model is never taught, sung in the voice of the
     next such singer (shown one of that singer's clips, and heard against another). Empty when there are fewer
@@ -5890,15 +5901,25 @@ def listening_pairs(root: Path, sample_rate: int, most: int = 6, seconds: float 
     return pairs
 
 
+#: the sampler settings the end of training listens to on the weights it keeps (2.9.4), the first the default
+#: (``temperature`` the low bands' start, ``top`` the top band's: inputs.band_temperature). The colder start and
+#: the early finish were measured on a model taught little of the end of the flow's path (logit-normal flow
+#: times); one taught all of it may sing better finishing the path, and warmer
+SAMPLERS = ({"temperature": 0.5, "top": 0.9, "finish_at": 0.7}, {"temperature": 0.5, "top": 0.9, "finish_at": 1.0},
+            {"temperature": 0.7, "top": 0.95, "finish_at": 1.0})  # fmt: skip
+
+
 def pick_by_listening(args, root: Path, codec, device) -> None:
     """The end of training: best.pt (the averaged weights that scored best on the flow) and the averaged weights
     the stage ended with each convert singers the model was never taught into the voices of other such singers,
-    and are heard for the voice, the sound and the notes (:mod:`helix_lm.music.listen`). The ended-with weights
-    become best.pt when they take on the voice asked for clearly better and sound no worse.
+    and are heard for the voice, the sound, the notes and how alive the tone is (:mod:`helix_lm.music.listen`).
+    The ended-with weights become best.pt when they take on the voice asked for clearly better and sound no
+    worse. Then the weights kept are heard with each of :data:`SAMPLERS`, and a sampler that is better by the same
+    rule is saved with them (the converter reads it).
 
     The flow score measures how well a singer is sung back in their own voice, and not whether a new voice is
     taken on: until 2.9.4 a run whose later weights took on voices better than best.pt's handed on best.pt.
-    Never stops the stage: a pick that cannot be made is said, and best.pt stays."""
+    Never stops the stage: a pick that cannot be made is said, and best.pt stays as it is."""
     import torch
 
     from helix_lm.music.conversion import converter_from_state
@@ -5907,54 +5928,87 @@ def pick_by_listening(args, root: Path, codec, device) -> None:
     run = root / "runs" / args.size
     best_file, latest_file = run / "best.pt", run / "latest.pt"
     try:
-        if not best_file.exists() or not latest_file.exists():
+        if not best_file.exists():
             return
-        if checkpoint_meta(best_file).get("step", 0) >= checkpoint_meta(latest_file).get("step", 0):
-            return  # best.pt is the weights the stage ended with
         pairs = listening_pairs(root, args.sample_rate)
         if not pairs:
             log("train: no pick by listening (fewer than two held-out singers with two clips each)")
             return
         judge = None if os.environ.get("HELIX_LISTEN_JUDGE") == "encoder" else Judge.speaker_verification(device)
-        heard = {}
-        for name, path in (("best.pt", best_file), ("the last averaged weights", latest_file)):
+
+        def listen(name: str, path: Path, sampler: dict | None = None):
+            """(what was heard, the state) of the averaged weights in ``path``, or (None, None)."""
+            nonlocal judge
             state = load_checkpoint(path, device, name)
             if state is None or not (state.get("ema_model") or state.get("averaged")):
                 log(f"train: no pick by listening ({name} holds no averaged weights)")
-                return
+                return None, None
             converter = converter_from_state(state, codec, device)
-            if judge is None:  # one encoder for both: the first candidate's
+            converter.candidates = 1  # one draw each, on the same noise for every candidate (hear seeds it)
+            # the default sampler unless one is asked for: never the one an earlier pick saved with the weights
+            from helix_lm.music.inputs import band_temperature
+
+            asked = sampler or SAMPLERS[0]
+            converter.temperature = band_temperature(codec, asked["temperature"], asked["top"])
+            converter.finish_at = asked["finish_at"]
+            if judge is None:  # one encoder for every candidate: the first one's
                 judge = Judge.from_encoder(codec, converter.speaker_encoder)
-            heard[name] = hear(converter, pairs, args.sample_rate, judge)
-            log(f"train: listened to {name} (step {state.get('step', '?')}) on {len(pairs)} conversions between "
-                f"held-out singers: {heard[name].said()}")  # fmt: skip
-            if name != "best.pt":
-                ended = state
-            converter = state = None
+            heard = hear(converter, pairs, args.sample_rate, judge)
+            converter = None
             if device.type == "cuda":
                 torch.cuda.empty_cache()
-        old, new = heard["best.pt"], heard["the last averaged weights"]
-        verdict = {"judge": judge.name, "best": vars(old) | {"margin": old.margin},
-                   "last": vars(new) | {"margin": new.margin}}  # fmt: skip
-        if better(new, old):
-            save_checkpoint(
-                {
-                    "model": ended["ema_model"], "speaker": ended["ema_speaker"],
-                    **({"reader": ended["ema_reader"]} if ended.get("ema_reader") else {}),
-                    "averaged": True, "step": ended["step"], "config": ended["config"],
-                    "hours": ended.get("hours", 0.0), "picked": "listening",
-                    **({"units_id": ended["units_id"]} if ended.get("units_id") else {}), "recipe": 4,
-                },
-                best_file,
-                backup=False,
-            )  # fmt: skip
-            verdict["kept"] = "last"
-            log(f"train: the last averaged weights take on the voice asked for better (margin {new.margin:+.3f} "
-                f"against {old.margin:+.3f}) and sound no worse: they are best.pt now")  # fmt: skip
-        else:
-            verdict["kept"] = "best"
-            log("train: best.pt stays (the last averaged weights do not take on the voice asked for clearly "
-                "better, or sound worse)")  # fmt: skip
+            how = "" if sampler is None else (f" (temperature {sampler['temperature']:g}, top {sampler['top']:g}, "
+                                              f"finish {sampler['finish_at']:g})")  # fmt: skip
+            log(f"train: listened to {name}{how} (step {state.get('step', '?')}) on {len(pairs)} conversions between "
+                f"held-out singers: {heard.said()}")  # fmt: skip
+            return heard, state
+
+        verdict: dict = {}
+        now, state = listen("best.pt", best_file)
+        if now is None:
+            return
+        saved_sampler, state = state.get("sampler"), None  # the weights are not held on the card from here
+        verdict["best"] = vars(now) | {"margin": now.margin}
+        verdict["kept"] = "best"
+        if latest_file.exists() and checkpoint_meta(best_file).get("step", 0) < checkpoint_meta(latest_file).get(
+            "step", 0
+        ):
+            last, ended = listen("the last averaged weights", latest_file)
+            if last is not None:
+                verdict["last"] = vars(last) | {"margin": last.margin}
+                if better(last, now):
+                    save_checkpoint({
+                        "model": ended["ema_model"], "speaker": ended["ema_speaker"],
+                        **({"reader": ended["ema_reader"]} if ended.get("ema_reader") else {}),
+                        "averaged": True, "step": ended["step"], "config": ended["config"],
+                        "hours": ended.get("hours", 0.0), "picked": "listening",
+                        **({"units_id": ended["units_id"]} if ended.get("units_id") else {}), "recipe": 4,
+                    }, best_file, backup=False)  # fmt: skip
+                    saved_sampler = None
+                    verdict["kept"] = "last"
+                    log(f"train: the last averaged weights take on the voice asked for better (margin "
+                        f"{last.margin:+.3f} against {now.margin:+.3f}) and sound no worse: they are best.pt "
+                        "now")  # fmt: skip
+                    now = last
+                else:
+                    log("train: best.pt stays (the last averaged weights do not take on the voice asked for "
+                        "clearly better, or sound worse)")  # fmt: skip
+            ended = last = None
+        # the sampler for the weights kept: the first of SAMPLERS is what the converter does without one
+        kept_sampler = dict(SAMPLERS[0])
+        for sampler in SAMPLERS[1:]:
+            heard, _ = listen("best.pt", best_file, sampler)
+            if heard is not None and better(heard, now):
+                kept_sampler, now = dict(sampler), heard
+        verdict["sampler"] = kept_sampler
+        if kept_sampler != SAMPLERS[0] or saved_sampler not in (None, kept_sampler):
+            state = load_checkpoint(best_file, torch.device("cpu"), "best.pt")
+            if state is not None:
+                save_checkpoint({**state, "sampler": kept_sampler}, best_file, backup=False)
+                log(f"train: best.pt sings with temperature {kept_sampler['temperature']:g} ({kept_sampler['top']:g} "
+                    f"in the top band) and finishes the flow at {kept_sampler['finish_at']:g} (saved with it: the "
+                    "converter reads it)")  # fmt: skip
+            state = None
         write_json(root / "eval" / "pick.json", verdict)
     except Exception as error:
         if getattr(args, "every_lesson", False):  # the rehearsal shows it
@@ -6315,13 +6369,29 @@ def stage_swap(args) -> None:
     if not (math.isfinite(key) and abs(key) <= 48 if isinstance(key, float) else key in ("octave", "free", "none")):
         log(f"!! swap: --key {args.key!r} is not octave, free, none or a number of semitones from -48 to 48")
         return
+    from helix_lm.music.style import VoiceStyle
+
+    # an older caller's arguments carry none of the voice's controls: each is then its default (no change)
+    controls = ("strength", "depth", "breath", "liveliness", "vibrato", "tune", "tune_speed_ms")
+    asked = {name: getattr(args, name) for name in controls if getattr(args, name, None) is not None}
+    style = VoiceStyle(**asked, steady=not getattr(args, "no_steady", False))
+    tries = int(getattr(args, "tries", 3))
+    try:
+        style.checked()
+    except ValueError as error:
+        log(f"!! swap: {error}")
+        return
     root = Path(args.root)
     if not (root / "codec" / "codec.pt").exists() or model_file(root, args.size) is None:
         log(f"!! swap: no trained model in {root} (codec/codec.pt and runs/{args.size}/best.pt or latest.pt); "
             "--root names the folder of a run and --size its model")  # fmt: skip
         return
+    if not 1 <= tries <= 8:
+        log(f"!! swap: --tries is from 1 to 8, not {tries}")
+        return
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     converter = load_converter(root, args.size, device)
+    converter.candidates = tries
     if converter.model is not None:  # through the fail-safe loop, with the refiner where the backend has one
         if getattr(converter.codec, "backend", "own") == "own":
             converter.refiner = load_refiner(root, device)
@@ -6331,7 +6401,8 @@ def stage_swap(args) -> None:
     reference = read_wave(args.reference, args.sample_rate)
     mix, report = swap_voice(song, reference, args.sample_rate, converter=converter, key=key,
                              reference_kind=args.reference_kind, backing=args.backing,
-                             fx=getattr(args, "fx", "keep"))  # fmt: skip
+                             fx=getattr(args, "fx", "keep"), style=style,
+                             vocal_db_above=getattr(args, "vocal_db", None))  # fmt: skip
     out = Path(args.out or (root / "swap.wav"))
     write_wave(out, mix, args.sample_rate)
     log(f"written {out}\n{report.summary()}")
@@ -6373,6 +6444,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--flow-times", default="uniform", choices=["uniform", "logit_normal", "mixed"],
                         help="train: where on the flow's path the lessons fall (uniform: the end of the path, "
                              "where the last noise is taken off, as often as the middle)")  # fmt: skip
+    parser.add_argument("--low-band-weight", type=float, default=2.0,
+                        help="train: how much more the flow loss counts in the bands below 1.5 kHz of a voiced frame "
+                             "sung below 300 Hz (fully from 150 Hz down), where a low voice's harmonics are close "
+                             "together; 1 is off. Pretrained backend only")  # fmt: skip
     parser.add_argument("--speech-loss-weight", type=float, default=0.5, help="train: loss weight of a spoken clip")
     parser.add_argument(
         "--spoken-prompt", type=float, default=0.25,
@@ -6520,6 +6595,31 @@ def main(argv: list[str] | None = None) -> int:
         "--backing", default="keep", choices=["keep", "drop", "convert"],
         help="swap: what becomes of the vocals around the lead in a stereo song (harmonies, doubles)",
     )  # fmt: skip
+    # how the new voice sings (2.9.4; helix_lm.music.style.VoiceStyle): every one changes what the model is given
+    # or how its sound is drawn, and the defaults change nothing
+    voice = parser.add_argument_group("swap: how the new voice sings")
+    voice.add_argument("--strength", type=float, default=1.0,
+                       help="how hard the new voice is pressed on: 0 to 2 (1 as the model was set up)")  # fmt: skip
+    voice.add_argument("--depth", type=float, default=0.0,
+                       help="the voice bigger and deeper (up to 1) or smaller and brighter (down to -1)")  # fmt: skip
+    voice.add_argument("--breath", type=float, default=1.0,
+                       help="0 keeps the singer's own breath and roughness, 1 takes the new voice's")  # fmt: skip
+    voice.add_argument("--liveliness", type=float, default=0.5,
+                       help="0 steadier and cleaner, 0.5 as the model sounds best, 1 livelier")  # fmt: skip
+    voice.add_argument("--vibrato", type=float, default=1.0, help="vibrato depth: 0 none, 1 as sung, 2 twice")
+    voice.add_argument("--tune", type=float, default=0.0,
+                       help="pitch correction: 0 as sung, 1 hard snaps to the semitones (Auto-Tune)")  # fmt: skip
+    voice.add_argument("--tune-speed-ms", type=float, default=20.0,
+                       help="how quickly a corrected note reaches its pitch (0 is instant)")  # fmt: skip
+    voice.add_argument("--no-steady", action="store_true",
+                       help="sing the pitch track as tracked, jitter and all (by default it comes off held "
+                            "notes)")  # fmt: skip
+    voice.add_argument("--tries", type=int, default=3,
+                       help="draws of each stretch, the one heard nearest the new voice kept (1 is three times "
+                            "faster than 3)")  # fmt: skip
+    voice.add_argument("--vocal-db", type=float, default=None,
+                       help="how many dB the new voice sits above the backing (default: where the original lead "
+                            "sat)")  # fmt: skip
     parser.add_argument(
         "--fx", default="keep", choices=["keep", "dry", "off"],
         help="swap: the production on the lead (echo, reverb, chorus, pitch correction, saturation, compression) is "

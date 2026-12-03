@@ -354,7 +354,9 @@ def test_a_run_goes_on_from_best_pt_with_fresh_moments_and_never_back_to_the_ste
                            **({"units_id": latest["units_id"]} if latest.get("units_id") else {})},
                           run / "best.pt", backup=False)  # fmt: skip
     said.clear()
-    assert train(root, 0.006, "--from-best") == 0, "\n".join(said[-20:])
+    # the hours asked for are the ones trained so far and a few seconds more: on a busy machine the first call's
+    # few steps can take most of a fixed 0.006 h, and the second would then train no step at all
+    assert train(root, float(latest["hours"]) + 0.004, "--from-best") == 0, "\n".join(said[-20:])
     assert any("going on from best.pt, the averaged weights of step 2" in line for line in said), "\n".join(said)
     assert any("kept as the backup" in line for line in said)
     # best.pt's weights are scored on the clips here first: that is the score to beat, not the one it was kept with
@@ -371,7 +373,7 @@ def test_a_run_goes_on_from_best_pt_with_fresh_moments_and_never_back_to_the_ste
     assert after.get("recent_scores", []) == [] or len(after["recent_scores"]) <= 3
     # a new start with the flag still on goes on from latest.pt, not from best.pt again
     said.clear()
-    assert train(root, 0.010, "--from-best") == 0, "\n".join(said[-20:])
+    assert train(root, float(after["hours"]) + 0.004, "--from-best") == 0, "\n".join(said[-20:])
     assert any("went back to best.pt (step 2) before" in line for line in said), "\n".join(said[-20:])
     assert not any("going on from best.pt" in line for line in said)
     assert torch.load(run / "latest.pt", map_location="cpu")["step"] > after["step"]

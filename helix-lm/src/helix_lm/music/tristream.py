@@ -99,6 +99,14 @@ class TriStreamConfig:
     transition_lookahead_blocks: int = 2  # extra look-ahead, gated by upcoming downbeats and section changes
     # 2.6.2: where the flow is trained and how a voice is shown to the model
     time_sampling: str = "logit_normal"  # flow times near the middle of the path; "uniform" or "mixed"
+    # 2.9.4: the flow loss in the low bands of a low voice. A voiced frame sung below 300 Hz counts its first
+    # ``low_bands`` bands up to ``low_band_weight`` times (fully from 150 Hz down). There a low voice's harmonics sit
+    # about three mel bands apart, and that comb is what the vocoder hears a note in: the best.pt of the B300 run
+    # left it shallow (0.37 to 0.42 of a flat harmonic series, where real singers hold 0.50 to 0.66), and its male
+    # voices came out breathy, 9 dB of clarity against 15 to 17. Each band's loss is still a squared error, so the
+    # weights move the model's effort, not the frames it should make. Training only; 0 bands is off
+    low_band_weight: float = 1.0
+    low_bands: int = 0
     prompt_seconds: float = 0.0  # set by training: seconds of the reference laid before the clip as a voice prompt
     # 2.7: set by training, so a model is used the way it was taught (docs/TRISTREAM.md section 17)
     noise_input: str = "frames"  # what the noise stream reads: "frames" (a projection of them), or "measured"
@@ -281,8 +289,14 @@ def shift_ahead(x: torch.Tensor, frames: int) -> torch.Tensor:
 #: that lost their pitch from 9.7% to 5.8% and the timbre's flutter from 0.100 to 0.084; ending the path in one
 #: step from 0.8, where a model trained with logit-normal flow times still knows it, took them to 13.3 dB and
 #: 6.1% on its own. Both, from 0.7, with the melody steadied and the input's voice hidden: 14.8 dB, 5.1%, 0.081
-SAMPLE_TEMPERATURE = 0.6
+SAMPLE_TEMPERATURE = 0.5
 SAMPLE_FINISH_AT = 0.7
+#: and the top band's start (above 4 kHz, rising from 1.5 kHz; the pretrained backend's mel bands). One start of
+#: 0.6 for every band left the breaths and the consonants of eight conversions moving 0.91 as much as in the takes
+#: they were made from, which a listener heard as flat next to real singing. 0.5 in the notes and 0.9 in the top
+#: band: 1.02 of the take's, 15.0 dB of clarity (14.9), 6.6% of the notes lost (7.2%) and a voice margin of 0.080
+#: (0.065) over the singer heard (inputs.band_temperature)
+SAMPLE_TEMPERATURE_TOP = 0.9
 
 
 def sway_schedule(steps: int, strength: float = -1.0, device=None) -> torch.Tensor:
@@ -650,7 +664,8 @@ class TriStreamForSinging(nn.Module):
             tt = torch.rand(b, device=frames.device)
         noisy = (1 - tt[:, None, None]) * z + tt[:, None, None] * target
         v = self.velocity(noisy, tt, hidden, sketch)
-        flow = ((v - (target - z)) ** 2).mean(-1)
+        flow = low_voice_weighted((v - (target - z)) ** 2, batch["source"], getattr(c, "low_bands", 0),
+                                  getattr(c, "low_band_weight", 1.0))  # fmt: skip
         # per-sample loss weights: a sung clip may count for more than a spoken one (domain balance, data.py)
         sample_weight = batch.get("weights")
         sample_weight = (
@@ -788,7 +803,9 @@ class TriStreamForSinging(nn.Module):
         # the noise is drawn where the generator lives and then moved: a seeded CPU generator (the fail-safe loop's)
         # gives the same noise on any card, where drawing it on the GPU with a CPU generator is an error
         noise_device = generator.device if generator is not None else device
-        x = temperature * torch.randn(b, t, c.frame_dim, device=noise_device, generator=generator).to(device)
+        if torch.is_tensor(temperature):  # one start per frame band (inputs.band_temperature)
+            temperature = temperature.to(noise_device, torch.float32)
+        x = (temperature * torch.randn(b, t, c.frame_dim, device=noise_device, generator=generator)).to(device)
 
         def field(x_: torch.Tensor, tt_: torch.Tensor) -> torch.Tensor:
             v_ = self.velocity(x_, tt_, hidden, sketch)
@@ -862,6 +879,20 @@ class TriStreamForSinging(nn.Module):
 
 
 # ------------------------------------------------------------------------------------- features --
+def low_voice_weighted(error: torch.Tensor, source: torch.Tensor, bands: int, weight: float) -> torch.Tensor:
+    """``error (B, T, D)`` -> ``(B, T)``: its mean over the bands, the first ``bands`` of a voiced frame below
+    300 Hz counting up to ``weight`` times (in full from 150 Hz down; the pitch is read from :func:`source_features`).
+    Divided by the mean weight, so that the loss keeps its scale. ``bands`` 0 or ``weight`` 1 is the plain mean."""
+    if bands <= 0 or weight == 1.0:
+        return error.mean(-1)
+    voiced = (source[..., 1] > 0.5).float()
+    f0 = torch.exp(2.0 * source[..., 0].float() + 5.0)
+    low = voiced * ((300.0 - f0) / 150.0).clamp(0.0, 1.0)  # (B, T): 1 below 150 Hz, 0 from 300 Hz and unvoiced
+    w = torch.ones(error.shape, device=error.device, dtype=torch.float32)
+    w[..., :bands] = 1.0 + (weight - 1.0) * low[..., None]
+    return (error.float() * w).mean(-1) / w.mean()
+
+
 def source_features(
     f0_hz: torch.Tensor,
     energy: torch.Tensor,

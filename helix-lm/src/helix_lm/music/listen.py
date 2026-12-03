@@ -11,7 +11,10 @@ the voices of other such singers, and is heard for:
 * the voice: speaker verification (WavLM base plus, fine-tuned for it; MIT) of the result against another take
   of the singer asked for, and against the singer heard. The margin between the two is what a conversion is for;
 * the sound: the harmonics-to-noise ratio (a breathy, grainy result reads low);
-* the notes: the share of the sung frames that came out without a pitch.
+* the notes: the share of the sung frames that came out without a pitch;
+* how alive the tone is (2.9.4): how much the top band moves and the envelope warbles, against the take the
+  conversion was made from, whose performance it keeps (:mod:`helix_lm.bench.metrics.liveliness`). A cleaner
+  result whose breaths and consonants have gone flat, or one that warbles, is not a better one.
 
 Without ``transformers`` the voice is heard with a speaker encoder given by the caller instead (one encoder for
 every candidate, so they are heard alike).
@@ -91,6 +94,9 @@ class Heard:
     clarity_db: float
     notes_lost: float
     rows: list = field(default_factory=list)
+    top_movement: float = math.nan  # the top band's movement over the source take's (1 is theirs; below is flat)
+    warble: float = math.nan        # the envelope's warble over the source take's (above 1 is wavy)
+    liveliness: float = math.nan    # how far the two are from the source take's (0 is theirs)
 
     @property
     def margin(self) -> float:
@@ -98,25 +104,31 @@ class Heard:
 
     def said(self) -> str:
         return (f"voice {self.voice:.3f} (the singer heard {self.old_voice:.3f}, margin {self.margin:+.3f}), "
-                f"clarity {self.clarity_db:.1f} dB, notes lost {self.notes_lost:.1%}")  # fmt: skip
+                f"clarity {self.clarity_db:.1f} dB, notes lost {self.notes_lost:.1%}, tone movement "
+                f"x{self.top_movement:.2f} and warble x{self.warble:.2f} of the take heard")  # fmt: skip
 
 
 def hear(converter, pairs: list[Pair], sample_rate: int, judge: Judge) -> Heard:
     """Every pair converted by ``converter`` (the melody moved by whole octaves to the voice, as a swap moves it)
     and heard."""
     from ..audio.singing import estimate_f0
+    from ..bench.metrics.liveliness import liveliness_metrics
     from ..bench.metrics.periodicity import hnr_db
     from .key import plan_for_reference
 
     rate = float(converter.codec.config.frame_rate)
+    devices = [torch.cuda.current_device()] if torch.cuda.is_available() else []
     rows = []
-    for pair in pairs:
+    for i, pair in enumerate(pairs):
         source, reference = pair.source.reshape(-1).float(), pair.reference.reshape(-1).float()
         plan = plan_for_reference(estimate_f0(source[None], sample_rate, 25.0)[0],
                                   estimate_f0(reference[None], sample_rate, 25.0)[0], "octave", "sung")  # fmt: skip
         ratio = 2.0 ** (float(plan["semitones"]) / 12.0)
         f0 = estimate_f0(source[None], sample_rate, rate)[0] * ratio
-        with torch.no_grad():
+        # the same noise for every candidate heard: one draw differs from the next by more than two sets of
+        # weights do (speaker verification of one conversion went from 0.68 to 0.83 with the seed alone)
+        with torch.no_grad(), torch.random.fork_rng(devices=devices):
+            torch.manual_seed(1234 + i)
             made, _ = converter.convert(source, f0, converter.embed(reference, sample_rate), sample_rate,
                                         reference=reference)  # fmt: skip
         made = made.reshape(-1).float().cpu()
@@ -125,23 +137,35 @@ def hear(converter, pairs: list[Pair], sample_rate: int, judge: Judge) -> Heard:
         n = min(asked.numel(), got.numel())
         sung = asked[:n] > 0
         lost = float((sung & (got[:n] <= 0)).float().sum() / sung.float().sum().clamp(min=1))
+        alive = liveliness_metrics(made, source, sample_rate)  # the performance it keeps
         rows.append({
             "pair": pair.name, "voice": judge.similarity(made, pair.target, sample_rate),
             "old_voice": judge.similarity(made, source, sample_rate),
             "clarity_db": hnr_db(made[None], sample_rate), "notes_lost": lost,
+            "top_movement": alive["top_movement_ratio"], "warble": alive["warble_ratio"],
+            "liveliness": alive["liveliness_error"],
         })  # fmt: skip
-    mean = lambda key: float(sum(r[key] for r in rows) / max(1, len(rows)))  # noqa: E731
-    return Heard(mean("voice"), mean("old_voice"), mean("clarity_db"), mean("notes_lost"), rows)
+
+    def mean(key: str) -> float:  # over the pairs where it could be measured
+        known = [r[key] for r in rows if math.isfinite(r[key])]
+        return float(sum(known) / len(known)) if known else math.nan
+
+    return Heard(mean("voice"), mean("old_voice"), mean("clarity_db"), mean("notes_lost"), rows,
+                 mean("top_movement"), mean("warble"), mean("liveliness"))  # fmt: skip
 
 
-def better(new: Heard, old: Heard, margin: float = 0.02, clarity_db: float = 1.0, notes: float = 0.02) -> bool:
+def better(new: Heard, old: Heard, margin: float = 0.02, clarity_db: float = 1.0, notes: float = 0.02,
+           liveliness: float = 0.1) -> bool:  # fmt: skip
     """Whether ``new`` takes on the voice asked for clearly better than ``old`` (by ``margin`` of speaker
     verification, the singer heard counted against it), without sounding worse: no more than ``clarity_db``
-    noisier and no more than ``notes`` more of its notes lost."""
+    noisier, no more than ``notes`` more of its notes lost, and its tone no more than ``liveliness`` further from
+    the real singer's (flatter or wavier; a guard only where both could be measured)."""
     if not all(math.isfinite(v) for v in (new.margin, old.margin, new.clarity_db, old.clarity_db)):
         return False
+    alive = (not (math.isfinite(new.liveliness) and math.isfinite(old.liveliness))
+             or new.liveliness <= old.liveliness + liveliness)  # fmt: skip
     return (new.margin >= old.margin + margin and new.clarity_db >= old.clarity_db - clarity_db
-            and new.notes_lost <= old.notes_lost + notes)  # fmt: skip
+            and new.notes_lost <= old.notes_lost + notes and alive)  # fmt: skip
 
 
 __all__ = ["SV_MODEL", "Heard", "Judge", "Pair", "better", "hear"]

@@ -35,6 +35,12 @@
 # With RESTART_FROM_BEST = True the singing model goes on from best.pt (the weights that scored best) instead of
 # from its last checkpoint, once, with fresh optimizer moments. For a run whose later steps went wrong: in the
 # B300 run of 2.9.2 the singer adversary ran away after step 7,645, and every score after it was worse.
+#
+# With VOICE_LESSONS = True (2.9.4) the run teaches what listening to that best.pt found missing: the end of the
+# flow's path (where the last noise leaves the frames), the low bands of a low voice (male voices came out
+# breathy), and more lessons where the voice asked for is not the voice heard. At the end of training it listens:
+# best.pt and the last weights each convert held-out singers into each other's voices, and the one that takes on
+# the new voice better without sounding worse, flatter or more wavy is kept, with the sampler it sounds best with.
 # ruff: noqa: E402  (the settings come first, so they are the first thing seen in the notebook)
 
 HF_TOKEN = "PASTE_YOUR_ORG_TOKEN_HERE"      # a Hugging Face write token for the CorxLabs organisation
@@ -56,9 +62,8 @@ TEACHER = True                              # True: about a twentieth of the hou
                                             # (with BACKEND = "pretrained"; with "own" those hours go to training)
 RESTART_FROM_BEST = True                    # True: training goes on from best.pt, once (see above)
 PATIENCE_HOURS = 3                          # training ends once this many hours of it pass with no new best score
-VOICE_LESSONS = True                        # True: more of the lessons that teach the voice to come from the voice
-                                            # sample and not from the singer heard (see below)
                                             # (0: it trains to the end of its hours)
+VOICE_LESSONS = True                        # True: the lessons 2.9.4 adds (see above and below)
 HELIX = "2.9.4"
 
 import contextlib
@@ -281,9 +286,10 @@ COMMAND = ([sys.executable, "-m", PROGRAM, "--root", root, "--stage", "all", "--
            # singer's own two takes 0.93 to 0.97): more lessons where the singer heard is not the singer asked for.
            # The teacher's pairs (0.4 -> 0.6 of the conversion lessons), mostly the way round that asks for the real
            # take (0.5 -> 0.7), and the words heard in another voice (0.25 -> 0.5); the flow's lessons spread to the
-           # end of its path, where the last noise in the frames is taken off
+           # end of its path, where the last noise in the frames is taken off; and the bands below 1.5 kHz of a note
+           # sung below 300 Hz count twice in the flow's loss, where a low voice's harmonics are close together
            + (["--distill-share", "0.6", "--distill-forward", "0.3", "--cycle-share", "0.5", "--flow-times",
-               "uniform"] if VOICE_LESSONS else []))  # fmt: skip
+               "uniform", "--low-band-weight", "2"] if VOICE_LESSONS else []))  # fmt: skip
 # 5. the run, started again in a fresh process when the GPU faulted (code 75), when the Hub could not be reached
 #    at the start (code 4), or when something killed the program; a stop of this cell is never started again
 again = {75: 3, 4: 2, "killed": 2, 1: 1}

@@ -99,6 +99,56 @@ def steady_melody(f0: torch.Tensor, frame_rate: float, median_ms: float = 30.0, 
     return out
 
 
+def bands_below(codec, hz: float) -> int:
+    """How many of the codec's frame bands lie below ``hz`` (by their mel band's centre), for the pretrained
+    backend; 0 for this package's own codec, whose frames are not bands of a spectrum."""
+    basis = getattr(codec, "mel_basis", None)
+    if basis is None or getattr(codec, "backend", "own") != "pretrained":
+        return 0
+    basis = basis.float().cpu()
+    freqs = torch.arange(basis.shape[1], dtype=torch.float32) * float(codec.config.sample_rate) / (
+        2 * (basis.shape[1] - 1))
+    centres = (basis * freqs).sum(1) / basis.sum(1).clamp(min=1e-9)
+    return int((centres < hz).sum())
+
+
+def band_temperature(codec, low: float, top: float, start_hz: float = 1500.0, full_hz: float = 4000.0):
+    """The flow's starting noise per frame band (TriStream.sample's ``temperature``): ``low`` below ``start_hz``,
+    rising to ``top`` at ``full_hz`` and above, by each mel band's centre (the pretrained backend). A plain number
+    for this package's own codec, whose frames are not bands of a spectrum, or when the two are the same."""
+    basis = getattr(codec, "mel_basis", None)
+    if abs(top - low) < 1e-9 or basis is None or getattr(codec, "backend", "own") != "pretrained":
+        return float(low)
+    basis = basis.float().cpu()
+    freqs = torch.arange(basis.shape[1], dtype=torch.float32) * float(codec.config.sample_rate) / (
+        2 * (basis.shape[1] - 1))
+    centres = (basis * freqs).sum(1) / basis.sum(1).clamp(min=1e-9)
+    ramp = ((centres - start_hz) / (full_hz - start_hz)).clamp(0.0, 1.0)
+    return float(low) + (float(top) - float(low)) * ramp
+
+
+def vibrato_depth(f0: torch.Tensor, frame_rate: float, amount: float, period_ms: float = 180.0) -> torch.Tensor:
+    """A pitch track ``(B, T)`` with its vibrato ``amount`` times as deep: 0 takes it off, 1 leaves the track as it
+    is, 2 doubles it. One voiced run at a time and in log frequency, the track is split into its slow line (the
+    mean over one vibrato period, ``period_ms``: 5.5 Hz) and what moves around it; only the second is scaled.
+    Scoops into a note and falls at its end move with it, as a singer's do when they sing with more vibrato."""
+    if abs(amount - 1.0) < 1e-6:
+        return f0
+    f0 = f0.float()
+    out = f0.clone()
+    width = max(3, int(round(period_ms / 1000.0 * frame_rate)) | 1)
+    for row in range(f0.shape[0]):
+        voiced = (f0[row] > 0).int()
+        edges = torch.diff(F.pad(voiced, (1, 1))).nonzero().flatten().tolist()
+        for start, end in zip(edges[::2], edges[1::2], strict=True):
+            if end - start < width:  # too short to hold a vibrato: left as it is
+                continue
+            log = torch.log2(f0[row, start:end])
+            slow = F.avg_pool1d(F.pad(log[None, None], (width // 2, width // 2), mode="replicate"), width, 1)[0, 0]
+            out[row, start:end] = torch.pow(2.0, slow + float(amount) * (log - slow))
+    return out
+
+
 @torch.no_grad()
 def pitch_track(
     wave: torch.Tensor, sample_rate: int, frame_rate: float, frames: int | None = None, chunk: int = 32,
@@ -255,6 +305,8 @@ def gates_for(config, **overrides):
 
 __all__ = [
     "at_level",
+    "band_temperature",
+    "bands_below",
     "clip_inputs",
     "gates_for",
     "hop_of",
@@ -266,5 +318,6 @@ __all__ = [
     "prompt_inputs",
     "texture_of",
     "texture_of_wave",
+    "vibrato_depth",
     "with_texture",
 ]
