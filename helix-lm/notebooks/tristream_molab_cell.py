@@ -51,10 +51,10 @@
 
 HF_TOKEN = "PASTE_YOUR_ORG_TOKEN_HERE"      # a Hugging Face write token for the CorxLabs organisation
 HF_REPO = "CorxLabs/Tristream-V2-SVS"       # private: checkpoints, backups, markers, benchmark results
-GPU_HOURS = 24                              # the GPU hours you have in total for this model; 0 = the full budgets.
-                                            # 24 caps the singing model at about 20 h in all (9 are done)
-MACHINE_HOURS = 0                           # the hours the machine is rented for, counted from its start (0: no
-                                            # end): the run saves and pushes 30 minutes before that
+GPU_HOURS = 30                              # the GPU hours you have in total for this model; 0 = the full budgets.
+                                            # 30 caps the singing model at about 25 h in all (9 are done)
+MACHINE_HOURS = 26                          # the hours the machine is rented for, counted from its start (0: no
+                                            # end; 0 on molab): the run saves and pushes 30 minutes before that
 SIZE = "ts-765m"                            # "ts-300m" for a smaller, faster model
 ROOT = "auto"                               # "auto": the folder that already holds this run, else the disk with
                                             # the most room (/workspace/tristream first)
