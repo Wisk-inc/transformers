@@ -189,7 +189,7 @@ if TORCH:  # an install that would need another torch fails instead of replacing
     PIP += ["-c", str(held)]
 # the source of this very release when PyPI cannot be reached (a commit, not a branch that moves on)
 SOURCE = ("helix-lm @ git+https://github.com/Wisk-inc/transformers.git"
-          "@ab535b52b31775fa631c485c955920419e689f3a#subdirectory=helix-lm")  # fmt: skip
+          "@15297502b75e2c4d65a16dabaf8db537f75e64ad#subdirectory=helix-lm")  # fmt: skip
 for attempt in range(3):                    # PyPI first, then the source tree; a network hiccup is tried again
     if installed()[0] == HELIX:
         break
