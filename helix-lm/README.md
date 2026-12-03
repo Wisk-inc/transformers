@@ -270,9 +270,10 @@ and fallbacks (`docs/TRISTREAM.md` section 12):
   the melody, hide the input's voice and calm the vowels' wavering to the take's own: 11.9 to 14.8 dB of clarity,
   9.7% to 5.1% of the notes lost, without the flat top band a colder sampler leaves. New controls set how the new
   voice sings (`VoiceStyle`: strength, depth, breath, liveliness, vibrato, pitch correction), from Python, the
-  swap command or `notebooks/tristream_convert_cell.py`. The next run learns the end of the path and a low voice's
-  low bands, has more lessons in another voice, and keeps the weights and the sampler that sound best by
-  listening to them, flatness and wavering included;
+  swap command or `notebooks/tristream_convert_cell.py`. A song swap no longer hands back the input voice when the
+  only fault is soft consonants (a female voice sung as a male one did). The next run learns the end of the path
+  and a low voice's low bands, has more lessons in another voice, and keeps the weights and the sampler that sound
+  best by listening to them, flatness and wavering included;
 * **2.9.3**: what the first paid run showed ([docs/TRISTREAM.md](docs/TRISTREAM.md) section 21). The singer and
   accent adversaries can no longer run away: they leave their classifier guessing and stop there. Each push
   deletes the old versions of the checkpoints from the Hub, so its storage does not fill up and refuse the next

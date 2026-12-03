@@ -276,3 +276,50 @@ def test_the_low_bands_are_counted_on_the_pretrained_backends_mel_and_never_on_a
         backend = "own"
 
     assert molab.low_bands_of(Learned()) == 0
+
+
+def test_soft_consonants_alone_never_hand_back_the_unconverted_voice(monkeypatch):
+    """A female voice sung as a male one keeps less of the onsets' flux by nature: the consonant check failed in all
+    three rounds, and until 2.9.4 the swap then returned the input voice itself. Soft onsets are now said, and the
+    model's singing (with the input's transients put in) is kept; a failure of the sound itself still falls back."""
+    import helix_lm.music.failsafe as failsafe
+    from helix_lm.audio import AudioCodec, CodecConfig, SpeakerEncoder
+    from helix_lm.audio.data import synthetic_voice
+    from helix_lm.audio.singing import estimate_f0
+
+    torch.manual_seed(0)
+    sr = 8000
+    codec = AudioCodec(CodecConfig(sample_rate=sr, dim=32, channels=8, strides=(2, 4, 5, 8), num_codebooks=4,
+                                   codebook_size=64, code_dim=4)).eval()  # fmt: skip
+    cfg = TriStreamConfig.named("ts-tiny", frame_dim=32, speaker_dim=16, sample_rate=sr)
+    model = TriStreamForSinging(cfg).eval()
+    speaker = SpeakerEncoder(frame_dim=32, embedding_dim=16).eval()
+    voice = synthetic_voice(0.8, sr)
+    frames = codec.listen(voice[None])
+    t = frames.shape[1]
+    f0 = estimate_f0(voice[None], sr, frame_rate=25)[0][:t]
+    f0 = torch.nn.functional.pad(f0, (0, t - f0.numel()))
+    batch = {"source": source_features(f0[None], frames.pow(2).mean(-1)), "noise": noise_features(frames),
+             "frames": frames, "phonemes": torch.full((1, 1), -1, dtype=torch.long),
+             "speaker": speaker(frames)}  # fmt: skip
+    gates = failsafe.Gates(max_rounds=2, steps=2, min_similarity=None, max_f0_rmse_cents=1e9, max_f0_gross=1.0,
+                           max_f0_missing=1.0)  # fmt: skip
+
+    def heard_as(failed):
+        def report(*args, **kw):
+            glitches = {"clicks": torch.zeros(0), "dropouts": torch.zeros(0), "ok": True}
+            parts = {name: {"ok": False} for name in failed}
+            return {"glitches": glitches, **parts, "failed": list(failed), "ok": not failed}
+
+        return report
+
+    monkeypatch.setattr(failsafe, "detect_glitches", lambda wave, rate: {"ok": True})
+    monkeypatch.setattr(failsafe, "artifact_report", heard_as(["consonants"]))
+    wave, report = failsafe.synthesize_with_gates(model, codec, batch, sr, f0, source_wave=voice, gates=gates)
+    assert report.final.get("fallback") != "source" and not any(a.startswith("fell back") for a in report.applied)
+    assert not any("sketch" in a for a in report.applied) and "consonants" in report.final["failed"]
+    assert not torch.allclose(wave[: voice.numel()], voice[: wave.numel()], atol=1e-3)  # the model's, not the take
+    monkeypatch.setattr(failsafe, "artifact_report", heard_as(["buzz"]))  # the sound itself: handed back, as before
+    no_sketch = failsafe.Gates(**{**vars(gates), "use_sketch_fallback": False})
+    wave, report = failsafe.synthesize_with_gates(model, codec, batch, sr, f0, source_wave=voice, gates=no_sketch)
+    assert report.final.get("fallback") == "source"

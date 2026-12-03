@@ -2081,7 +2081,11 @@ painted on afterwards, and the defaults change nothing:
 The model's ten slider inputs (breathiness, power, warmth and the rest) are not offered: training never gave it
 any, so they move nothing it learned.
 
-Two things the song swap did not do until now: the fail-safe loop it goes through kept its own sampler (best.pt's
-sampler and the style now reach it), and it made one try, where a direct conversion made three (the first round
-now makes `candidates` tries, and keeps the one heard nearest the voice by speaker verification, with the fewest
-pitch errors).
+Three things the song swap did wrong until now. The fail-safe loop it goes through kept its own sampler (best.pt's
+sampler and the style now reach it). It made one try, where a direct conversion made three (the first round now
+makes `candidates` tries, and keeps the one heard nearest the voice, with the fewest pitch errors). And soft
+consonants alone sent the take back unconverted: a female voice sung as a male one keeps less of the onsets'
+flux by nature, failed the consonant check in all three rounds, and the swap returned the female voice. Soft
+onsets no longer lead to the sketch or the take as it came in; the input's transients are put into the new voice,
+and the report says the consonants are soft. A failure of the sound itself (buzz, pitch, glitches, the level, the
+air) still falls back as before.

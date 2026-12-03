@@ -320,7 +320,11 @@ def synthesize_with_gates(
     # the last rungs: nothing that fails its gates is shipped as it is. The sketch cannot phase, buzz or glitch
     # (its harmonics are arithmetic); and in a conversion the source vocal, unchanged, is a real voice, which
     # beats any synthetic noise. The report says which rung was reached.
-    sound_failures = {"coherence", "buzz", "hf", "glitches", "level", "robotic", "pitch", "consonants", "pre_echo"}
+    # Soft consonants are not on the list (2.9.4): onsets softer than the take's, after the transient transplant,
+    # are a conversion that sounds a little soft, not a broken one. A singer converted into a lower voice keeps less
+    # of the onsets' flux by nature, and until 2.9.4 a female voice sung as a male one failed this check in all
+    # three rounds and came back as the female voice, unconverted
+    sound_failures = {"coherence", "buzz", "hf", "glitches", "level", "robotic", "pitch", "pre_echo"}
     if not final["ok"] and gates.use_sketch_fallback and (sound_failures & set(final["failed"])):
         envelope, noise_bands = model.sketch_bands(batch)
         sketch_wave = render_sketch(fine[None], envelope, noise_bands, sample_rate, gates.fine_rate)[0]
