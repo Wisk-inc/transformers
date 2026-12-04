@@ -1,0 +1,184 @@
+# TriStream handover: every problem so far, where it stands, and how to spend the next run
+
+Written after the second B300 run (helix-lm 2.9.6) for whoever overhauls TriStream next. It collects the problems
+met from the first paid run to now, what fixed each one, what is still open, and a plan for the next budget
+(about $290 of B300 time). The long story is in `TRISTREAM.md` sections 15 to 22; this file is the short map.
+
+## 1. Where the model stands
+
+TriStream-2 `ts-765m`: a rectified-flow singing voice converter on a Helix trunk, BigVGAN at 24 kHz, HuBERT
+content units, taught partly by SoulX-Singer-SVC (Apache-2.0) through 9,806 teacher pairs. Checkpoints are in the
+Hub repo `CorxLabs/Tristream-V2-SVS` (private). The final best.pt is step 44,313 (about 25 h of training in all,
+held-out sung flow score 0.127); latest.pt is step 45,400.
+
+### What it is good at
+
+| measure | TriStream (final) | SoulX-Singer-SVC |
+|---|---|---|
+| words kept (content features, DTW) | **0.71 to 0.74** | 0.65 to 0.71 |
+| consonants kept (onset flux) | **0.89 to 0.94** | 0.74 to 0.78 |
+| notes lost | **1.0%** | 6.8% |
+| clarity (HNR) | 11.8 dB | 11.6 dB |
+
+### What holds it back: the voice
+
+| voice match | TriStream | SoulX |
+|---|---|---|
+| WavLM, 2 pairs, default | 0.74 (male 0.64, female 0.84) | 0.93 |
+| WavLM, 2 pairs, VoiceStyle strength 2.0 | 0.76 (male 0.64, female 0.87) | |
+| WavLM, step 41,846 at strength 2.0 | 0.79 (male 0.70, female 0.87) | |
+| model's own encoder, 20 pairs (B300 run) | 0.36 (male 0.30, female 0.45) | 0.60 (male 0.49, female 0.76) |
+| built-in suite `speaker_similarity` | 0.435 (unchanged input scores 0.38, a DSP baseline 0.56) | |
+
+**The release bar set by the owner: voice match 0.90 or more (WavLM) before release.** The gap is mostly
+conversions into a male voice. Words, consonants and notes are already ahead of SoulX; nothing done to the
+voice may give those up (the `kept_the_song` guards in `music/listen.py` enforce that at the end of training).
+
+Other published converters, by WavLM on the same 2 pairs: SoulX 0.93, Seed-VC 0.93 (GPL-3), NeuCoSVC 0.93,
+kNN-SVC 0.89, Vevo1.5 0.89 (CC BY-NC-ND), kNN-VC 0.75 (41% notes lost), HQ-SVC 0.67. kNN and concatenative
+methods reuse the target's own frames, which inflates a speaker-verification score; read their voice numbers
+with that in mind. Two pairs cannot rank models: any claim needs the 20-pair head-to-head and the blind listen
+in `eval/blind`.
+
+## 2. Problems met, and what fixed them
+
+Grouped by kind. Each line: the problem, then the fix (and the version).
+
+### Data
+
+- Almost no real recording passed the dryness check (3 of 48 VocalSet takes, 0 of 240 Emilia): a held note read as
+  room. Fixed by measuring the level lost after the voice really stops (2.6.1).
+- Dagstuhl ChoirSet and ESMUC are non-commercial; only trained with `--train-on-noncommercial`. Licences are read
+  at download time (2.6.1).
+- A Zenodo outage trained a speech-only model; one speech archive of five counted as all. Now a run with no
+  singing stops before training (2.9.2).
+- Non-commercial folders left on disk by an earlier run were trained on. Never now (2.9.2).
+- Content units were not tied to the model: a refit gave the numbers other meanings silently. Units carry a
+  fingerprint in the codec, the model and best.pt (2.9.2).
+- **Open:** only a small number of distinct target voices. This is the main reason the voice stalls at 0.75 to
+  0.79. See the plan in section 4.
+
+### Training
+
+- Training never taught conversion (masked 10 to 50%, voice taken from the clip itself). Now 60% conversion
+  lessons with the voice from another clip and the input's timbre shifted (2.6.1).
+- bf16 broke the quantizer (dead-code restart, nearest-code search); both now in full precision (2.6.2).
+- The trunk's first attention block had every key masked: NaN on the GPU at step one (2.9.2).
+- A loss that blew up restarted the same way; now half the rate, then from the backup (2.9.2).
+- Out-of-memory from cuFFT/cuBLAS/cuDNN was not caught; now handled, 5% of the card kept free (2.9.2).
+- **The singer adversary ran away** (first B300 run): gradient reversal on a cross-entropy has no top; its loss
+  went past 400 and the flow score rose from 0.105 to 0.226. Replaced by a bounded confusion loss (2.9.3).
+- The end of the flow path was never learned (logit-normal times put 1.4% of lessons past 0.9): breathy,
+  wavering frames. Uniform flow times now (2.9.4).
+- Content codes carry the singer; the model took the voice from them. More teacher lessons (0.6), the reverse
+  direction (0.7), and words-in-another-voice lessons (0.5) from the start (2.9.4, `VOICE_LESSONS`).
+- Low voices: the harmonic comb below 1 kHz was shallow (0.37 to 0.46 of a real singer's depth). Low bands
+  count twice in the loss (`--low-band-weight 2`, 2.9.4). Male clarity is still about 9 dB against 15 to 17 for
+  real male singing.
+- Scores on two scales after a loss change kept an unbeatable old best. The scoring recipe is compared and
+  best.pt re-scored when it differs (2.9.5).
+
+### Sampling and conversion
+
+- Flat, lifeless top band from the colder sampler; vowels that warble at 2 to 13 Hz. Split temperature (0.5 in
+  the notes, 0.9 in the top band) and `calm_warble` (2.9.4). The warble is still in the model's frames.
+- The tracker's jitter was sung; `steady_melody` takes it off held notes (2.9.4).
+- Voice hiding (playing the input at the speed that moves its formants) can blur consonants and words. Guarded
+  in 2.9.6; at the end of the second run the pick switched hiding **off** (words 0.685 to 0.711), which by WavLM
+  cost some male voice match (0.70 to 0.64). Worth re-deciding with the WavLM judge in the pick.
+- The song swap fell back to the unconverted take on soft consonants alone (a female voice sung as male has
+  softer onsets by nature). Fixed (2.9.4).
+- Best-of-3 takes chosen by the model's own encoder made voice match worse (0.67 against 0.71). Do not choose
+  takes with the model's own encoder; use WavLM.
+
+### Evaluation
+
+- Four or five pairs cannot rank a model. The end of training now hears all held-out pairs (20 to 30), male and
+  female apart, and compares with SoulX on the same pairs (2.9.6).
+- **Open: the WavLM judge did not load on the B300** and the head-to-head fell back to the model's own encoder,
+  so its voice numbers are on another scale. Probably torchaudio missing in the venv. Make the judge load
+  without torchaudio and fail the run's eval loudly instead of falling back silently.
+- **Open:** the built-in suite reports 3 glitches a minute on resynthesis. Small, but look at it.
+- The flicker gate is about three times too lenient at 93.75 frames a second; it reports and does not gate yet.
+
+### Machine, Hub and the cell
+
+- No preflight: training ran on the CPU without a word. `--stage check` now runs first (2.6.1).
+- A failed Hub listing read as an empty repo; a new machine would have overwritten the checkpoints. Only a
+  missing repo is empty now, pushes never overwrite a further-on checkpoint (2.9.2).
+- **The Hub's storage filled** (98 GB with old versions) and pushes stopped silently after step 7,600. Old
+  versions are deleted at each push (2.9.3).
+- GPU context faults: exit code 75 and a fresh process, three times at most (2.9.2).
+- Rented containers see the host's boot time; machine hours were counted from it (2.9.2).
+- A new machine redoes the prepare stage: about 3 h 10 min on the B300. Budget for it.
+- On the Spheron B300, at start-up:
+  - `/workspace/cell.py` was missing because Spheron's own start script was still running. Wait for it.
+  - pip failed with "Cannot uninstall typing_extensions (debian)". Fix:
+    `python3 -m venv --system-site-packages /workspace/venv` and run the cell with that venv's python.
+  - The cell was started twice; two copies trained at once. Check `pgrep -af cell.py` before starting.
+- The cell pins a release commit as a fallback when PyPI cannot be reached; bump it with each release.
+
+### Benchmarking other models (on a CPU box)
+
+torch.hub's proxy refused downloads (clone with git, fetch weights with curl); Amphion needs transformers 4.46.3
+in its own venv; HQ-SVC wants a 4.8 GB environment (only its weights were used); fairseq does not build on
+Python 3.13; several models load to CUDA only; NeuCoSVC needs REAPER built. Small local patches were needed
+(soundfile in place of torchaudio save/load, `np.product`, `map_location="cpu"`).
+
+## 3. Rules that hold for any overhaul
+
+- Never commit a token or put one in a published file. The cells keep `PASTE_YOUR_ORG_TOKEN_HERE`.
+- The project is published open source by CorxLabs. Weights trained on non-commercial sets (GTSinger,
+  SoulX-Singer-Eval, ChoirSet, ESMUC) must be released CC BY-NC-SA 4.0; the model card switches automatically.
+  SoulX-Singer-Eval is evaluation only: never trained on, its audio never pushed.
+- No copyrighted songs and no real artists' voices in training data. CrawlSinger-OS is labelled MIT but
+  repackages non-commercial sets and commercial-song vocals: do not use it, except perhaps its OpenSinger or
+  M4Singer parts after checking their own terms.
+- In modular models, never edit a generated file (see the repo's `CLAUDE.md`).
+- Run the CPU rehearsal (`--stage all` with the tiny settings) and the full test suite before any paid run.
+
+## 4. The next run: what to build first, and how to spend about $290
+
+At last run's B300 price (about $6.50 an hour, check the current one) $290 buys roughly 44 hours. Training the
+same setup longer will add a few points of voice match, not fifteen. Build and test these first, at no cost,
+as 2.9.7, then rent the machine.
+
+1. **Many more target voices through the teacher.** SoulX converts takes into thousands of voices: Emilia's
+   ~3,900 speakers plus every singer the data holds, instead of 9,806 pairs over a few voices. Biggest lever on
+   voice match, especially male. About 5 h of the machine.
+2. **GTSinger as a training source** (80.6 h, 20 singers, 9 languages, CC BY-NC-SA, `AaronZ345/GTSinger`, about
+   35 to 42 GB of wav). Design notes: add `gtsinger` to the non-commercial sources; `source_on_disk` with a
+   `.fetched` marker; `snapshot_download` of `*.wav` in `stage_data`; a prepare entry
+   (`raw/gtsinger`, singing, singer and technique from the path); voice groups alto and soprano to female,
+   tenor, baritone and bass to male; a fingerprint of the scored clips so a changed set re-scores best.pt.
+   OpenSinger and M4Singer too if their sign-up access comes through.
+3. **The WavLM judge everywhere it matters**: fix its load on the B300 (no torchaudio dependency), use it in the
+   end pick, the hiding decision and the head-to-head, and stop the silent fallback.
+4. **Best of N takes chosen by WavLM**, not by the model's own encoder.
+5. **The end pick tries VoiceStyle strength 1.5 and 2.0** and saves the winner with best.pt, under the
+   words/consonants guards.
+6. **Look at male voices on their own**: report male and female voice match at every score, and weigh the
+   held-out score towards male conversions if they keep lagging.
+
+Suggested split of about 44 machine hours:
+
+| step | hours |
+|---|---|
+| check, downloads, prepare (new machine) | 4 |
+| teacher pairs into thousands of voices | 5 |
+| training (from best.pt, with the new data) | 30 |
+| end pick, head-to-head, blind pack, pushes | 3 |
+| spare for slow downloads or a restart | 2 |
+
+Stop rule: if the 20-pair WavLM voice match has not moved past about 0.82 by the middle of training, stop and
+look rather than spend the rest; more of the same will not reach 0.90.
+
+## 5. Where things are
+
+- Program: `src/helix_lm/scripts/tristream_molab.py` (stages, pick by listening, head-to-head).
+- Listening judges and guards: `src/helix_lm/music/listen.py`. Converter: `src/helix_lm/music/conversion.py`.
+  Voice controls: `src/helix_lm/music/style.py`.
+- Cells: `notebooks/tristream_molab_cell.py` (training), `notebooks/tristream_convert_cell.py` (converting).
+- Tests for each review: `tests/test_review_29*.py`.
+- On the Hub, after a run: `eval/pick.json`, `eval/head_to_head.json`, `eval/summary.json`, `eval/blind/`
+  (20 blind A/B pairs with `key.json`), and `logs/` for stopped runs.
