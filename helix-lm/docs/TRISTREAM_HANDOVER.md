@@ -139,7 +139,11 @@ Python 3.13; several models load to CUDA only; NeuCoSVC needs REAPER built. Smal
 
 ## 4. The next run: what to build first, and how to spend about $290
 
-At last run's B300 price (about $6.50 an hour, check the current one) $290 buys roughly 44 hours. Training the
+The run is on a Spheron B300 **spot** machine. On 3 December 2026 Spheron listed B300 spot at $5.84 an hour per
+GPU (on-demand $11.40), billed per minute with a 20-minute minimum; the spot rate moves with the market and has
+been anywhere from about $3.30 to $12.85 this year. At $5.84, $290 buys about 49 hours. A spot machine can be
+taken back when demand rises: the program pushes its checkpoints to the Hub and a new machine goes on from them,
+but it prepares the data again first (about 3 h), so keep a few hours spare for one preemption. Training the
 same setup longer will add a few points of voice match, not fifteen. Build and test these first, at no cost,
 as 2.9.7, then rent the machine.
 
@@ -160,15 +164,15 @@ as 2.9.7, then rent the machine.
 6. **Look at male voices on their own**: report male and female voice match at every score, and weigh the
    held-out score towards male conversions if they keep lagging.
 
-Suggested split of about 44 machine hours:
+Suggested split of about 49 machine hours (spot at $5.84):
 
 | step | hours |
 |---|---|
 | check, downloads, prepare (new machine) | 4 |
 | teacher pairs into thousands of voices | 5 |
-| training (from best.pt, with the new data) | 30 |
+| training (from best.pt, with the new data) | 32 |
 | end pick, head-to-head, blind pack, pushes | 3 |
-| spare for slow downloads or a restart | 2 |
+| spare for a spot preemption (a new machine prepares again) or slow downloads | 5 |
 
 Stop rule: if the 20-pair WavLM voice match has not moved past about 0.82 by the middle of training, stop and
 look rather than spend the rest; more of the same will not reach 0.90.
