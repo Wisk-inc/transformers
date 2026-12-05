@@ -40,6 +40,31 @@ methods reuse the target's own frames, which inflates a speaker-verification sco
 with that in mind. Two pairs cannot rank models: any claim needs the 20-pair head-to-head and the blind listen
 in `eval/blind`.
 
+## 1a. The TriStream family: how models are named
+
+TriStream is a family, named like other model families: the architecture is the headline, and each model in it
+says its generation, its point release and its size.
+
+`TriStream-<generation>.<release>-<size>`, for example `TriStream-2.1-765M`.
+
+| part | changes when | example |
+|---|---|---|
+| generation (2, 3, ...) | the architecture is upgraded: new streams or inputs, a new backbone, a new capability that needs a new design (changing lyrics is planned for a later generation) | TriStream-2 to TriStream-3 |
+| release (.1, .2, ...) | the same architecture is trained further or fine-tuned: more data, new lessons, a better pick at the end; best.pt of the release before loads into it | TriStream-2.0 to TriStream-2.1 |
+| size | the same design at another scale | -300M, -765M |
+
+- The model now is **TriStream-2.0-765M** (step 44,313). The voice-match run of section 4 continues from it with
+  the same architecture, so its result is **TriStream-2.1-765M**.
+- **TriStream-3** is the next architecture upgrade, released only when it beats the last TriStream-2 release on
+  the head-to-head and keeps the 0.90 voice-match bar. It may start from TriStream-2's weights where the shapes
+  allow.
+- Each model has its own Hub repo under CorxLabs (`CorxLabs/TriStream-2.1-765M`), with its model card, licence,
+  scores and the release it came from. The training repo (`CorxLabs/Tristream-V2-SVS`) stays private and holds
+  the checkpoints.
+- The model's name is not the code's version. helix-lm (2.9.6 now) is the package that trains and runs every
+  TriStream model; its version number moves with the code. Write both in each model card ("trained with helix-lm
+  2.9.7").
+
 ## 1b. How to work on this project (read before changing anything)
 
 The owner checks every change. These rules exist so that every change can be checked, and so that nothing is
