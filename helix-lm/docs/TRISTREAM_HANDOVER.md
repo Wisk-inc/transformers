@@ -347,6 +347,41 @@ level match, since measured it sits about 7 dB low.
 The test to repeat after each change: the same song into the same voice, with `--key none` and `TRIES = 3`, heard
 by the owner, plus the numbers (voice match, warble, loudness-contour correlation, beeps found).
 
+## 4c. Later features (not in the voice-match run): changing lyrics, better effects, detection
+
+Do these only after voice match reaches 0.90, each as its own piece of work with its own tests and numbers. Do not
+mix them into the run of section 4.
+
+**Changing the lyrics (edit what is sung, in the same voice)**
+
+- The model was designed for it: `TriStream` has a lyric cross-attention stream with a monotonic alignment prior
+  (`lyric_layers`, `monotonic_sigma`), and its training task is filling a masked stretch from the context. But the
+  training program never passes lyrics, so that stream is untrained today. Editing words does not work yet.
+- What it needs: training clips with time-aligned phonemes. GTSinger has phoneme-level alignments in English and
+  eight other languages; Emilia has transcripts that a forced aligner can time. Train with lyrics on a share of the
+  batches, then masked-stretch lessons where the new words differ from the old ones.
+- The edit: mark a stretch (a word or a line), give the new words, keep the melody (or give a new one), and the
+  model re-sings only that stretch in the same voice, joined to what is around it. Measure: the new words heard
+  (a speech recogniser's word error rate on the edited stretch), the voice unchanged across the join, no click.
+- Rules: edits only on the user's own voice or a voice whose owner agreed. Never put words in a real artist's
+  mouth. Every edited file is watermarked (below) and the report says which seconds were changed.
+
+**Better effects**
+
+- What the owner's song showed (4b): the echo came back repeating the faults, the lead went back 7 dB low, and
+  pitch correction was not detected on a dancehall lead. Measure the captured effects against the take's own
+  (delay time and feedback, reverb decay, pitch-correction strength, compression) on produced vocals, fix the
+  capture, and put the effects back only on the converted lead, never on a fallback chunk with a fault in it.
+- New effects are added the same way as section 19 of TRISTREAM.md: each measured against a reference, with a
+  test, and off unless asked.
+
+**Detection: marking what TriStream made**
+
+- Every file TriStream converts or edits carries an inaudible watermark, and a detector says whether a file has it
+  and which seconds were changed. Use an openly licensed watermark (check the licence of the code and the weights
+  before adding it) and test that it survives MP3 at 128 kb/s, a level change, and a cut.
+- The watermark is on by default and cannot be switched off from the cell. The model card says so.
+
 ## 5. Where things are
 
 - Program: `src/helix_lm/scripts/tristream_molab.py` (stages, pick by listening, head-to-head).
