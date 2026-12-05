@@ -40,6 +40,60 @@ methods reuse the target's own frames, which inflates a speaker-verification sco
 with that in mind. Two pairs cannot rank models: any claim needs the 20-pair head-to-head and the blind listen
 in `eval/blind`.
 
+## 1b. How to work on this project (read before changing anything)
+
+The owner checks every change. These rules exist so that every change can be checked, and so that nothing is
+weakened, hidden or done twice. Breaking one is a failed change even when the tests pass.
+
+**Do exactly what was asked, and say what you did not do**
+
+- Make only the changes asked for in this file or by the owner. No extra rules, filters, limits, defaults or
+  "safety" behaviour that nobody asked for. If you think one is needed, propose it in your report; do not add it.
+- If you will not or cannot do something (a refusal, a limit, a part you skipped, a test you could not run), say
+  so plainly in the report, with the reason. Never do a weaker version and present it as the full one.
+- Never ignore an explicit setting or preference the owner gave. If you think it is wrong, say so and still
+  follow it, or stop and ask.
+
+**One problem, one fix**
+
+- Each problem gets one fix, at its cause. No second fix stacked on the first, no workaround beside a fix, no
+  "belt and braces" copy of the same check in two places.
+- Before fixing, write down the cause and the evidence for it (a measurement, a failing test, a log line). A fix
+  without a shown cause is a guess: do not commit guesses.
+- If a fix does not work, revert it before trying another. Never leave a failed attempt in the code.
+- If two problems share one cause, fix the cause once and say which problems it covers.
+
+**Nothing quietly weaker**
+
+- Never lower a threshold, gate, guard or test tolerance, never skip or delete a test, and never turn a check
+  into a warning, unless the owner asked for that exact change. Any such change is listed in the report with its
+  old and new value.
+- No silent fallbacks. If something fails (a judge, a download, a chunk, a push), the run says so loudly, and the
+  report counts how often it happened. A fallback that already exists stays, and must be reported.
+- Never change what a measurement means and keep its name. A new measure gets a new name.
+- Never disable a feature to make a problem go away. That hides the problem; it does not fix it.
+
+**Show the proof, every time**
+
+- One change per commit, with a message that says the cause, the fix and the evidence.
+- For every change: run the full test suite and paste the result; run the CPU rehearsal before anything that
+  touches training; give the numbers before and after on the same inputs (the 20 held-out pairs, and the owner's
+  song from 4b for conversion changes).
+- A claim in the report ("fixed", "faster", "better voice") needs the number that shows it. If it was not
+  measured, say "not measured".
+- If a step you ran printed nothing, check that it really ran (section 2: a secret scan once did nothing
+  because an earlier command stopped the chain).
+
+**Before handing back**
+
+- Re-read the whole diff as a reviewer looking for: anything disabled, a threshold changed, a rule added, a
+  fallback added, a test changed, a value hard-coded to pass a test, two fixes for one problem, a leftover
+  failed attempt. Fix what you find.
+- Have a second, separate review of the diff against this list, and include its findings and your answer to
+  each.
+- End with a report: what was asked; what was done, commit by commit; what was not done and why; every
+  threshold, default or test that changed; the before and after numbers; what is still open.
+
 ## 2. Problems met, and what fixed them
 
 Grouped by kind. Each line: the problem, then the fix (and the version).
