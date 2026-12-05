@@ -217,6 +217,23 @@ What to build and test against this song:
 6. **Wobble**: measure warble on this song; if `calm_warble` does not bring it near the take's, it is the model's,
    and the next run's lessons are where it is fixed.
 
+Measured afterwards (both songs separated again with HT-Demucs, 5 s windows, WavLM judge, 32 windows of singing):
+
+| measure | result |
+|---|---|
+| voice: result against the m3 sample / against the original singer | **0.50 / 0.79**; closer to the original singer in 31 of 32 windows |
+| pitch | +12.0 semitones in every window; the converted lead sings at a median 356 Hz (277 to 553) |
+| level wobble at 4 to 12 Hz (tremolo) | **1.41 times the original's** (median per window): the "wobbly" sound |
+| narrow steady tones (beeps) at 2.5 to 8 kHz not in the original | 2.5 s in all; most at 0:35 to 0:45, 1:35, 1:55, some at 0:05 to 0:15 |
+| lead level | 6.8 dB below the original's lead, 8 to 15 dB below in the intro |
+| loudness contour | follows the original (correlation 0.85; loudest tenth +9.0 dB against +7.7 dB) |
+| harmonics-to-noise | 7.0 dB against the original's 4.8 dB: by this measure not noisier; the rasp heard is more likely the octave move and the tremolo than breath noise |
+
+So the voice barely changed (the original singer leaks through nearly everywhere, not only in the failed chunk),
+the octave move put a male lead in a high tenor/falsetto range, the tremolo is added by the model, and the lead
+went back into the mix too quietly. The swap reports placing the lead "where the original lead sat": check that
+level match, since measured it sits about 7 dB low.
+
 The test to repeat after each change: the same song into the same voice, with `--key none` and `TRIES = 3`, heard
 by the owner, plus the numbers (voice match, warble, loudness-contour correlation, beeps found).
 
