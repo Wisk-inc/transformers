@@ -137,6 +137,62 @@ Python 3.13; several models load to CUDA only; NeuCoSVC needs REAPER built. Smal
 - In modular models, never edit a generated file (see the repo's `CLAUDE.md`).
 - Run the CPU rehearsal (`--stage all` with the tiny settings) and the full test suite before any paid run.
 
+## 3b. Do not do these: each one has broken this model or a paid run before, or would
+
+**The trained model and its checkpoints**
+
+- Do not rename, remove or reshape a weight of the model. best.pt (step 44,313) is the starting point of the next
+  run (`--from-best`) and must load. A new part is added beside the old ones and starts at zero, so the model
+  converts exactly as before until it learns to use it.
+- Do not refit or swap the content units, the codec or the vocoder under a trained model. The units carry a
+  fingerprint; a model used with other units sings nonsense without an error. If the units must change, it is a
+  new model trained from the start.
+- Do not drop or rename the keys best.pt carries (`sampler`, `hide_voice`, the units fingerprint, the scoring
+  recipe, the batch size, the patience). The converter and a resume read them.
+- Do not change how the held-out score is computed without letting the scoring-recipe check re-score best.pt. A
+  score on a new scale against the old best either never beats it or always does (22.7).
+- Do not delete best.pt, latest.pt or the backup on the Hub, or turn off `free_old_versions` with history
+  squashing on: the Hub's storage fills and pushes stop silently (21.2).
+
+**Training**
+
+- Do not bring back gradient reversal on a cross-entropy (the singer or accent adversary). It ran away in the
+  first paid run and wrecked the flow score (21.1). Use the bounded confusion loss.
+- Do not go back to logit-normal flow times: the end of the path goes unlearned and the sound turns breathy (22.1).
+- Do not run the quantizer, the nearest-code search or the content reading in bf16 (16.7).
+- Do not train on SoulX-Singer-Eval (evaluation only), CrawlSinger-OS, copyrighted songs or real artists' voices.
+  Non-commercial sets go only behind `--train-on-noncommercial`, and the model card's licence follows.
+- Do not change the pitch tracker in the middle of a run: two kinds of pitch in one model (20.4).
+- Do not set patience or the stop rule so a paid run ends on the old best.pt before the new lessons had hours.
+
+**Conversion and quality**
+
+- Do not paint a fix on after the model (a notch for the beeps, a comb for low notes, an EQ for the voice). It was
+  tried for the low voice and the vocoder did not hear it (22.5); find the cause.
+- Do not remove the words and consonants guards or the liveliness guards from the pick (`kept_the_song`,
+  `keeps_more_of_the_song`). They are why the words are the best of eight models.
+- Do not pick takes or settings with the model's own speaker encoder: it made voice match worse (0.67 against
+  0.71). Use WavLM, and make the run fail loudly if WavLM cannot load.
+- Do not make the sampler colder or push `strength` past 2 to buy voice match: colder is flat and lifeless
+  (22.4), past 2 is harsh.
+- Do not remove the fail-safe fallback (a chunk that fails is handed back as the original voice). Retry it
+  harder first and report where it happened, but a song must never come back with a hole in it.
+- Do not move a melody by an octave by default from a 10 s reference (4b: the whole real song went up into
+  falsetto).
+
+**The paid machine and the release**
+
+- Do not start the cell twice on one machine (`pgrep -af cell.py` first), and wait for Spheron's own start
+  script to finish before it.
+- Do not start a paid run without the full test suite and the CPU rehearsal (`--stage all` tiny) passing on the
+  exact commit the cell installs. Bump the cell's pinned `SOURCE` commit and `HELIX` with every release.
+- Do not skip, disable or loosen a test to get green, and do not lower a gate (dryness, glitch, pitch) without
+  measuring it on real takes again (15.1, 18.3).
+- Do not put a token in a cell, a file, a commit or a package; the cells keep `PASTE_YOUR_ORG_TOKEN_HERE`.
+- Do not push test output to `CorxLabs/Tristream-V2-SVS`.
+- Do not release before voice match reaches 0.90 (WavLM, the 20-pair head-to-head), and do not claim a rank
+  against other models from two pairs.
+
 ## 4. The next run: what to build first, and how to spend about $290
 
 The run is on a Spheron B300 **spot** machine. On 3 December 2026 Spheron listed B300 spot at $5.84 an hour per
