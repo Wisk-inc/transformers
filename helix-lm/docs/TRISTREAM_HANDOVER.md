@@ -177,6 +177,49 @@ Suggested split of about 49 machine hours (spot at $5.84):
 Stop rule: if the 20-pair WavLM voice match has not moved past about 0.82 by the middle of training, stop and
 look rather than spend the rest; more of the same will not reach 0.90.
 
+## 4b. A real song, heard by the owner (5 December 2026)
+
+The owner's own 2:49 dancehall song (male lead, heavy compression, some reverb, dense beat) was swapped into a
+held-out male voice (VocalSet m3, a 10 s sung clip) with the final best.pt on a CPU, default settings, one try per
+stretch (`--stage swap --key octave --fx keep --backing keep --tries 1`). It took 57 minutes on 4 cores.
+
+What the program reported: HT-Demucs separation, bleed -32.5 dB; heavy compression and reverb 0.23 captured, no
+pitch correction; **the melody moved +12 semitones** because the 10 s reference read as a 179 to 536 Hz voice, with
+19% of the melody still above that range (up to 25 semitones) and the top line flagged as falsetto; reference
+contamination 0.15; 19 chunks, **1 failed the gates and was handed back unconverted, 1 was the source-filter sketch**.
+
+What the owner heard:
+
+| heard | likely causes to check first |
+|---|---|
+| Words and pronunciation perfect, no smearing | (keep it: the guards in `listen.py` hold this) |
+| Tone wobbly, the voice "broken" | the 2 to 13 Hz warble that is in the model's frames (22.4); the +12 move into falsetto, far outside what training saw; male-to-male is the weakest case |
+| The original singer leaking through in places | the unconverted chunk; content units carrying the singer (22.1); male-to-male voice match 0.71 vs 0.77 to the singer heard |
+| High-pitched beeping in the first part | notes pushed up to 25 semitones above the voice's range (vocoder whistles); the sketch chunk; Demucs leftovers (hi-hats) turned into tones; find the time and the chunk before guessing |
+| Raspiness mixed in | `BREATH = 1.0` takes the new voice's breath and grit from a short, contaminated reference; breathy low notes (22.5) |
+| Echoes come back wrong, with beeps in them | the captured reverb put back on a broken or unconverted note repeats the fault |
+| It does not follow when the singer gets louder or livelier: those parts are toned down or smeared | the colder sampler (0.5 in the notes) and `calm_warble` flatten movement; the input's heavy compression is lowered before reading; nothing makes the output follow the take's loudness and intensity contour |
+
+What to build and test against this song:
+
+1. **Dynamics that follow the singer.** Measure the take's loudness and intensity (energy, spectral tilt, top-band
+   level) per frame and make the conversion follow it: as a model input it already gets energy, so check it is
+   honoured; then, if needed, a per-frame gain and tilt match after the model, within limits. A test: the
+   correlation of the output's loudness contour with the take's, and the louder passages staying louder.
+2. **No octave move by default when the reference is short or sung high.** Read the voice's range from more than 10
+   s, or keep the song's key (`--key none`) unless the move clearly helps; never move a line where most of it ends
+   above the voice's range.
+3. **Find the beeping** in the first part: a narrow-band detector over 3 to 12 kHz on the result against the take,
+   mapped to its chunk; fix the cause (range, sketch, separation leftovers) rather than notch it out.
+4. **A chunk that fails the gates** should be retried with more tries and a lower strength before it falls back to
+   the original voice, and the report should give the times of any fallback.
+5. **Breath and grit** from the reference only when the reference is long and clean; otherwise keep the singer's.
+6. **Wobble**: measure warble on this song; if `calm_warble` does not bring it near the take's, it is the model's,
+   and the next run's lessons are where it is fixed.
+
+The test to repeat after each change: the same song into the same voice, with `--key none` and `TRIES = 3`, heard
+by the owner, plus the numbers (voice match, warble, loudness-contour correlation, beeps found).
+
 ## 5. Where things are
 
 - Program: `src/helix_lm/scripts/tristream_molab.py` (stages, pick by listening, head-to-head).
