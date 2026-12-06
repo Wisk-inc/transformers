@@ -1,0 +1,44 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "trainops-bench"
+version = "0.1.0"
+description = "TrainOps-Bench: can an AI agent find and fix the failures that break machine learning work? Tasks from real failures, in the Harbor format, with an API to benchmark a model"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Apache-2.0" }
+authors = [{ name = "CorX Labs" }]
+keywords = ["benchmark", "agents", "machine-learning", "mlops", "evaluation"]
+dependencies = []
+
+[project.optional-dependencies]
+api = ["fastapi>=0.110", "uvicorn>=0.29", "httpx>=0.27"]
+agent = ["httpx>=0.27"]
+dev = ["pytest>=8", "numpy>=1.26", "fastapi>=0.110", "uvicorn>=0.29", "httpx>=0.27"]
+
+[project.scripts]
+trainops-bench = "trainops_bench.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/trainops_bench"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"tasks" = "trainops_bench/tasks"
+
+[tool.ruff]
+line-length = 119
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM"]
+
+[tool.ruff.lint.flake8-bugbear]
+extend-immutable-calls = ["fastapi.Depends", "fastapi.Query", "fastapi.Header"]
+
+[tool.ruff.lint.per-file-ignores]
+"tasks/**" = ["E501", "B", "SIM", "UP", "I"]  # a task's project is what it is: its faults are the task
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
