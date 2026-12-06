@@ -871,3 +871,57 @@ def test_the_models_page_names_the_ace_sets_and_says_they_are_renditions(tmp_pat
     # a run without them says nothing of them
     summary.write_text(json.dumps({"hours": 400.0, "accepted": 9, "sources": ["raw/vocalset", "raw/gtsinger"]}))
     assert "ACE" not in molab.model_card(tmp_path, args)
+
+
+def test_the_teacher_never_sings_a_rendition_of_the_ace_sets_or_into_one_of_their_voices(tmp_path, monkeypatch):
+    """The teacher's pairs were planned over every sung training clip. With the ACE sets among them, about a fifth
+    of the 28,000 pairs of the 2.1 run would have been the published converter singing a synthesizer's takes, or
+    singing into a synthesizer's voice: more of what is asked for theirs than the sampler's cap says."""
+    import os
+    from types import SimpleNamespace
+
+    os.environ.setdefault("HELIX_TINY_PRETRAINED", "1")
+    os.environ.setdefault("HELIX_ALLOW_CPU", "1")
+    import helix_lm.scripts.tristream_molab as molab
+    from helix_lm.audio.data import synthetic_voice, write_wave
+
+    said = []
+    monkeypatch.setattr(molab, "log", lambda *parts: said.append(" ".join(map(str, parts))))
+    monkeypatch.setattr(molab, "token", lambda: None)
+    monkeypatch.setattr(molab, "SESSION", molab.session().__class__(None))
+    monkeypatch.setattr(molab, "TRAIN_ON_NONCOMMERCIAL", [True])
+    root = tmp_path
+
+    def prepared(name, clips_of):
+        folder = root / "prepared" / name
+        folder.mkdir(parents=True)
+        clips = []
+        for stem, singer, technique, domain, f0 in clips_of:
+            write_wave(folder / f"{stem}.vocal.wav", 0.5 * synthetic_voice(3.0, SR, f0=f0, seed=len(clips)), SR)
+            clips.append({"path": f"/data/{stem}.wav", "seconds": 3.0, "accepted": True, "reason": "",
+                          "tags": {"singer": singer, "technique": technique, "domain": domain,
+                                   "f0_low": 0.8 * f0, "f0_high": 1.2 * f0}})  # fmt: skip
+        (folder / "manifest.json").write_text(json.dumps({"clips": clips}))
+
+    people = []
+    for s, f0 in enumerate((120.0, 180.0, 260.0, 330.0)):
+        people += [(f"x{s}_take_0", f"x{s}", "belting", "singing", f0), (f"x{s}_take_1", f"x{s}", "plain", "speech",
+                                                                         1.1 * f0)]  # fmt: skip
+    prepared("raw_vocalset", people)
+    prepared("raw_ace-opencpop", [
+        (Path(molab.ace_take_name("aceo", f"s{voice:02d}", "2001", [3 * take + 3, 3 * take + 5])).stem,
+         f"ace-opencpop/s{voice:02d}", "plain", "singing", 200.0 + 40 * voice)
+        for voice in (1, 2, 3, 4, 5, 6) for take in (0, 1, 2)])  # fmt: skip
+    assert sum(r["tags"]["singer"].startswith("ace-") for r in molab.prepared_records(root)) == 18
+    args = SimpleNamespace(root=str(root), sample_rate=SR, clip_seconds=2.0, units=16, unit_clips=8, allow_cpu=True,
+                           hf_repo="", public=False, teacher_hours=0.5, teacher_pairs=8, teacher_speech=0.35,
+                           teacher_prompt_seconds=1.0, teacher_batch=2, teacher_steps=2, teacher_drop=0.0,
+                           teacher_keep_all=True, size="ts-tiny", release="")  # fmt: skip
+    molab.stage_units(args)
+    molab.stage_teacher(args)
+    rows = [json.loads(line) for line in (root / "teacher" / "pairs.jsonl").read_text().splitlines()]
+    assert len(rows) == 8, "\n".join(said)
+    sung = {row["source"]["singer"] for row in rows}
+    into = {row["voice"]["singer"] for row in rows}
+    assert sung <= {"x0", "x1", "x2", "x3"} and into <= {"x0", "x1", "x2", "x3"}, (sung, into)
+    assert any("18 clips of the ACE sets are left out of the pairs, as takes and as voices" in line for line in said)

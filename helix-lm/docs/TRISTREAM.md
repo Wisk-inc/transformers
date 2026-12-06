@@ -2445,6 +2445,10 @@ What the run does with them:
   number. They add voices. They do not get to outnumber the recordings of people.
 * **No ACE voice is held out.** The score and the listenings stay people, and the same people as before, so a
   listening of 2.9.8 means what a listening of 2.9.7 meant.
+* **The teacher leaves them out**, as takes and as voices. Its pairs were planned over every sung training
+  clip, and with these sets among them about a fifth of the 28,000 pairs would have been the published
+  converter singing a synthesizer's takes or into a synthesizer's voice. The teacher sings takes of people in
+  the voices of people; the ACE sets have the lesson of 24.4 instead.
 * **The check** asks the Hub for both sets and for pyarrow before the run.
 
 Looked at and not taken:

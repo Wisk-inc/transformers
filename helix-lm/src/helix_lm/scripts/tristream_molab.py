@@ -4948,7 +4948,8 @@ def stage_teacher(args) -> None:
     program judges its own output (:func:`helix_lm.music.distill.judge`): its pitch against the take's melody,
     its words, its voice, its consonants. Those that miss a limit are dropped, and of the rest the worst quarter
     by merit (--teacher-drop). The singers the model is scored and benchmarked on are never used, as takes or as
-    voices. The hard kinds of singing come first: belting, vibrato, trills, fast runs.
+    voices, and neither are the ACE sets' renditions. The hard kinds of singing come first: belting, vibrato,
+    trills, fast runs.
 
     The stage has its own hours (--teacher-hours) and goes on where it stopped, on this machine or on the next:
     the renditions go to the Hub as they are made (:func:`push_pairs`, a private repo only). It is a help and
@@ -5011,7 +5012,14 @@ def stage_teacher(args) -> None:
     records = prepared_records(root)
     tags = [ClipTags(**r["tags"]) for r in records]
     split = singer_split(tags)
-    taught = [i for i, t in enumerate(tags) if split[t.singer] == "train"]  # never a held-out or benchmark singer
+    # never a held-out or benchmark singer, and never a rendition of the ACE sets (2.9.8): the teacher sings takes
+    # of people in the voices of people. Those sets have a lesson of their own (takes sung alike), and how much of
+    # what the model is asked for is theirs is held there and in the sampler. With them in the plan, a fifth of
+    # the pairs would have been one synthesizer singing another's takes
+    renditions = sum(t.singer.startswith("ace-") for t in tags)
+    taught = [i for i, t in enumerate(tags) if split[t.singer] == "train" and not t.singer.startswith("ace-")]
+    if renditions:
+        log(f"teacher: {renditions:,} clips of the ACE sets are left out of the pairs, as takes and as voices")
     takes = [i for i in taught if tags[i].domain != "speech"]
     if not takes or len({tags[i].singer for i in taught}) < 2:
         log("teacher: fewer than two voices to pair, or no sung takes; nothing to make")
