@@ -2,8 +2,9 @@
 
 Written after the second B300 run (helix-lm 2.9.6) for whoever overhauls TriStream next. It collects the problems
 met from the first paid run to now, what fixed each one, what is still open, and a plan for the next budget
-(about $290 of B300 time). The long story is in `TRISTREAM.md` sections 15 to 23; this file is the short map.
-Section 4d says what 2.9.7 built from this plan, what it measured, and what it left open.
+(about $290 of B300 time). The long story is in `TRISTREAM.md` sections 15 to 24; this file is the short map.
+Section 4d says what 2.9.7 built from this plan, what it measured, and what it left open. Section 4e says what
+2.9.8 built after the owner's review of 2.9.7, and what it measured and did not build.
 
 ## 1. Where the model stands
 
@@ -252,6 +253,13 @@ Python 3.13; several models load to CUDA only; NeuCoSVC needs REAPER built. Smal
   Non-commercial sets go only behind `--train-on-noncommercial`, and the model card's licence follows.
 - Do not change the pitch tracker in the middle of a run: two kinds of pitch in one model (20.4).
 - Do not set patience or the stop rule so a paid run ends on the old best.pt before the new lessons had hours.
+- Do not train against the judge. A loss heard by `microsoft/wavlm-base-plus-sv`, the model the voice is
+  scored by, would raise the score without the voice being nearer: on real frames such a gradient took the
+  model it was heard by from 0.5 to 0.99 while a second model heard a fifth of the change (24.5). A voice loss
+  by any speaker-verification model needs a run with it and one without, read by a model it was not trained
+  against.
+- Do not hold out a voice of the ACE sets, and do not let them past `--ace-share`. They are a synthesizer's
+  renditions: the score and the listenings are people, and the same people from one release to the next.
 
 **Conversion and quality**
 
@@ -318,6 +326,7 @@ Suggested split of about 49 machine hours (spot at $5.84):
 | check, downloads, prepare (new machine) | 4 |
 | teacher pairs (28,000 planned, about 29,000 an hour) | 1 to 2 |
 | training (from best.pt, with the new data; the listenings every 2 h are paid for out of these hours) | 33 |
+| (2.9.8) the ACE sets: about a quarter of an hour of the first row, 13 GB of the disk | |
 | end pick, head-to-head, blind pack, pushes | 3 |
 | spare for a spot preemption (a new machine prepares again) or slow downloads | 5 |
 
@@ -409,6 +418,25 @@ register plan.
 The song after the octave fix (50 s, the same weights and reference): voice against the voice asked for 0.548,
 against the singer of the take 0.883. With the melody where the singer sang it, the result is heard as the
 singer. No setting at conversion changes that; it is what the 2.1 run is for.
+
+## 4e. What 2.9.8 built after the owner's review of 2.9.7 (TRISTREAM.md section 24)
+
+| the review said | checked against the code | in 2.9.8 |
+|---|---|---|
+| (not in the review) | the 2.9.7 check asked Zenodo for GTSinger and ended every run with `NONCOMMERCIAL = True` at its check | fixed, with two tests that run the check with the licensed sets on |
+| 1. the lock is zero-tolerance and can lose the best weights | it has a slack for each measure, so the examples given would not be falls; but weights it turned away were lost | `contender.pt`: the best weights turned away that are clearly better in voice, kept with their scores, never handed on by themselves |
+| 2. pairs are not voices | right | ACE-Opencpop and ACE-KiSing: 64 voices of a singing synthesizer, `--ace-hours` 30, held to a quarter of the sung clips, never held out |
+| 3. the content model keeps the singer heard | right, and it is the model's main fault (0.75 from the old singer against 0.50 from the new one, into a man's voice) | a tenth of the conversion lessons hear a phrase in one ACE voice and are asked for another's take of it |
+| 4. no loss asks for the voice; add Flow-GRPO | there is one, by the model's own encoder; Flow-GRPO did not raise similarity in its own paper; a direct gradient was measured and is four fifths a way to fool the model it is heard by | not built; "do not train against the judge" is a rule now (3b) |
+| 5. `SOULX_EVAL = False` | right | True in the cell; `voice_shown` (the result against the clip shown, what 0.92 measures); each measure held to 1.01 times the published converter |
+
+The first listening of the 2.1 run, the one on best.pt before any step, now also says what the published
+protocol gives for it. Read 0.92 against that and against what two real takes score on SoulX-Singer-Eval, which
+the head-to-head prints at the end.
+
+What to try first with a GPU and no paid run riding on it, in this order: a pretrained voice vector beside the
+model's own (Seed-VC's recipe; a new part that starts at zero, 3b), two short runs side by side; then a voice
+loss by a model other than the judge, the same way. Neither is in 2.9.8, and 24.5 says why.
 
 ## 4c. Later features (not in the voice-match run): better effects, detection
 

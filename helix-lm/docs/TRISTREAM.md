@@ -2336,3 +2336,270 @@ that three tries bring no gain in voice over one. The tries still guard the word
 * Training stops by hours. A stop when the listenings stop rising is not built; the listening log is there for a
   person to read.
 * There is no loss in training that asks for the judge's voice directly.
+
+## 24. A review of 2.9.7, answered (2.9.8)
+
+On 6 December 2026, before the paid run, the owner sent a review of the 2.9.7 cell: five reasons the run could
+still fall short of the published converters, and two things to check before starting it. Each was read against
+the code and measured where a CPU could measure it. One fault that was not in the review turned up on the way,
+and it would have stopped the run. This section says what the review had right, what it had wrong, and what
+2.9.8 builds. Nothing here was trained on a GPU; 24.8 lists what that leaves unproven.
+
+### 24.1 The check would have stopped the run
+
+2.9.7 made GTSinger a set the run trains on. The data stage fetches it from the Hub. The check before it still
+asked every set for its Zenodo record, and GTSinger has none: a `KeyError`, raised a second time inside the
+handler that was meant to report it. With `NONCOMMERCIAL = True`, which is how the cell is set, and GTSinger not
+yet on the disk, the run ended at its check with a traceback, before it trained.
+
+On the 2.9.7 commit, with Zenodo answered by a stand-in and an empty disk:
+
+```
+check: esmuc answers ...
+KeyError: 'zenodo'        (stage_check, twice)        check marker: False
+```
+
+On 2.9.8, against the real Hub:
+
+```
+check: gtsinger answers (40,948 files listed in AaronZ345/GTSinger on the Hub, 36 GB)
+check: passed             check marker: True
+```
+
+No test of 2.9.7 ran the check stage with the licensed sets on. Two do now, and the rehearsal test runs with
+them on as well.
+
+### 24.2 Risk 1: the lock can turn away the best weights
+
+The review: the lock is zero-tolerance, so a clarity wiggle of 0.1 dB or a dip of 0.01 in the consonants on the
+step where the voice jumps would lose that step, and since old checkpoints are pruned, the weights are gone.
+
+What is wrong in it: the lock is not zero-tolerance. Each measure has a slack (23.3): 0.5 dB of clarity, 0.01 of
+the words, 0.03 of the consonants, 0.005 of the notes lost, 0.05 of the tone, 3 cents of pitch. A clarity
+wiggle of 0.1 dB is not a fall, and neither is 0.79 against 0.80 in the consonants.
+
+What is right in it: a step that is far better in voice and worse than the slack in one other measure is turned
+away. The review's own example is one: step 27,946 lost 0.6 dB of clarity. And what the lock turned away was
+written over at the next save, so nobody could choose it.
+
+The slack is not widened. A wider slack lets a score slide, which is what the lock is there to stop. The weights
+the lock turns away are kept instead:
+
+* `contender.pt` holds the best weights the lock turned away that take on the voice clearly better (the margin
+  of the voice over the singer heard up by 0.02 or more) and give up no more than the pick allowed before there
+  was a lock (1 dB of clarity, 0.02 of the notes, 0.1 of the tone, 0.02 of the words, 0.1 of the consonants).
+* It sits beside `voice.pt` in the run folder and on the Hub, with what it scored, what fell, and the highs it
+  was held against. `eval/listen.json` marks the listening it came from.
+* It is never handed on by itself. The end of training says in `eval/pick.json` and in the log what it scores
+  beside the weights handed on, and the head-to-head hears it on the same conversions as best.pt and the
+  published converter.
+* When the locked weights pass it, the log says so and it stops being offered.
+
+So the choice the review asks for is there to make, with both sets of numbers, after the run.
+
+### 24.3 Risk 2: more pairs are not more voices
+
+The review is right, and 23.4 had said the same: the teacher's pairs put the training singers in each other's
+voices. They add no voice. As the cell is set, the voices that sing are VocalSet's 15 and GTSinger's 20.
+
+What published systems are trained on, from their papers:
+
+| system | trained on |
+|---|---|
+| SoulX-Singer ([arXiv 2602.07803](https://arxiv.org/abs/2602.07803)) | 42,000 h of singing |
+| Seed-VC ([arXiv 2411.09943](https://arxiv.org/abs/2411.09943)) | Emilia, about 101,000 h of speech |
+| YingMusic-SVC ([arXiv 2512.04793](https://arxiv.org/abs/2512.04793)) | 2,000 h of speech from Emilia, about 230 h of solo singing from six sets, and multi-track songs of its own |
+| TriStream-2.1, as the cell is set | 300 h of speech (about 4,100 speakers), about 90 h of singing by 35 singers, and from 2.9.8 the sets below |
+
+A run of 49 hours on a disk of 231 GB cannot close that by size. What it can add is voices that sing.
+
+**Two sets were added.** ACE-Opencpop and ACE-KiSing ([arXiv 2401.17619](https://arxiv.org/abs/2401.17619);
+`espnet/ace-opencpop-segments` and `espnet/ace-kising-segments` on the Hub, open, CC BY-NC 4.0) are the scores of
+Opencpop and KiSing sung again by a singing synthesizer, ACE Studio, in 30 and in 34 voices. One of the 34 is
+the singer the others follow. They are renditions and not people, and every place that names them says so.
+ACE-KiSing's voices carry the names of the synthesizer's voice library, some of them known virtual singers;
+`--skip ace-kising` trains without that set.
+
+Measured on the sets themselves before anything was built:
+
+| | |
+|---|---|
+| train split of ACE-Opencpop | 100,510 phrases of 30 singers in 89 shards, about 125 h |
+| train split of ACE-KiSing | 24,362 phrases of 34 singers in 19 shards, about 24 h |
+| the same phrases in every voice | yes, but for 50 phrases of one voice in each set (the validation split) |
+| one phrase in two voices, number of samples | the same, 410 of 410 |
+| one phrase in two voices, where the loudness peaks | 0 ms apart at the median, within 20 ms for 153 of 156 |
+| a phrase | 4.4 s at the median |
+
+What the run does with them:
+
+* **Fetch** (`fetch_ace`): the train shards are read with pyarrow, four at a time. Three consecutive phrases of a
+  song are joined into one take (12.7 s at the median; a lesson is 12 s, and one phrase would leave two thirds
+  of it silent). A take's name says which phrases it holds, the same for every voice. Takes are kept as FLAC:
+  the same samples in 48% of the room. A shard is deleted once unpacked, is not fetched twice, and one that
+  fails leaves the set "not whole" for the next try. Against the real Hub, ACE-KiSing whole came in 30 seconds.
+* **`--ace-hours`** (30 of the 149): the same takes are kept for every voice, so each voice still has the
+  others singing what it sings. 30 hours are about 50 minutes of each ACE-Opencpop voice and 8 of each ACE-KiSing
+  voice. The disk decides the number: the run fills about 215 GB of the 231 GB the machine had free.
+* **The sampler** holds these renditions to a quarter of the sung clips drawn (`--ace-share`), whatever their
+  number. They add voices. They do not get to outnumber the recordings of people.
+* **No ACE voice is held out.** The score and the listenings stay people, and the same people as before, so a
+  listening of 2.9.8 means what a listening of 2.9.7 meant.
+* **The check** asks the Hub for both sets and for pyarrow before the run.
+
+Looked at and not taken:
+
+| set | why not |
+|---|---|
+| M4Singer, OpenSinger | their authors give access on application. Copies on other accounts were not used |
+| JVS-MuSiC (100 singers) | its terms do not allow passing it on, and it is kept on a drive that needs a person |
+| `laion/singing-voice-1k` (146,640 clips made by a song model) | nothing measured says its voices are clean enough to be asked for |
+| LibriTTS-R (2,456 speakers, CC BY 4.0) | speech, and Emilia already gives 820 speakers for each 68 h |
+| more hours of Emilia | each 68 h is 14 GB more on the disk and 21 minutes more of prepare; the disk has no room left for it beside the sets above |
+
+### 24.4 Risk 3: the content model knows the singer
+
+The review: HuBERT's features keep some of the singer heard, and the run relies on the teacher's pairs and the
+lesson in another voice to teach the model to ignore it.
+
+The symptom is real, and it is this model's main fault. Into a man's voice, best.pt of 2.0 was heard at 0.50
+from the voice asked for and 0.75 from the singer of the take, where the published converter was heard at 0.94
+and 0.39 (22.8). On the owner's song the result was 0.548 from the voice asked for and 0.883 from the singer
+(23.1). The result stays the singer it heard.
+
+What already works against it: the model is not given HuBERT's features but the nearest of 2,048 units, which
+drops much of the voice; every conversion lesson hears its input at another speed, so its formants are another
+singer's; and the 2.1 run gives six tenths of the conversion batches to the teacher's pairs, where the voice
+heard is not the voice asked for. Each of those is something made: a speed change, or a rendition.
+
+What 2.9.8 adds is the same lesson with nothing made for it. Of the conversion batches, a
+tenth (`--parallel-share`) hear a take in one voice of the ACE sets and are asked for another voice's take of
+the same phrases, cut at the same place, and shown that voice by another of its takes. The content codes come
+from one singer and the frames asked for from another, on the same words and the same notes. The take asked for
+is never the one that shows the voice, and both singers are ones the model trains on. What is asked for is a
+synthesizer's rendition, which is why it is a tenth and not more.
+
+The content model itself is not changed. A model learns what each unit number means, so other units are another
+model, trained from the start (3b). The evidence that another content model would help singing is also mixed:
+ContentVec led in the Singing Voice Conversion Challenge 2023 and did not in later comparisons, and the top
+systems of the 2025 challenge ([arXiv 2509.15629](https://arxiv.org/abs/2509.15629)) pair a language model with
+a diffusion decoder, which is another design altogether.
+
+### 24.5 Risk 4: no loss asks for the voice directly
+
+The review: the flow loss does not ask for the voice, YingMusic-SVC adds Flow-GRPO to optimise similarity, and
+without something like it the last 0.05 will not come.
+
+Three things in that needed checking.
+
+**There is such a loss.** Since 2.6.2 each step's own estimate of the frames is read back by the model's speaker
+encoder and held to the voice shown (`voice_check`, `--voice-weight`), beside the checks for words and pitch.
+What is true is that the ear is the model's own small encoder, not the judge.
+
+**Flow-GRPO did not raise similarity in its own paper.** YingMusic-SVC's table gives speaker similarity 0.804
+before the reinforcement step and 0.800 after it. What that step raised was the aesthetics score.
+
+**A direct gradient from a speaker-verification model mostly fools that model.** This was measured. Real frames
+of one voice were moved, as free numbers, down the gradient of (1 − cosine to another voice's clip), heard
+through BigVGAN by one speaker-verification model. A second model, which the frames were not optimised against,
+then read the same sound. Voices are six of ACE-KiSing's, two seconds each, 24 steps
+(`scripts/voice_loss_probe.py` repeats it on any folder of prepared takes).
+
+| the loss is heard by | that model's cosine to the voice asked for | the other model's, on the clip shown | the other model's, on a take never shown | frames moved |
+|---|---|---|---|---|
+| UniSpeech-SAT (read by WavLM, 4 pairs) | +0.384 | +0.066 | +0.063 | 0.11 |
+| WavLM, the judge itself (read by UniSpeech-SAT, 3 pairs) | +0.468 | +0.098 | +0.079 | 0.11 |
+| UniSpeech-SAT and wav2vec 2.0 together, through random shifts, levels and noise (read by WavLM, 3 pairs) | +0.222 | +0.069 | +0.050 | 0.11 |
+
+The frames moved by a tenth of their spread, which is hardly a change to the sound, and the model the loss was
+heard by went to 0.99 from wherever it began (0.38 to 0.80). The model that was not optimised against heard a
+fifth of that. Heard by
+two models at once, through changes a real voice survives, the gain by those two was smaller, and the third
+model still heard 0.05 to 0.07. So of what such a gradient finds, 0.05 to 0.07 is the voice and the rest is a
+way to please the model it is heard by.
+
+What follows:
+
+* **The judge must never be trained against.** A loss heard by WavLM could take the number the release is held
+  to into the 0.90s, and the number would stop meaning that the voice is nearer. This is now a rule in the
+  handover (3b).
+* Frames moved freely are the worst case. A model's steps are also held by the flow loss, and the part of the
+  gradient that is the voice points the same way on every clip, where a blind spot differs from clip to clip.
+  DMOSpeech ([arXiv 2410.11097](https://arxiv.org/abs/2410.11097)) shows it can work: a loss from a
+  speaker-verification model, distilled into the generator's own latent space and applied to a few-step
+  generator that is also held to its teacher's distribution, raised speaker similarity, and listeners heard
+  the gain.
+* It is not built into the paid run. It decodes sound in the training step, which no run of this model has
+  done, and what it does to the voice and to the memory on the card can only be found with a GPU: a short run
+  with it and one without, heard by a model it was not trained against. That is a run of its own.
+
+What the research does point to for the voice of a singer never heard is not a loss but a better description of
+the voice. Seed-VC gives its model the timbre vector of a speaker-verification model trained on 200,000
+speakers beside the prompt's frames, and names that pair as why it generalises. TriStream's vector comes from a
+small encoder trained with the model on the run's own voices. A pretrained voice vector beside it, starting at
+zero as 3b asks, is the first thing to try for the voice, with a GPU for two short runs side by side. It is not
+in 2.9.8: a part added to a model that is already trained is used only as far as it lowers the loss on voices
+the model already knows, and whether that carries to a new voice is what the two runs would have to show.
+
+### 24.6 Risk 5: the strongest comparison was switched off, and what 0.92 measures
+
+The cell now has `SOULX_EVAL = True`. After training, the model and SoulX-Singer-SVC convert the same pairs made
+from the 50 singers of SoulX-Singer-Eval, as well as the 20 from VocalSet. The pairs are this program's: each
+singer's first segment sung in the voice of another, shown that singer's first segment and heard against the
+second. The set is CC BY-NC 4.0, is only listened to, and its sound stays on the machine.
+
+Reading the published number needed one more thing. SoulX-Singer reports a speaker similarity of 0.92. Its
+evaluation code (`Soul-AILab/SoulX-Singer-Eval`, `eva_server.py`) computes `prompt_gen_cos_sim`: the result
+against the very clip that showed the voice, by `microsoft/wavlm-base-plus-sv`. That is the same judge as here,
+but the listenings here hear the result against another take of the singer, which is the harder number: two
+real takes of one singer score 0.81 at the median on VocalSet (23.5).
+
+So every listening now carries both. `voice` is the result against another take, and it is what the lock
+holds. `voice_shown` is the result against the clip shown, as published results measure it. It is reported and
+not locked. On four conversions of TriStream-2.0 the two were 0.74 and 0.75: the model is not near 0.92 by
+either. With `SOULX_EVAL = True` the head-to-head prints, on SoulX-Singer-Eval's own singers, both numbers for
+both converters and what two real takes of each voice score there, so 0.92 can be read against what real takes
+reach on that set.
+
+**The bar.** The owner's goal for the release is the voice in the 0.90s and every benchmark at 1.01 or better.
+The head-to-head now holds each measure to that: TriStream better than the published converter by a hundredth
+of the converter's value or more, where more is better and where less is. It says how many measures meet it and
+names the ones that miss, for best.pt and for contender.pt:
+
+```
+[head-to-head] TriStream against SoulX-Singer-SVC on held-out singers: 6 of 10 measures at 1.01 times or
+better: voice 0.97x (0.752 against 0.774) MISSED; words 1.03x (0.870 against 0.845); ...
+```
+
+(The numbers in that line are made up to show its shape.) The reading of "1.01" as a ratio to the published
+converter on each measure is this program's, and `eval/head_to_head.json` gives the numbers under `bar` for
+any other reading. It measures the goal. It does not reach it.
+
+### 24.7 What a run on 2.9.8 costs more than one on 2.9.7
+
+| | more |
+|---|---|
+| the data stage | about 54 GB through the machine for the two sets, deleted as it is unpacked: a few minutes |
+| prepare | about 8,500 takes: a quarter of an hour |
+| the disk | about 13 GB (215 GB in all; the machine had 231 GB free) |
+| training | nothing: the lessons take the place of other conversion lessons |
+| the end | SoulX-Singer-Eval: 60 MB and 50 conversions by each converter |
+
+`ACE_HOURS = 0` in the cell trains without the two sets, and then without the lesson on takes sung alike.
+
+### 24.8 What was not done, and what is not proven
+
+* Nothing in 2.9.8 was trained on a GPU. That the ACE voices and the lesson on takes sung alike raise the voice
+  match on singers never heard is a reasoned bet, and the listenings every two hours are what will show it. The
+  lock means the run cannot hand on weights that score worse than the ones it started from.
+* What is asked for in those lessons is a synthesizer's rendition. That is why they are a tenth of the
+  conversion batches and the renditions a quarter of the sung clips at most.
+* A loss that asks for the voice by a speaker-verification model is not built (24.5), and neither is a
+  pretrained voice vector beside the model's own.
+* The content model is HuBERT's units, as before.
+* The speech is 300 h, as before. The disk is what limits it.
+* M4Singer and OpenSinger would add 86 real singers between them. Their authors give access on application;
+  that is a thing a person has to ask for.
+* The three items left open by 2.9.7 are still open: a chunk that fails is not retried harder before it is
+  handed back, breath and grit are taken from the reference whatever its length, and nothing makes the result
+  follow the take's loudness beyond what the model does.

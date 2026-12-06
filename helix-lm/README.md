@@ -265,6 +265,17 @@ and fallbacks (`docs/TRISTREAM.md` section 12):
   singing-only evaluation; round three (section 14): a sustain-aware alignment prior for melismas, a codebook
   register audit with high-register oversampling, rooms and EQ on every training input against dry targets,
   a per-frame formant curve with a pop detector, and a two-block look-ahead switched on before drops;
+* **2.9.8**: a review of 2.9.7, answered ([docs/TRISTREAM.md](docs/TRISTREAM.md) section 24). The check before a
+  run asked the wrong site for GTSinger and stopped every run that trained on the licensed sets; it asks the Hub
+  now. The best weights the lock turns away are kept as `contender.pt`, with their scores beside the ones handed
+  on, so a much better voice that cost a little clarity can still be chosen. ACE-Opencpop and ACE-KiSing (CC BY-NC
+  4.0) add 64 voices of a singing synthesizer that sing the same phrases: held to a quarter of the sung clips,
+  never among the voices the model is scored on, and a tenth of the conversion lessons hear a phrase in one of
+  them and are asked for another's take of it. Every listening also gives the voice against the clip that showed
+  it, which is what published similarity numbers measure, and the head-to-head says measure by measure whether
+  the model is at 1.01 times the published converter or better. Measured and not built: a loss from a
+  speaker-verification model through the vocoder took that model's score from 0.5 to 0.99 on real frames while
+  a second model heard a fifth of the change;
 * **2.9.7**: a real song, and scores that only go up ([docs/TRISTREAM.md](docs/TRISTREAM.md) section 23). A voice
   shown by ten seconds of held notes no longer sends a song up an octave (on the song it was found with: +12
   semitones before, 0 now, and the beeps that came with it 0.98 s to 0.10 s in 50 s). The voice judge loads without
