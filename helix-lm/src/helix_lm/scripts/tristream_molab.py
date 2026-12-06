@@ -2089,12 +2089,13 @@ def disk_needed_gb(args, root: Path | None = None) -> float:
     # GTSinger (2.9.7): its 36 GB are in hf/gtsinger (raw/gtsinger holds second names for the same files), and
     # its 97 h of sung and spoken takes are prepared at the run's rate
     songs = noncommercial(args) and "gtsinger" not in getattr(args, "skip", [])
-    # the ACE sets (2.9.8): the hours of them that are kept, as the sets hold them (16-bit at 48 kHz is 0.35 GB an
-    # hour) and prepared at the run's rate; four shards of half a GB are on the disk while they are unpacked
+    # the ACE sets (2.9.8): the hours of them that are kept, as the sets hold them (16-bit at 48 kHz, kept as FLAC:
+    # 0.17 GB an hour) and prepared at the run's rate; four shards of half a GB are on the disk while they are
+    # unpacked
     ace = sum(ace_share(getattr(args, "ace_hours", 0.0) or 0.0) * info["hours"]
               for name, info in NONCOMMERCIAL_SOURCES.items()
               if info.get("parquet") and noncommercial(args) and source_taken(args, name))  # fmt: skip
-    raw = max(0.0, 2.2 * shards + 6.0 + 0.35 * ace + (2.0 if ace else 0.0) - here("raw/**/*")) + (
+    raw = max(0.0, 2.2 * shards + 6.0 + 0.17 * ace + (2.0 if ace else 0.0) - here("raw/**/*")) + (
         max(0.0, 36.0 - here("hf/gtsinger/**/*.wav")) if songs else 0.0)  # fmt: skip
     prepared = max(0.0, 0.18 * (shards * EMILIA_SHARD_HOURS + 12 + (97 if songs else 0) + ace)
                    - here("prepared/**/*.wav"))  # fmt: skip
@@ -2298,7 +2299,7 @@ def rehearse(args) -> None:
         for singer in range(3):
             for take in range(2):
                 name = ace_take_name("aceo", f"s{singer + 1:02d}", "2001", [3 * take + 3, 3 * take + 5])
-                path = scratch / "raw" / "ace-opencpop" / name
+                path = (scratch / "raw" / "ace-opencpop" / name).with_suffix(".wav")  # (write_wave writes WAV)
                 path.parent.mkdir(parents=True, exist_ok=True)
                 write_wave(path, voice(3.0 + take, 130.0 * 1.3**singer, 300 + 10 * singer + take), rate)
     quick = copy.copy(args)
@@ -3421,13 +3422,13 @@ def ace_kept(name: str, song: str, group: int, share: float) -> bool:
 
 
 def ace_take_name(short: str, singer: str, song: str, numbers: list[int]) -> str:
-    """The file a take is kept under: ``aceo-s07__2001-000010-000012-3.wav`` (set and singer, then the song, the
+    """The file a take is kept under: ``aceo-s07__2001-000010-000012-3.flac`` (set and singer, then the song, the
     first and the last phrase it holds and how many). Two takes with the same end hold the same phrases."""
-    return f"{short}-{singer}__{song}-{min(numbers):06d}-{max(numbers):06d}-{len(numbers)}.wav"
+    return f"{short}-{singer}__{song}-{min(numbers):06d}-{max(numbers):06d}-{len(numbers)}.flac"
 
 
 def ace_singer(path: Path) -> str:
-    """``aceo-s07__2001-000010-000012-3.wav`` -> ``ace-opencpop/s07``."""
+    """``aceo-s07__2001-000010-000012-3.flac`` -> ``ace-opencpop/s07``."""
     short, _, singer = Path(path).stem.split("__")[0].partition("-")
     name = next((n for n, info in NONCOMMERCIAL_SOURCES.items() if info.get("short") == short), "ace")
     return f"{name}/{singer}"
@@ -3435,7 +3436,7 @@ def ace_singer(path: Path) -> str:
 
 def same_phrases(path: Path) -> str:
     """What a take of an ACE set sings, the same word for every voice that sings it:
-    ``aceo-s07__2001-000010-000012-3.wav`` -> ``aceo:2001-000010-000012-3``. "" for any other file."""
+    ``aceo-s07__2001-000010-000012-3.flac`` -> ``aceo:2001-000010-000012-3``. "" for any other file."""
     head, found, tail = Path(path).name.split(".")[0].partition("__")
     short = head.split("-")[0]
     known = any(info.get("short") == short for info in NONCOMMERCIAL_SOURCES.values())
@@ -3467,7 +3468,8 @@ def ace_takes(rows, name: str, share: float):
 
 
 def write_ace_take(target: Path, sounds: list[bytes]) -> bool:
-    """One take from the sound files of its phrases (each a whole WAV as the set holds it), one after the other.
+    """One take from the sound files of its phrases (each a whole WAV as the set holds it), one after the other,
+    as FLAC: the same samples in half the room (measured on 18 real takes: 48 % of the WAV, read back the same).
     Written under another name first: a file that is there is whole. False when a phrase does not read, is
     empty, or is at another rate than the first: the take is then left out."""
     import io
@@ -3490,7 +3492,7 @@ def write_ace_take(target: Path, sounds: list[bytes]) -> bool:
     # (the spare is not a sound file by its name: one left behind by a kill is never prepared as a clip)
     spare = target.with_name(f"{target.stem}.{os.getpid()}.{threading.get_ident()}.part")
     try:
-        soundfile.write(str(spare), np.concatenate(parts)[:, 0], rate, subtype="PCM_16", format="WAV")
+        soundfile.write(str(spare), np.concatenate(parts)[:, 0], rate, subtype="PCM_16", format="FLAC")
         os.replace(spare, target)
     finally:
         spare.unlink(missing_ok=True)
@@ -3568,7 +3570,7 @@ def fetch_ace(folder: Path, name: str, cache: Path, hours: float) -> int:
 
     with ThreadPoolExecutor(4) as pool:
         list(pool.map(one, todo))
-    takes = sorted(p.name for p in folder.glob(f"{info['short']}-*__*.wav"))
+    takes = sorted(p.name for p in folder.glob(f"{info['short']}-*__*.flac"))
     singers = {ace_singer(Path(t)) for t in takes}
     # a set that is whole has every shard unpacked and all of its voices (a shard that fails says so: it is not
     # counted as unpacked)
@@ -7964,7 +7966,7 @@ def main(argv: list[str] | None = None) -> int:
         "--emilia-hours", type=float, default=300.0, help="data: hours of Emilia-YODAS speech (CC BY) to fetch"
     )
     parser.add_argument(
-        "--ace-hours", type=float, default=45.0,
+        "--ace-hours", type=float, default=30.0,
         help="data: with --train-on-noncommercial, hours of ACE-Opencpop and ACE-KiSing (CC BY-NC; 149 h in 64 "
         "voices of a singing synthesizer, every voice the same phrases) to fetch: the same phrases for every "
         "voice; 0: none, and fewer than 10 are taken as 10",

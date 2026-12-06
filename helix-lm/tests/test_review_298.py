@@ -372,14 +372,14 @@ def test_an_ace_phrase_is_named_by_its_singer_its_song_and_its_number():
         assert molab.ace_segment("ace-opencpop", odd) is None
     assert molab.ace_segment("ace-kising", "kising__421_003") is None
     name = molab.ace_take_name("aceo", "s07", "2001", [12, 13, 14])
-    assert name == "aceo-s07__2001-000012-000014-3.wav"
+    assert name == "aceo-s07__2001-000012-000014-3.flac"
     assert molab.ace_singer(name) == "ace-opencpop/s07"
-    assert molab.ace_singer("acek-hiragi-yuki__421-000003-000005-3.wav") == "ace-kising/hiragi-yuki"
+    assert molab.ace_singer("acek-hiragi-yuki__421-000003-000005-3.flac") == "ace-kising/hiragi-yuki"
     # what a take sings is one word for every voice that sings it, and for its prepared file too
     assert molab.same_phrases(name) == "aceo:2001-000012-000014-3"
     assert molab.same_phrases("prepared/raw_ace-opencpop/aceo-s19__2001-000012-000014-3.vocal.wav") == \
         molab.same_phrases(name)  # fmt: skip
-    assert molab.same_phrases("aceo-s07__2001-000012-000013-2.wav") != molab.same_phrases(name)   # a phrase short
+    assert molab.same_phrases("aceo-s07__2001-000012-000013-2.flac") != molab.same_phrases(name)   # a phrase short
     assert molab.same_phrases("EN-Alto-1_breathy_1a2b3c4d_0003.wav") == ""
     assert molab.same_phrases("f1_arpeggios__belt.wav") == ""   # two underscores in another set's name
     # the hours asked for keep the same takes in every voice, and more hours keep every take fewer hours kept
@@ -402,9 +402,9 @@ def test_the_phrases_of_one_song_are_joined_into_takes_that_every_voice_has_alik
     # a voice that has every phrase: 1-2, 3-5, 6-8, and a new song starts a new take
     whole = [*rows(1, range(1, 9)), *rows(1, [9, 10], "2002")]
     takes = list(molab.ace_takes(whole, "ace-opencpop", 1.0))
-    assert [t for t, _ in takes] == ["aceo-s01__2001-000001-000002-2.wav", "aceo-s01__2001-000003-000005-3.wav",
-                                     "aceo-s01__2001-000006-000008-3.wav",
-                                     "aceo-s01__2002-000009-000010-2.wav"]  # fmt: skip
+    assert [t for t, _ in takes] == ["aceo-s01__2001-000001-000002-2.flac", "aceo-s01__2001-000003-000005-3.flac",
+                                     "aceo-s01__2001-000006-000008-3.flac",
+                                     "aceo-s01__2002-000009-000010-2.flac"]  # fmt: skip
     assert takes[1][1] == [b"1:3", b"1:4", b"1:5"]
     # a voice that lacks phrase 4, and one whose phrase 7 is empty: those takes are named apart, the rest alike
     other = list(molab.ace_takes([*rows(2, [1, 2, 3, 5, 6]), ("acesinger_2#2001000007", b""),
@@ -414,7 +414,7 @@ def test_the_phrases_of_one_song_are_joined_into_takes_that_every_voice_has_alik
     assert "aceo:2001-000003-000005-2" in said and "aceo:2001-000006-000008-2" in said
     # two voices in one shard: the take ends where the voice does
     both = list(molab.ace_takes([*rows(1, [3, 4]), *rows(2, [5])], "ace-opencpop", 1.0))
-    assert [t for t, _ in both] == ["aceo-s01__2001-000003-000004-2.wav", "aceo-s02__2001-000005-000005-1.wav"]
+    assert [t for t, _ in both] == ["aceo-s01__2001-000003-000004-2.flac", "aceo-s02__2001-000005-000005-1.flac"]
     # a share keeps whole takes, the same ones for every voice
     kept = [{molab.same_phrases(t) for t, _ in molab.ace_takes(rows(v, range(1, 400)), "ace-opencpop", 0.3)}
             for v in (1, 2, 3)]  # fmt: skip
@@ -422,7 +422,7 @@ def test_the_phrases_of_one_song_are_joined_into_takes_that_every_voice_has_alik
     assert all(k.endswith("-3") or k.endswith("000001-000002-2") for k in kept[0])
     # ACE-KiSing's ids
     sung = list(molab.ace_takes([(f"kising_barber_421_{n:03d}", b"x") for n in (1, 2, 3)], "ace-kising", 1.0))
-    assert [t for t, _ in sung] == ["acek-barber__421-000001-000002-2.wav", "acek-barber__421-000003-000003-1.wav"]
+    assert [t for t, _ in sung] == ["acek-barber__421-000001-000002-2.flac", "acek-barber__421-000003-000003-1.flac"]
 
 
 def _ace_shards(folder, voices=(1, 2, 3), phrases=range(1, 13), split=7, rate=8000):
@@ -492,8 +492,8 @@ def test_the_ace_fetch_unpacks_each_shard_once_and_goes_on_where_it_stopped(tmp_
     # the second shard fails: the set is not whole, what the first one held is kept, and the shard is not left
     assert molab.fetch_ace(raw, "ace-opencpop", cache, 149.0) == 0
     assert sorted(fetched) == sorted(files) and not list(cache.rglob("*.parquet"))
-    first = sorted(p.name for p in raw.glob("*.wav"))
-    assert "aceo-s01__2001-000003-000005-3.wav" in first and not (raw / ".fetched").exists()
+    first = sorted(p.name for p in raw.glob("*.flac"))
+    assert "aceo-s01__2001-000003-000005-3.flac" in first and not (raw / ".fetched").exists()
     assert any("1 of 2 shards unpacked, 1 failed" in line and "the connection was cut" in line for line in said)
     assert json.loads((raw / ".shards.json").read_text())["done"] == ["data/train-00000-of-00002.parquet"]
     # the next try fetches the shard that failed, and no other
@@ -501,13 +501,13 @@ def test_the_ace_fetch_unpacks_each_shard_once_and_goes_on_where_it_stopped(tmp_
     broken.clear()
     takes = molab.fetch_ace(raw, "ace-opencpop", cache, 149.0)
     assert fetched == ["data/train-00001-of-00002.parquet"]
-    names = sorted(p.name for p in raw.glob("*.wav"))
+    names = sorted(p.name for p in raw.glob("*.flac"))
     assert takes == len(names) and not cache.exists()
     assert json.loads((raw / ".fetched").read_text()) == {"takes": takes, "share": 1.0}
-    assert not [p for p in raw.iterdir() if p.suffix not in (".wav", ".json") and p.name != ".fetched"]
+    assert not [p for p in raw.iterdir() if p.suffix not in (".flac", ".json") and p.name != ".fetched"]
     # a take is its phrases one after the other, as the set holds them
-    wave, rate = soundfile.read(str(raw / "aceo-s01__2001-000003-000005-3.wav"), dtype="int16")
-    assert rate == 8000
+    wave, rate = soundfile.read(str(raw / "aceo-s01__2001-000003-000005-3.flac"), dtype="int16")
+    assert rate == 8000 and soundfile.info(str(raw / "aceo-s01__2001-000003-000005-3.flac")).format == "FLAC"
     assert np.array_equal(wave, np.concatenate([samples[f"acesinger_1#2001{n:06d}"] for n in (3, 4, 5)]))
     # every voice has the same takes of the same lengths, but for the one the end of a shard cut in two
     by_voice = {}
@@ -550,10 +550,10 @@ def test_fewer_hours_of_an_ace_set_keep_fewer_takes_and_more_hours_fetch_the_res
     monkeypatch.setattr(huggingface_hub, "hf_hub_download", download)
     raw, cache = tmp_path / "raw" / "ace-opencpop", tmp_path / "hf" / "ace-opencpop"
     some = molab.fetch_ace(raw, "ace-opencpop", cache, 45.0)
-    held = {p.name for p in raw.glob("*.wav")}
+    held = {p.name for p in raw.glob("*.flac")}
     assert 0 < some == len(held) < 150 and len(fetched) == 2
     more = molab.fetch_ace(raw, "ace-opencpop", cache, 149.0)   # more hours: the shards are read again
-    assert more > some and len(fetched) == 4 and held < {p.name for p in raw.glob("*.wav")}
+    assert more > some and len(fetched) == 4 and held < {p.name for p in raw.glob("*.flac")}
 
 
 def test_a_phrase_that_does_not_read_leaves_its_take_out_and_no_half_file_behind(tmp_path):
@@ -570,13 +570,13 @@ def test_a_phrase_that_does_not_read_leaves_its_take_out_and_no_half_file_behind
         soundfile.write(held, wave, rate, subtype="PCM_16", format="WAV")
         return held.getvalue()
 
-    target = tmp_path / "aceo-s01__2001-000001-000002-2.wav"
+    target = tmp_path / "aceo-s01__2001-000001-000002-2.flac"
     assert molab.write_ace_take(target, [sound(100), sound(50)]) and soundfile.info(str(target)).frames == 150
-    assert molab.write_ace_take(tmp_path / "two.wav", [sound(100, channels=2)])       # two channels: their mean
-    assert soundfile.info(str(tmp_path / "two.wav")).channels == 1
+    assert molab.write_ace_take(tmp_path / "two.flac", [sound(100, channels=2)])      # two channels: their mean
+    assert soundfile.info(str(tmp_path / "two.flac")).channels == 1
     for bad in ([b"not a sound file"], [sound(100), sound(0)], [sound(100), sound(100, rate=16000)], []):
-        assert not molab.write_ace_take(tmp_path / "bad.wav", bad)
-    assert sorted(p.name for p in tmp_path.iterdir()) == [target.name, "two.wav"]
+        assert not molab.write_ace_take(tmp_path / "bad.flac", bad)
+    assert sorted(p.name for p in tmp_path.iterdir()) == [target.name, "two.flac"]
 
 
 def test_the_ace_sets_are_taken_only_when_asked_for_and_never_held_out(tmp_path):
@@ -602,9 +602,9 @@ def test_the_ace_sets_are_taken_only_when_asked_for_and_never_held_out(tmp_path)
                            ace_hours=0.0)  # fmt: skip
     without = molab.disk_needed_gb(plan)
     plan.ace_hours = 45.0
-    assert 20.0 < molab.disk_needed_gb(plan) - without < 28.0
+    assert 15.0 < molab.disk_needed_gb(plan) - without < 19.0     # FLAC as the set holds it, and prepared
     plan.ace_hours = 149.0
-    assert 75.0 < molab.disk_needed_gb(plan) - without < 85.0
+    assert 50.0 < molab.disk_needed_gb(plan) - without < 56.0
     # a synthesizer's voices are never the voices the model is held to
     tags = [ClipTags(f"ace-opencpop/s{i:02d}") for i in range(1, 31)] + [ClipTags(f"ace-kising/v{i}") for i in
                                                                           range(34)]  # fmt: skip
@@ -748,8 +748,8 @@ def test_the_data_stage_fetches_the_ace_sets_with_the_hours_asked_for(tmp_path, 
         if not whole[name]:
             return 0
         folder.mkdir(parents=True, exist_ok=True)
-        write_wave(folder / molab.ace_take_name(molab.NONCOMMERCIAL_SOURCES[name]["short"], "s01", "2001", [3, 5]),
-                   _voice(220.0, seconds=0.5), SR)  # fmt: skip
+        take = molab.ace_take_name(molab.NONCOMMERCIAL_SOURCES[name]["short"], "s01", "2001", [3, 5])
+        write_wave((folder / take).with_suffix(".wav"), _voice(220.0, seconds=0.5), SR)
         return 1
 
     monkeypatch.setattr(molab, "fetch_ace", fetch)
