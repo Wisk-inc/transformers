@@ -1,8 +1,8 @@
 # Copyright 2026 Nathan. Licensed under the Apache License, Version 2.0.
 """
-The benchmark on molab: the trained TriStream of a root against the baselines, the change from the last run, the
-composite score, and the results on the Hub. The training program runs it at the end of its eval stage; it can also
-be run by hand:
+The benchmark on molab: the trained TriStream of a root against the baselines, the change from the last run, each
+main metric against its high over every run, the composite score, and the results on the Hub. The training
+program runs it at the end of its eval stage; it can also be run by hand:
 
     python -m helix_lm.scripts.tristream_bench --root /workspace/tristream --suite standard
 
@@ -22,7 +22,7 @@ from pathlib import Path
 def run(root: str | Path, size: str = "ts-765m", suite: str = "quick", hf_repo: str | None = None,
         token: str | None = None, data: dict | None = None, log=print) -> dict:
     from ..bench.hub import pull_latest, push_results
-    from ..bench.regression import compare, describe
+    from ..bench.regression import compare, describe, describe_hold, hold
     from ..bench.runner import run_suite
     from ..bench.systems import checkpoint_tag
     from ..music.composite import from_summary
@@ -55,6 +55,17 @@ def run(root: str | Path, size: str = "ts-765m", suite: str = "quick", hf_repo: 
             f"{from_summary(result['summary'], 'harmonic-noise'):.3f}; 1 is the target on every metric)")
     if previous and previous.get("suite") == result["suite"]:
         log("[bench] against the last run: " + describe(compare(result, previous)))
+    if "tristream" in result["summary"]:
+        # each main metric against the best any checkpoint reached on this suite (2.9.7): a fall is said also
+        # when it came a little at a time, over several runs
+        records = None
+        if (out / "records.json").exists():
+            records = json.loads((out / "records.json").read_text())
+        elif hf_repo and token:
+            records = pull_latest(hf_repo, token, root / "bench-previous", name="records.json")
+        records, under, raised = hold(result, records)
+        log("[bench] " + describe_hold(under, raised, len(records[result["suite"]])))
+        (out / "records.json").write_text(json.dumps(records, indent=1))
     (out / "latest.json").write_text(json.dumps(result, default=float))
     if hf_repo and token:
         push_results(out, hf_repo, token, log=log)

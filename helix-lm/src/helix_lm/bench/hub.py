@@ -26,6 +26,8 @@ def push_results(out_dir: str | Path, repo: str, token: str | None, api=None, pr
         if report.exists():
             ops += [CommitOperationAdd(f"{prefix}/{stamp}/report.md", str(report)),
                     CommitOperationAdd(f"{prefix}/LATEST.md", str(report))]
+        if (out_dir / "records.json").exists():  # each main metric's high over every run (regression.hold)
+            ops.append(CommitOperationAdd(f"{prefix}/records.json", str(out_dir / "records.json")))
         api.create_commit(repo_id=repo, repo_type="model", operations=ops,
                           commit_message=f"benchmark {json.loads(results.read_text()).get('suite', '')} {stamp}")
         log(f"[bench] results on https://huggingface.co/{repo}/tree/main/{prefix}")
@@ -35,12 +37,13 @@ def push_results(out_dir: str | Path, repo: str, token: str | None, api=None, pr
         return False
 
 
-def pull_latest(repo: str, token: str | None, dest: str | Path, prefix: str = "bench") -> dict | None:
-    """The newest results on the Hub, or None."""
+def pull_latest(repo: str, token: str | None, dest: str | Path, prefix: str = "bench",
+                name: str = "latest.json") -> dict | None:
+    """The newest results on the Hub (or ``name``: ``records.json``, the highs), or None."""
     try:
         from huggingface_hub import hf_hub_download
 
-        path = hf_hub_download(repo, f"{prefix}/latest.json", token=token, local_dir=str(dest))
+        path = hf_hub_download(repo, f"{prefix}/{name}", token=token, local_dir=str(dest))
         return json.loads(Path(path).read_text())
     except Exception:
         return None

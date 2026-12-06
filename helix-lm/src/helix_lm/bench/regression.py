@@ -37,6 +37,49 @@ def compare(new: dict, old: dict, system: str = "tristream", alpha: float = 0.05
     return found
 
 
+def hold(result: dict, records: dict | None, system: str = "tristream") -> tuple[dict, list[dict], list[dict]]:
+    """Every main metric of ``result`` against its high: the best value a benchmarked checkpoint ever reached on
+    this suite (``records``: ``{suite: {"task/metric": value}}``). Returns the records with this run taken in, the
+    metrics under their high by more than the tolerance (``[{task, metric, high, new, under_by}]``) and the ones
+    that set a new high. A first run sets every high.
+
+    :func:`compare` holds a run against the one before it only: a metric that slid a little at each of three runs
+    was never said to have fallen (2.9.7). The highs are each metric's own, so two of them may come from two
+    checkpoints; the lock that decides which weights are handed on is :func:`helix_lm.music.listen.ratchet`."""
+    records = {name: dict(highs) for name, highs in (records or {}).items()}
+    highs = records.setdefault(str(result.get("suite", "")), {})
+    under, raised = [], []
+    for task, metrics in MAIN.items():
+        cells = result["summary"].get(system, {}).get(task, {})
+        for m in metrics:
+            if m not in cells or math.isnan(cells[m][0]):
+                continue
+            key, new = f"{task}/{m}", float(cells[m][0])
+            if key not in highs:
+                highs[key] = new
+                continue
+            high = float(highs[key])
+            gain = new - high if better(m) == "higher" else high - new
+            if gain > 0:
+                highs[key] = new
+                raised.append({"task": task, "metric": m, "high": high, "new": new})
+            elif -gain > TOLERANCE.get(m, 0.0):
+                under.append({"task": task, "metric": m, "high": high, "new": new, "under_by": -gain})
+    return records, under, raised
+
+
+def describe_hold(under: list[dict], raised: list[dict], held: int) -> str:
+    """``hold``'s findings in a line; ``held`` is how many metrics have a high."""
+    parts = [f"{held - len(under)} of {held} main metrics are at their highs or over them"]
+    if raised:
+        parts.append("new highs: " + ", ".join(f"{f['task']}/{f['metric']} {f['high']:.3g} -> {f['new']:.3g}"
+                                               for f in raised))  # fmt: skip
+    if under:
+        parts.append("under their highs: " + ", ".join(f"{f['task']}/{f['metric']} {f['new']:.3g} (high "
+                                                       f"{f['high']:.3g})" for f in under))  # fmt: skip
+    return "; ".join(parts)
+
+
 def describe(found: list[dict]) -> str:
     if not found:
         return "no metric got worse beyond its tolerance"
@@ -44,4 +87,4 @@ def describe(found: list[dict]) -> str:
                      f"{' (significant)' if f['significant'] else ' (within noise)'}" for f in found)
 
 
-__all__ = ["TOLERANCE", "compare", "describe"]
+__all__ = ["TOLERANCE", "compare", "describe", "describe_hold", "hold"]
