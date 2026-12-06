@@ -324,6 +324,31 @@ def _named(name: str) -> tuple[str, str]:
     return (f"voice into a {name[6:]} voice", "{:.3f}") if name.startswith("voice:") else _SAID[name]
 
 
+def contends(now: dict, held: dict, margin: float = 0.02, clarity_db: float = 1.0, notes: float = 0.02,
+             liveliness: float = 0.1, words: float = 0.02, onsets: float = 0.1) -> bool:  # fmt: skip
+    """For weights the lock did not keep: whether they are worth keeping beside the locked ones (2.9.8).
+
+    The lock keeps weights only when nothing falls, so weights that take on the voice much better and lose a
+    little of one other measure are turned away, and until 2.9.8 they were gone at the next save. They contend
+    when they take on the voice asked for clearly better than the locked highs (``margin`` of the voice less the
+    singer heard) and give up no more than the pick before the lock allowed (:func:`better` and
+    :func:`kept_the_song`, 2.9.6): ``clarity_db`` of clarity, ``notes`` of the notes, ``liveliness`` of the tone,
+    ``words`` and ``onsets`` of the song. ``now`` and ``held`` are measures (:func:`measures`). Without the voice
+    and the clarity measured on both sides the answer is no; the other bounds guard only where both were
+    measured. What contends is never handed on by itself: it is kept for a person to choose."""
+
+    def both(name: str) -> bool:
+        return (name in now and name in held and math.isfinite(float(now[name]))
+                and math.isfinite(float(held[name])))  # fmt: skip
+
+    if not (both("margin") and both("clarity_db")):
+        return False
+    if now["margin"] < held["margin"] + margin or now["clarity_db"] < held["clarity_db"] - clarity_db:
+        return False
+    bounds = (("notes_lost", -1, notes), ("liveliness", -1, liveliness), ("words", 1, words), ("onsets", 1, onsets))
+    return all(not both(name) or way * (now[name] - held[name]) >= -least for name, way, least in bounds)
+
+
 def said(name: str, value: float) -> str:
     """One locked measure in words: ``voice 0.762``, ``voice into a male voice 0.701``, ``clarity 17.9 dB``."""
     label, form = _named(name)
@@ -400,6 +425,6 @@ def keeps_more_of_the_song(new: Heard, old: Heard, words: float = 0.01, onsets: 
             and new.notes_lost <= old.notes_lost + 0.005 and alive and kept_the_song(new, old))  # fmt: skip
 
 
-__all__ = ["GROUP_LOCK", "LOCKS", "SV_MODEL", "Heard", "Judge", "JudgeUnavailable", "Pair", "better", "falls_said",
-           "hear", "heard_from", "highs", "keeps_more_of_the_song", "kept_the_song", "measures", "moved", "ratchet",
-           "real_voice", "said", "sounds_better", "words_kept"]
+__all__ = ["GROUP_LOCK", "LOCKS", "SV_MODEL", "Heard", "Judge", "JudgeUnavailable", "Pair", "better", "contends",
+           "falls_said", "hear", "heard_from", "highs", "keeps_more_of_the_song", "kept_the_song", "measures",
+           "moved", "ratchet", "real_voice", "said", "sounds_better", "words_kept"]

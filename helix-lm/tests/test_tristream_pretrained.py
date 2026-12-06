@@ -521,7 +521,10 @@ def test_the_best_checkpoint_is_pushed_and_has_no_backup_of_its_own(tmp_path):
     # (2.9.7) and so is voice.pt, the averaged weights whose scores are locked: a kept copy too
     assert files["checkpoints/runs/ts-tiny/voice.pt"] == tmp_path / "runs" / "ts-tiny" / "voice.pt"
     assert "checkpoints/runs/ts-tiny/voice.backup.pt" not in files
-    assert len(molab.checkpoint_files(tmp_path, "ts-tiny", backups=False)) == 6
+    # (2.9.8) and contender.pt, the best weights the lock turned away: kept for a person to choose
+    assert files["checkpoints/runs/ts-tiny/contender.pt"] == tmp_path / "runs" / "ts-tiny" / "contender.pt"
+    assert "checkpoints/runs/ts-tiny/contender.backup.pt" not in files
+    assert len(molab.checkpoint_files(tmp_path, "ts-tiny", backups=False)) == 7
     best = tmp_path / "runs" / "ts-tiny" / "best.pt"
     for step in (1, 2):
         molab.save_checkpoint({"step": step, "hours": 5.0 * step}, best, backup=False)

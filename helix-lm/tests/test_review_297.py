@@ -563,7 +563,8 @@ def test_older_weights_handed_on_are_not_refused_by_the_push_nor_brought_back_by
     assert "step 60 on the Hub" in molab.hub_ahead(Api(), "owner/repo", root, files)
     # and the locked weights travel with the others
     names = [remote for _, remote in molab.checkpoint_files(root, "ts-tiny")]
-    assert names[-2:] == ["checkpoints/runs/ts-tiny/best.pt", "checkpoints/runs/ts-tiny/voice.pt"]
+    assert names[-3:] == ["checkpoints/runs/ts-tiny/best.pt", "checkpoints/runs/ts-tiny/voice.pt",
+                          "checkpoints/runs/ts-tiny/contender.pt"]  # (2.9.8: and the contender)
 
 
 def test_a_setting_is_saved_with_the_weights_only_when_it_is_better_and_no_high_falls(tmp_path, monkeypatch):
@@ -641,6 +642,24 @@ def test_a_pick_that_cannot_listen_hands_on_the_locked_weights_and_not_the_flows
     assert _mark_of(run / "best.pt") == 1 and molab.checkpoint_meta(run / "best.pt")["supersedes"] == 60
 
 
+def _one_judge(monkeypatch):
+    """The encoder judge of the tests under one name whatever weights it holds. It is named with a hash of its
+    weights (what one judge heard is never held against what another heard), and the averaged speaker encoder
+    moves every few steps: whether the weights a listening kept had the judge's own weights depended on how many
+    steps a machine took in a few seconds, and with it whether the end of the stage read the highs or measured
+    them again. The paid run's judge is WavLM, which has one name."""
+    import helix_lm.scripts.tristream_molab as molab
+
+    named_by_weights = molab.listening_judge
+
+    def listening_judge(device, codec, encoder):
+        judge = named_by_weights(device, codec, encoder)
+        judge.name = "the model's speaker encoder (the tests' one judge)"
+        return judge
+
+    monkeypatch.setattr(molab, "listening_judge", listening_judge)
+
+
 def test_training_locks_the_weights_handed_on_and_takes_only_weights_that_hold_every_high(tmp_path, monkeypatch):
     """The paid run's path: a run that ended before (best.pt, a train marker, no voice.pt, as 2.9.6 left it) goes
     on. The weights handed on are kept and heard first; then the averaged weights are heard as training goes, and
@@ -658,6 +677,7 @@ def test_training_locks_the_weights_handed_on_and_takes_only_weights_that_hold_e
     monkeypatch.setenv("HELIX_LISTEN_JUDGE", "encoder")
     monkeypatch.setenv("HELIX_SESSION_HOURS", "0")
     monkeypatch.setattr(molab, "SAVE_SECONDS", 0.0)  # a checkpoint, and so a listening, after every step
+    _one_judge(monkeypatch)
     said = []
     monkeypatch.setattr(molab, "log", lambda *parts: said.append(" ".join(map(str, parts))))
     root = tmp_path / "run"
