@@ -15,6 +15,8 @@ HF_TOKEN = "PASTE_YOUR_ORG_TOKEN_HERE"      # a Hugging Face token that can read
 HF_REPO = "CorxLabs/Tristream-V2-SVS"       # where the trained model is
 SONG = "song.wav"                           # the song (a full mix, or a dry vocal); wav, flac, mp3
 VOICE = "voice.wav"                         # 10 to 30 seconds of the voice to sing it, sung or spoken, dry
+VOICE_KIND = "auto"                         # "sung" or "spoken" when you know which VOICE is: where the voice can
+                                            # sing is read from it, and "auto" is a guess
 OUT = "converted.wav"                       # where the result goes
 
 # how the new voice sings
@@ -126,7 +128,8 @@ print(f"the model: {root}", flush=True)
 # 3. the conversion
 COMMAND = [sys.executable, "-m", "helix_lm.scripts.tristream_molab", "--stage", "swap", "--root", root,
            "--hf-repo", "", "--no-pull", "--size", SIZE, "--song", Path(SONG).expanduser(), "--reference",
-           Path(VOICE).expanduser(), "--out", Path(OUT).expanduser(), "--key", KEY, "--fx", FX, "--backing",
+           Path(VOICE).expanduser(), "--reference-kind", VOICE_KIND, "--out", Path(OUT).expanduser(), "--key", KEY,
+           "--fx", FX, "--backing",
            BACKING, "--strength", STRENGTH, "--depth", DEPTH, "--breath", BREATH, "--liveliness", LIVELINESS,
            "--vibrato", VIBRATO, "--tune", TUNE, "--tune-speed-ms", TUNE_SPEED_MS, "--tries", TRIES]  # fmt: skip
 if not STEADY:

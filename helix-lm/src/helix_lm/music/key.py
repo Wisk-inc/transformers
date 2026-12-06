@@ -27,10 +27,19 @@ of semitones for a vocal alone. What still lies outside is sung as written and r
 Whether a few seconds are speech or song cannot be read from them with any safety. On 206 real clips of both
 (VocalSet's singers singing, and reading the words), the best sign in the pitch alone was wrong on one clip in
 eight, and the best in the sound (how fast the spectral envelope moves) on one in twenty, with sung words
-right where slow speech is. So :func:`plan_for_reference`, not told which it is, reads a reference whose pitch
-covers more than nine and a half semitones as sung and any other as spoken, and says what the other reading
-would have done where it differs. That is a guess: of VocalSet's fourteen spoken takes it reads three as sung,
-and sixteen of sixty-five four-second cuts of them. Say which it is when you know.
+right where slow speech is. So :func:`plan_for_reference`, not told which it is, reads a reference as sung when
+its pitch covers more than nine and a half semitones, or (2.9.7) when its voiced sound comes in long unbroken
+runs, and any other as spoken, and says what the other reading would have done where it differs. That is a
+guess: of VocalSet's fourteen spoken takes the spread alone reads three as sung, and sixteen of sixty-five
+four-second cuts of them. Say which it is when you know.
+
+2.9.7, after a real song came back an octave up (TRISTREAM.md 23.1). The voice shown was ten seconds of a man
+singing on a few high notes (178 to 287 Hz, 8.3 semitones). The spread read it as speech; and read as sung, the
+range a short clip shows ended above the lower third of the song's line, so an octave up left a little less of
+it outside (a cost of 1.22 against 1.66) and was taken. Two things changed. A reference whose voiced frames lie
+in long unbroken runs is sung whatever its spread (:func:`long_runs`): speech breaks its voicing at consonants
+and pauses. And a move by whole octaves is made only when it clearly helps (:data:`CLEARLY`): a short clip shows
+a part of a voice, and an octave is too much to give for a small gain against a range that is half a guess.
 """
 
 from __future__ import annotations
@@ -45,6 +54,13 @@ SPOKEN_BELOW, SPOKEN_ABOVE = 3.0, 16.0
 SUNG_BELOW, SUNG_ABOVE, SUNG_LEAST = 2.0, 4.0, 19.0
 #: a reference whose pitch covers more semitones than this (5th to 95th percentile) is taken for sung
 SUNG_SPREAD = 9.5
+#: and so is one with at least LONG_SHARE of its voiced frames in unbroken runs of LONG_RUN seconds and more
+#: (2.9.7): held notes and legato lines, where speech breaks off at every consonant and pause
+LONG_RUN, LONG_SHARE = 0.5, 0.95
+#: a move by whole octaves is made only when it clearly helps (2.9.7): what it leaves outside the voice's range
+#: (the cost of :func:`outside`) is at most this share of what lies outside where the melody is, and no more than
+#: half of the melody ends above the range
+CLEARLY = 0.5
 KINDS = ("spoken", "sung")
 
 
@@ -80,6 +96,22 @@ def voice_range(f0_hz: torch.Tensor, kind: str = "sung") -> dict:
     return {"low": _hz(low), "high": _hz(high), "middle": _hz(middle), "kind": kind, "known": True}
 
 
+def long_runs(f0_hz: torch.Tensor, frame_rate: float = 25.0, seconds: float = LONG_RUN) -> float:
+    """The share of a pitch track's voiced frames that lie in unbroken voiced runs of ``seconds`` and more: near 1
+    for held notes and a legato line, lower for speech, whose voicing stops at consonants and pauses. 0 when
+    nothing is voiced."""
+    voiced = (f0_hz.flatten() > 0).tolist()
+    need, total, long, start = seconds * frame_rate, 0, 0, None
+    for i, on in enumerate([*voiced, False]):
+        if on and start is None:
+            start = i
+        elif not on and start is not None:
+            total += i - start
+            long += i - start if i - start >= need else 0
+            start = None
+    return long / total if total else 0.0
+
+
 def outside(melody_hz: torch.Tensor, voice: dict, semitones: float = 0.0) -> dict:
     """How much of a melody lies outside a voice's range after it is moved by ``semitones``: the share of its
     voiced frames ``above`` and ``below``, how far the furthest note is out on each side (in semitones), and
@@ -111,10 +143,13 @@ def plan_key(melody_hz: torch.Tensor, voice: dict, mode: str | int | float = "oc
     * ``"none"``: nothing is moved.
 
     Of the intervals allowed, the one that leaves the least of the melody outside the voice's range is taken,
-    and of two that leave the same, the smaller. Returns ``semitones``, what lay outside ``before`` and
-    ``after`` (see :func:`outside`), and ``how``: a sentence for the report.
+    and of two that leave the same, the smaller. By whole octaves the melody is moved only when that clearly
+    helps (:data:`CLEARLY`); else it stays, and the report says what the octave would have done. Returns
+    ``semitones``, what lay outside ``before`` and ``after`` (see :func:`outside`), and ``how``: a sentence for
+    the report.
     """
     before = outside(melody_hz, voice)
+    held_back = None
     number = isinstance(mode, (int, float)) and not isinstance(mode, bool)
     if not (math.isfinite(mode) and abs(mode) <= 48 if number else mode in ("octave", "free", "none")):
         raise ValueError(f"key: {mode!r} is not 'octave', 'free', 'none' or a number of semitones from -48 to 48")
@@ -127,10 +162,20 @@ def plan_key(melody_hz: torch.Tensor, voice: dict, mode: str | int | float = "oc
             raise ValueError(f"key: {mode!r} is not 'octave', 'free', 'none' or a number of semitones")
         steps = range(-reach, reach + 1, 12 if mode == "octave" else 1)
         semitones = float(min(steps, key=lambda s: (round(outside(melody_hz, voice, s)["cost"], 3) + 0.01 * abs(s))))
+        if mode == "octave" and semitones:
+            there = outside(melody_hz, voice, semitones)
+            if there["cost"] > CLEARLY * before["cost"] or there["above"] > 0.5:
+                held_back, semitones = (semitones, there), 0.0
     after = outside(melody_hz, voice, semitones)
     kind = {"spoken": "a spoken reference", "sung": "a sung reference"}.get(voice.get("kind"), "its reference")
     where = f"{voice['low']:.0f} to {voice['high']:.0f} Hz"
-    if semitones == 0:
+    if held_back is not None:
+        octave, there = held_back
+        left, now = there["above"] + there["below"], before["above"] + before["below"]
+        how = (f"the melody stays where it is: {octave:+g} semitones would leave {left:.0%} of it outside the voice's "
+               f"range against {now:.0%} now, which is not clearly better (the voice, read from {kind}, sings "
+               f"{where}; a number of semitones as the key moves it all the same)")  # fmt: skip
+    elif semitones == 0:
         how = f"the melody stays where it is (the voice, read from {kind}, sings {where})"
     else:
         how = f"the melody is moved {semitones:+g} semitones for the voice (read from {kind}, it sings {where})"
@@ -141,15 +186,17 @@ def plan_key(melody_hz: torch.Tensor, voice: dict, mode: str | int | float = "oc
 
 
 def plan_for_reference(
-    melody_hz: torch.Tensor, reference_hz: torch.Tensor, mode: str | int | float = "octave", kind: str = "auto"
+    melody_hz: torch.Tensor, reference_hz: torch.Tensor, mode: str | int | float = "octave", kind: str = "auto",
+    frame_rate: float = 25.0,
 ) -> dict:
     """
     :func:`plan_key` for a reference whose pitch is ``reference_hz (T,)``. ``kind`` says what the reference is:
     ``"spoken"``, ``"sung"``, or ``"auto"`` when that is not known. The plan carries the ``voice`` it was made
     for.
 
-    Not known, a reference whose pitch covers more than :data:`SUNG_SPREAD` semitones is read as sung and any
-    other as spoken, and when the other reading would have moved the melody differently the report says so.
+    Not known, a reference is read as sung when its pitch covers more than :data:`SUNG_SPREAD` semitones or its
+    voiced frames (``frame_rate`` of them a second) lie in long unbroken runs (:func:`long_runs`), and as spoken
+    otherwise, and when the other reading would have moved the melody differently the report says so.
     Speech and song cannot be told apart safely from the pitch (held notes and its spread were both tried: VocalSet's
     singers read their words on nearly one note), so this is a guess, and it was chosen by counting. On 85 real
     references (14 spoken, 71 sung) and four melodies, two of women and two of men, moved by whole octaves, the
@@ -163,7 +210,8 @@ def plan_for_reference(
         voiced = reference_hz.flatten().float().cpu()
         voiced = _midi(voiced[voiced > 0])
         spread = float(voiced.quantile(0.95) - voiced.quantile(0.05)) if voiced.numel() >= 5 else 0.0
-        kind, guessed = ("sung" if spread > SUNG_SPREAD else "spoken"), True
+        runs = long_runs(reference_hz, frame_rate)
+        kind, guessed = ("sung" if spread > SUNG_SPREAD or runs >= LONG_SHARE else "spoken"), True
     voice = voice_range(reference_hz, kind)
     plan = {**plan_key(melody_hz, voice, mode), "voice": voice}
     if guessed and voice["known"]:
@@ -171,8 +219,9 @@ def plan_for_reference(
         else_ = plan_key(melody_hz, voice_range(reference_hz, other), mode)["semitones"]
         if else_ != plan["semitones"]:
             plan["how"] += (f". It was not said whether the reference is spoken or sung. Its pitch covers "
-                            f"{spread:.0f} semitones, so it was read as {kind}; read as {other} the melody would "
-                            f"have moved {else_:+g} semitones")  # fmt: skip
+                            f"{spread:.0f} semitones and {runs:.0%} of its voiced sound is in long unbroken runs, "
+                            f"so it was read as {kind}; read as {other} the melody would have moved {else_:+g} "
+                            "semitones")  # fmt: skip
     return plan
 
 

@@ -396,11 +396,20 @@ def test_a_soprano_line_goes_down_an_octave_for_a_low_spoken_voice_and_nothing_i
     assert same["semitones"] == 0 and "stays where it is" in same["how"]
 
 
+def _with_pauses(track: torch.Tensor) -> torch.Tensor:
+    """A pitch track as speech has it: its voicing stops at consonants and pauses (0.32 s of sound, 0.12 s without,
+    at 25 frames a second). Since 2.9.7 a reference whose voiced sound never breaks is read as sung."""
+    track = track.clone()
+    for i in range(8, track.numel(), 11):
+        track[i : i + 3] = 0.0
+    return track
+
+
 def test_a_reference_that_is_not_named_is_read_as_spoken_unless_its_pitch_ranges_wide():
     # measured on 85 real references and four melodies: planning both readings and taking the smaller move left
     # a man's melody where it was for a woman who was heard speaking (21 of 56 spoken references not as told)
     belt = torch.linspace(259.0, 558.0, 200)                        # a woman's belted line
-    low_speech = torch.cat([torch.linspace(100.0, 86.0, 80), torch.linspace(97.0, 84.0, 80)])
+    low_speech = _with_pauses(torch.cat([torch.linspace(100.0, 86.0, 80), torch.linspace(97.0, 84.0, 80)]))
     spoken = plan_for_reference(belt, low_speech, "octave", "spoken")["semitones"]
     sung = plan_for_reference(belt, low_speech, "octave", "sung")["semitones"]
     untold = plan_for_reference(belt, low_speech, "octave", "auto")
@@ -408,7 +417,7 @@ def test_a_reference_that_is_not_named_is_read_as_spoken_unless_its_pitch_ranges
     assert untold["semitones"] == -12 and untold["voice"]["kind"] == "spoken"
     assert "not said" in untold["how"] and "read as spoken" in untold["how"] and "-24" in untold["how"]
     run = torch.linspace(120.0, 250.0, 200)                         # a man's line, for a woman heard speaking
-    her_speech = torch.cat([torch.linspace(230.0, 195.0, 80), torch.linspace(220.0, 185.0, 80)])
+    her_speech = _with_pauses(torch.cat([torch.linspace(230.0, 195.0, 80), torch.linspace(220.0, 185.0, 80)]))
     told = plan_for_reference(run, her_speech, "octave", "spoken")["semitones"]
     as_sung = plan_for_reference(run, her_speech, "octave", "sung")["semitones"]
     assert (told, as_sung) == (12, 0)                               # the smaller move was 0: under her voice
