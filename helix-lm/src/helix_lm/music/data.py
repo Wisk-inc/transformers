@@ -72,6 +72,26 @@ MUSIC_SOURCES: tuple[MusicSource, ...] = (
         "techniques, scores, 9 languages",
         "research",
     ),
+    MusicSource(
+        "ace-opencpop",
+        "espnet/ace-opencpop-segments",
+        "singing",
+        125,
+        "CC BY-NC 4.0",
+        False,
+        "30 voices of a singing synthesizer (ACE Studio), every voice the same phrases",
+        "research",
+    ),
+    MusicSource(
+        "ace-kising",
+        "espnet/ace-kising-segments",
+        "singing",
+        24,
+        "CC BY-NC 4.0",
+        False,
+        "33 voices of a singing synthesizer and the singer they follow, the same phrases",
+        "research",
+    ),
     MusicSource("opensinger", "request form", "singing", 50, "CC BY-NC-SA", False, "66 singers", "research"),
     MusicSource(
         "m4singer", "request form", "singing", 29.8, "non-commercial", False, "20 singers, scores", "research"

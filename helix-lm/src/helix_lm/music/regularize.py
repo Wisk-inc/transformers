@@ -150,6 +150,8 @@ def mixture_weights(
     range_balance: bool = True,
     accent_balance: bool = True,
     boost: torch.Tensor | None = None,
+    capped: torch.Tensor | None = None,
+    cap: float = 1.0,
 ) -> torch.Tensor:
     """
     Sampling weights that fix the **domain** shares first and only then balance inside each domain, so a
@@ -157,8 +159,10 @@ def mixture_weights(
     ``1 - speech_share`` of every batch whatever the clip counts, speech gets ``speech_share`` (and zero when
     there is no speech, or no singing). Inside a domain, pitch-range buckets and accents are balanced as
     :func:`balanced_weights` does, and ``boost (n,)`` multiplies a clip's weight inside its domain (clips that
-    should be drawn more often: the shares of the domains stay as they are). Returns probabilities over
-    ``tags`` summing to one.
+    should be drawn more often: the shares of the domains stay as they are). ``capped (n,)`` marks clips that
+    together may be at most ``cap`` of their domain's draws (a synthesizer's renditions among recordings of
+    people): where the balance gives them more, they are drawn less and the domain's other clips more. A domain
+    that holds nothing else is left as it is. Returns probabilities over ``tags`` summing to one.
     """
     n = len(tags)
     if n == 0:
@@ -178,6 +182,11 @@ def mixture_weights(
         if boost is not None:
             inner = inner * boost[idx].float()
         inner = inner / inner.sum()
+        if capped is not None and cap < 1.0:
+            marked = capped[idx].bool()
+            held = float(inner[marked].sum())
+            if held > max(0.0, cap) and held < 1.0:
+                inner = torch.where(marked, inner * max(0.0, cap) / held, inner * (1.0 - max(0.0, cap)) / (1.0 - held))
         weights[idx] = inner * share
     if weights.sum() <= 0:  # only one domain present: it gets everything
         weights = balanced_weights(tags, by="range_bucket")

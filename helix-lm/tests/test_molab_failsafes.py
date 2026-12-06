@@ -239,8 +239,10 @@ def test_licences_are_read_from_the_publisher_and_non_commercial_sets_are_left_o
     assert molab.licence_problem(by, False) is None and molab.licence_problem([{"name": "a.zip"}], False) is None
     assert "not for commercial use" in molab.licence_problem(nc, False) and molab.licence_problem(nc, True) is None
     assert "no derivatives" in molab.licence_problem([{"licence": "cc-by-nd-4.0"}], True)
-    # since 2.9.7 GTSinger (CC BY-NC-SA 4.0) is one of the non-commercial sets a run can be told to train on
-    assert set(molab.NONCOMMERCIAL_SOURCES) == {"dagstuhl-choirset", "esmuc", "gtsinger"}
+    # since 2.9.7 GTSinger (CC BY-NC-SA 4.0) is one of the non-commercial sets a run can be told to train on,
+    # and since 2.9.8 the two ACE sets (CC BY-NC 4.0), which are taken only with hours of them asked for
+    assert set(molab.NONCOMMERCIAL_SOURCES) == {"dagstuhl-choirset", "esmuc", "gtsinger", "ace-opencpop",
+                                                "ace-kising"}  # fmt: skip
     assert not set(molab.NONCOMMERCIAL_SOURCES) & set(molab.CLEAN_SOURCES)
     args = SimpleNamespace(skip=[], emilia_hours=0.0)
     assert molab.wanted_sources(Path("."), args) == ["vocalset"]
@@ -251,6 +253,7 @@ def test_licences_are_read_from_the_publisher_and_non_commercial_sets_are_left_o
     listed = {s.name: s for s in MUSIC_SOURCES}
     assert not listed["dagstuhl-choirset"].commercial_ok and not listed["esmuc"].commercial_ok
     assert not listed["gtsinger"].commercial_ok
+    assert not listed["ace-opencpop"].commercial_ok and not listed["ace-kising"].commercial_ok
     assert listed["vocalset"].commercial_ok
 
 

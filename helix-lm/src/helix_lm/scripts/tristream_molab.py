@@ -64,6 +64,7 @@ import threading
 import time
 import traceback
 import zipfile
+import zlib
 from pathlib import Path
 
 DEFAULT_REPO = "CorxLabs/Tristream-V2-SVS"
@@ -79,10 +80,11 @@ AUDIO_SUFFIXES = (".wav", ".flac", ".mp3", ".ogg", ".m4a")
 
 STAGES = ("setup", "check", "data", "prepare", "codec", "refiner", "air", "teacher", "train", "eval", "push", "swap")
 PREPARE_FOLDERS = ("uploads", "raw/vocalset", "raw/dagstuhl-choirset", "raw/esmuc", "raw/gtsinger",
-                   "raw/emilia-yodas")  # fmt: skip
+                   "raw/ace-opencpop", "raw/ace-kising", "raw/emilia-yodas")  # fmt: skip
 #: prepared folders whose source is licensed for non-commercial use only (see NONCOMMERCIAL_SOURCES): never
 #: prepared or trained on unless --train-on-noncommercial is given
-NONCOMMERCIAL_FOLDERS = ("raw/dagstuhl-choirset", "raw/esmuc", "raw/gtsinger")
+NONCOMMERCIAL_FOLDERS = ("raw/dagstuhl-choirset", "raw/esmuc", "raw/gtsinger", "raw/ace-opencpop",
+                         "raw/ace-kising")  # fmt: skip
 
 # When things happen in training, counted in clips so that a bigger batch changes nothing (tests lower them).
 CODEC_DISC_AFTER = 5000 * 96            # codec: the discriminator joins after this many clips
@@ -333,8 +335,11 @@ def singer_split(tags) -> dict:
     split = split_singers([t.singer for t in tags])
     # VocalSet's held-out voices are its five benchmark singers. The 5 % hash on top of them took three of its
     # fifteen others (f4, m7, m8): a fifth of the singing that can be taught, never taught
-    return {s: "validation" if benchmark_singer(s) else ("train" if str(s).startswith("vocalset/") else side)
-            for s, side in split.items()}
+    # The ACE sets' voices (2.9.8) are a synthesizer's: none is held out. What the model is held to, in the score
+    # and in the listenings, stays people, and the same people as before those sets came
+    return {s: "validation" if benchmark_singer(s)
+            else ("train" if str(s).startswith(("vocalset/", "ace-")) else side)
+            for s, side in split.items()}  # fmt: skip
 
 
 def done(root: Path, stage: str) -> bool:
@@ -368,10 +373,19 @@ def noncommercial(args) -> bool:
     return bool(getattr(args, "train_on_noncommercial", False))
 
 
+def source_taken(args, name: str) -> bool:
+    """Whether the run takes this source: not skipped, and for a set of renditions (ACE-Opencpop, ACE-KiSing)
+    hours of them asked for (--ace-hours)."""
+    if name in getattr(args, "skip", []):
+        return False
+    info = NONCOMMERCIAL_SOURCES.get(name) or {}
+    return not info.get("parquet") or float(getattr(args, "ace_hours", 0.0) or 0.0) > 0
+
+
 def wanted_sources(root: Path, args) -> list[str]:
     wanted = [n for n in CLEAN_SOURCES if n not in args.skip and n != "slakh2100"]  # Slakh is opt-in (104 GB)
     if noncommercial(args):
-        wanted += [n for n in NONCOMMERCIAL_SOURCES if n not in args.skip]
+        wanted += [n for n in NONCOMMERCIAL_SOURCES if source_taken(args, n)]
     if getattr(args, "emilia_hours", 0) > 0 and token():
         wanted.append("emilia-yodas")
     return wanted
@@ -2075,9 +2089,15 @@ def disk_needed_gb(args, root: Path | None = None) -> float:
     # GTSinger (2.9.7): its 36 GB are in hf/gtsinger (raw/gtsinger holds second names for the same files), and
     # its 97 h of sung and spoken takes are prepared at the run's rate
     songs = noncommercial(args) and "gtsinger" not in getattr(args, "skip", [])
-    raw = max(0.0, 2.2 * shards + 6.0 - here("raw/**/*")) + (max(0.0, 36.0 - here("hf/gtsinger/**/*.wav"))
-                                                              if songs else 0.0)  # fmt: skip
-    prepared = max(0.0, 0.18 * (shards * EMILIA_SHARD_HOURS + 12 + (97 if songs else 0)) - here("prepared/**/*.wav"))
+    # the ACE sets (2.9.8): the hours of them that are kept, as the sets hold them (16-bit at 48 kHz is 0.35 GB an
+    # hour) and prepared at the run's rate; four shards of half a GB are on the disk while they are unpacked
+    ace = sum(ace_share(getattr(args, "ace_hours", 0.0) or 0.0) * info["hours"]
+              for name, info in NONCOMMERCIAL_SOURCES.items()
+              if info.get("parquet") and noncommercial(args) and source_taken(args, name))  # fmt: skip
+    raw = max(0.0, 2.2 * shards + 6.0 + 0.35 * ace + (2.0 if ace else 0.0) - here("raw/**/*")) + (
+        max(0.0, 36.0 - here("hf/gtsinger/**/*.wav")) if songs else 0.0)  # fmt: skip
+    prepared = max(0.0, 0.18 * (shards * EMILIA_SHARD_HOURS + 12 + (97 if songs else 0) + ace)
+                   - here("prepared/**/*.wav"))  # fmt: skip
     size = getattr(args, "size", "ts-765m")
     checkpoints = max(0.0, 40.0 - here("codec/*.pt", "refiner/*.pt", "air/*.pt", f"runs/{size}/*.pt"))
     weights = max(0.0, 3.0 + (3.1 if teacher else 0.0) - here("hf/hub/**/blobs/*"))
@@ -2604,17 +2624,24 @@ def stage_check(args) -> None:
     # the download routes of the singing sets
     sources = {**CLEAN_SOURCES, **(NONCOMMERCIAL_SOURCES if noncommercial(args) else {})}
     for name, info in sources.items():
-        if name in args.skip or name == "slakh2100" or source_on_disk(root / "raw" / name):
+        if not source_taken(args, name) or name == "slakh2100" or source_on_disk(root / "raw" / name):
             continue
-        if "hub" in info:  # a set kept on the Hub (GTSinger): it is listed there, with sound files in it
+        if "hub" in info:  # a set kept on the Hub (GTSinger, the ACE sets): it is listed there, with sound in it
             # (until 2.9.8 this asked Zenodo for a record the set does not have, and the KeyError that came of it
             # stopped every run that was told to train on the licensed sets, at its check)
             try:
                 listed = patiently(lambda info=info: hub_set_files(info["hub"]), f"check: {name}")
+                if info.get("parquet"):  # its sound is inside parquet shards, which need pyarrow to be read
+                    listed = [f for f in listed if re.fullmatch(r"data/train-\d+-of-\d+\.parquet", f)]
+                    import pyarrow.parquet  # noqa: F401
                 if not listed:
                     raise OSError("no sound file is listed in it")
                 log(f"check: {name} answers ({len(listed):,} files listed in {info['hub']} on the Hub, "
                     f"{info['gb']:.0f} GB)")  # fmt: skip
+            except ImportError:
+                problems.append(f"{name} is kept on the Hub as parquet files, and pyarrow, which reads them, is not "
+                                "installed: pip install pyarrow, or pass --ace-hours 0 to train without the "
+                                "ACE sets")  # fmt: skip
             except Exception as error:
                 problems.append(failed(f"{name} (huggingface.co/datasets/{info['hub']})", error,
                                        "the Hub does not hand it out to this machine; pass --skip "
@@ -2708,10 +2735,28 @@ NONCOMMERCIAL_SOURCES = {
     # shared under CC BY-NC-SA 4.0
     "gtsinger": {"hub": "AaronZ345/GTSinger", "gb": 36.0,
                  "note": "20 singers of 9 languages, 80 h of songs with techniques, CC BY-NC-SA 4.0"},
+    # 2.9.8: the scores of Opencpop and of KiSing sung again by a singing synthesizer (ACE Studio) in 30 and in 34
+    # voices: every voice sings the same phrases with the same timing. On the Hub as parquet shards, open (read on
+    # 2026-12-06: the train splits hold 100,510 phrases of 30 singers in 89 shards, 125 h, and 24,362 phrases of
+    # 34 singers in 19 shards, 24 h; a phrase is 4 s). --ace-hours of the 149 h are kept, the same phrases for
+    # every voice
+    "ace-opencpop": {"hub": "espnet/ace-opencpop-segments", "gb": 43.6, "parquet": True, "short": "aceo",
+                     "hours": 125.0, "singers": 30,
+                     "note": "30 voices of a singing synthesizer on one set of Mandarin songs, CC BY-NC 4.0"},
+    "ace-kising": {"hub": "espnet/ace-kising-segments", "gb": 10.8, "parquet": True, "short": "acek",
+                   "hours": 24.0, "singers": 34,
+                   "note": "33 voices of a singing synthesizer and the singer they follow, CC BY-NC 4.0"},
 }
 #: what each set licensed for non-commercial use is called on the model's page
 NONCOMMERCIAL_NAMES = {"raw/dagstuhl-choirset": "Dagstuhl ChoirSet (CC BY-NC-SA 4.0)",
-                       "raw/esmuc": "ESMUC (CC BY-NC 4.0)", "raw/gtsinger": "GTSinger (CC BY-NC-SA 4.0)"}  # fmt: skip
+                       "raw/esmuc": "ESMUC (CC BY-NC 4.0)", "raw/gtsinger": "GTSinger (CC BY-NC-SA 4.0)",
+                       "raw/ace-opencpop": "ACE-Opencpop (CC BY-NC 4.0)",
+                       "raw/ace-kising": "ACE-KiSing (CC BY-NC 4.0)"}  # fmt: skip
+#: the two ACE sets together, in hours, and the phrases of a song that are joined into one take: a phrase is 4 s
+#: and a lesson is 12 s, so three phrases fill a lesson that one would leave two thirds silent
+ACE_HOURS = 149.0
+ACE_JOIN = 3
+ACE_LEAST_HOURS = 10.0  # fewer hours asked for are taken as this many
 #: one Emilia-YODAS EN archive: 68.1 h in 25,482 clips of 820 speakers (EN-B000000.tar, measured), 1.09 GB each
 EMILIA_SHARD_HOURS = 68.0
 #: minutes between the data stage's tries: an outage of an hour or two is waited out, not counted out in ten
@@ -3086,19 +3131,22 @@ def stage_data(args) -> None:
     found = {}
     sources = {**CLEAN_SOURCES, **(NONCOMMERCIAL_SOURCES if noncommercial(args) else {})}
     if noncommercial(args):
-        taken = [NONCOMMERCIAL_NAMES[f"raw/{n}"] for n in NONCOMMERCIAL_SOURCES if n not in args.skip]
+        taken = [NONCOMMERCIAL_NAMES[f"raw/{n}"] for n in NONCOMMERCIAL_SOURCES if source_taken(args, n)]
         log(f"!! --train-on-noncommercial: {', '.join(taken) or 'no set (all skipped)'} trained on; the model is "
             "then not for commercial use, and is shared under CC BY-NC-SA 4.0")  # fmt: skip
     for name, info in sources.items():
-        if name in args.skip:
+        if not source_taken(args, name):
             continue
-        if "hub" in info:  # a set on the Hub (GTSinger): its takes, each under a name of its own
+        if "hub" in info:  # a set on the Hub (GTSinger, the ACE sets): its takes, each under a name of its own
             try:
                 if info["gb"] > args.max_gb and not (raw / name / ".fetched").exists():
                     log(f"{name}: {info['gb']:.0f} GB ({info['note']}); skipped: over --max-gb {args.max_gb}")
                     continue
                 stop_if_session_ends(args, f"data ({name})")
-                found[name] = fetch_gtsinger(raw / name, info["hub"], root / "hf" / name)
+                if info.get("parquet"):
+                    found[name] = fetch_ace(raw / name, name, root / "hf" / name, args.ace_hours)
+                else:
+                    found[name] = fetch_gtsinger(raw / name, info["hub"], root / "hf" / name)
                 stop_if_session_ends(args, f"data ({name})")
             except Exception as error:  # (a session's end is not an Exception: it goes up)
                 log(f"{name}: not fetched ({type(error).__name__}: {str(error)[:80]}); continue without it")
@@ -3336,6 +3384,200 @@ def fetch_gtsinger(folder: Path, repo: str, cache: Path) -> int:
     return takes
 
 
+def ace_share(hours: float) -> float:
+    """The share of each ACE set's takes that ``hours`` of the two together (--ace-hours) keeps: none for no
+    hours, and never less than ACE_LEAST_HOURS come to (a voice with no take, or one, cannot be shown)."""
+    hours = float(hours or 0.0)
+    return min(1.0, max(ACE_LEAST_HOURS, hours) / ACE_HOURS) if hours > 0 else 0.0
+
+
+def ace_segment(name: str, segment_id: str) -> tuple[str, str, int] | None:
+    """``(singer, song, number)`` of a phrase of an ACE set, from its id: ``acesinger_7#2001000012`` ->
+    ``("s07", "2001", 12)`` in ACE-Opencpop, ``kising_hiragi-yuki_421_003`` -> ``("hiragi-yuki", "421", 3)`` in
+    ACE-KiSing. None for an id of another shape."""
+    if name == "ace-opencpop":
+        found = re.fullmatch(r"acesinger_(\d+)#(\d{4})(\d{6})", segment_id)
+        return (f"s{int(found.group(1)):02d}", found.group(2), int(found.group(3))) if found else None
+    found = re.fullmatch(r"kising_(.+)_(\d+)_(\d+)", segment_id)
+    if not found:
+        return None
+    singer = re.sub(r"[^a-z0-9]+", "-", found.group(1).lower()).strip("-")
+    return (singer, found.group(2), int(found.group(3))) if singer else None
+
+
+def ace_kept(name: str, song: str, group: int, share: float) -> bool:
+    """Whether the take ``group`` of ``song`` (its phrases' numbers over ACE_JOIN) is among the ``share`` of the
+    set that is kept. The singer is not asked: a take that is kept is kept in every voice, so that each one has
+    the others singing the same phrases. A larger share keeps every take a smaller one does."""
+    return zlib.crc32(f"{name}:{song}:{group}".encode()) % 10000 < round(10000 * share)
+
+
+def ace_take_name(short: str, singer: str, song: str, numbers: list[int]) -> str:
+    """The file a take is kept under: ``aceo-s07__2001-000010-000012-3.wav`` (set and singer, then the song, the
+    first and the last phrase it holds and how many). Two takes with the same end hold the same phrases."""
+    return f"{short}-{singer}__{song}-{min(numbers):06d}-{max(numbers):06d}-{len(numbers)}.wav"
+
+
+def ace_singer(path: Path) -> str:
+    """``aceo-s07__2001-000010-000012-3.wav`` -> ``ace-opencpop/s07``."""
+    short, _, singer = Path(path).stem.split("__")[0].partition("-")
+    name = next((n for n, info in NONCOMMERCIAL_SOURCES.items() if info.get("short") == short), "ace")
+    return f"{name}/{singer}"
+
+
+def same_phrases(path: Path) -> str:
+    """What a take of an ACE set sings, the same word for every voice that sings it:
+    ``aceo-s07__2001-000010-000012-3.wav`` -> ``aceo:2001-000010-000012-3``. "" for any other file."""
+    head, found, tail = Path(path).name.split(".")[0].partition("__")
+    short = head.split("-")[0]
+    known = any(info.get("short") == short for info in NONCOMMERCIAL_SOURCES.values())
+    return f"{short}:{tail}" if found and tail and known else ""
+
+
+def ace_takes(rows, name: str, share: float):
+    """The takes of one shard of an ACE set: ``(file name, [sound of each phrase])`` for each run of phrases that
+    belong to one take (same singer, same song, numbers in the same ACE_JOIN) and are kept. ``rows`` gives
+    ``(segment id, sound)`` in the shard's order, which is by singer and then by phrase. A take cut in two by the
+    end of a shard comes out as two shorter takes, each under its own name."""
+    short = NONCOMMERCIAL_SOURCES[name]["short"]
+    key, numbers, sounds = None, [], []
+    for segment_id, sound in rows:
+        found = ace_segment(name, str(segment_id))
+        if found is None or not sound:
+            continue
+        singer, song, number = found
+        here = (singer, song, number // ACE_JOIN)
+        if here != key:
+            if numbers:
+                yield ace_take_name(short, key[0], key[1], numbers), sounds
+            key, numbers, sounds = here, [], []
+        if ace_kept(name, song, number // ACE_JOIN, share):
+            numbers.append(number)
+            sounds.append(sound)
+    if numbers:
+        yield ace_take_name(short, key[0], key[1], numbers), sounds
+
+
+def write_ace_take(target: Path, sounds: list[bytes]) -> bool:
+    """One take from the sound files of its phrases (each a whole WAV as the set holds it), one after the other.
+    Written under another name first: a file that is there is whole. False when a phrase does not read, is
+    empty, or is at another rate than the first: the take is then left out."""
+    import io
+
+    import numpy as np
+    import soundfile
+
+    parts, rate = [], None
+    for sound in sounds:
+        try:
+            wave, here = soundfile.read(io.BytesIO(sound), dtype="int16", always_2d=True)
+        except Exception:
+            return False
+        if wave.shape[0] == 0 or (rate is not None and here != rate):
+            return False
+        rate = here
+        parts.append(wave if wave.shape[1] == 1 else wave.astype(np.int32).mean(1, keepdims=True).astype(np.int16))
+    if not parts:
+        return False
+    # (the spare is not a sound file by its name: one left behind by a kill is never prepared as a clip)
+    spare = target.with_name(f"{target.stem}.{os.getpid()}.{threading.get_ident()}.part")
+    try:
+        soundfile.write(str(spare), np.concatenate(parts)[:, 0], rate, subtype="PCM_16", format="WAV")
+        os.replace(spare, target)
+    finally:
+        spare.unlink(missing_ok=True)
+    return True
+
+
+def fetch_ace(folder: Path, name: str, cache: Path, hours: float) -> int:
+    """The takes of an ACE set from the Hub into ``folder``: each shard of its train split is fetched, its phrases
+    joined into takes (:func:`ace_takes`) and written as sound files, and the shard deleted, four shards at a
+    time. Only the share of the set that ``hours`` keeps is written. A shard that was unpacked is not fetched
+    again by a later try. Returns the number of takes there, 0 when the set is not whole: a shard failed, or
+    fewer voices or takes are there than the set has. Once whole it is not fetched again (``.fetched``) unless
+    more hours are asked for than it was fetched with."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    info = NONCOMMERCIAL_SOURCES[name]
+    share = ace_share(hours)
+    marker, state_file = folder / ".fetched", folder / ".shards.json"
+    with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+        was = json.loads(marker.read_text())
+        if float(was["share"]) >= share - 1e-9:
+            log(f"{name}: {int(was['takes']):,} takes already on disk, not downloaded again")
+            return int(was["takes"])
+    try:
+        import pyarrow.parquet as parquet
+    except ImportError as error:
+        raise RuntimeError(f"{name} is kept on the Hub as parquet files, which need pyarrow to read: "
+                           "pip install pyarrow") from error  # fmt: skip
+    from huggingface_hub import hf_hub_download, list_repo_files
+
+    shards = sorted(f for f in list_repo_files(info["hub"], repo_type="dataset", token=token())
+                    if re.fullmatch(r"data/train-\d+-of-\d+\.parquet", f))  # fmt: skip
+    if not shards:
+        raise RuntimeError(f"{name}: no train shard is listed in {info['hub']}")
+    folder.mkdir(parents=True, exist_ok=True)
+    done: set[str] = set()
+    with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+        state = json.loads(state_file.read_text())
+        if abs(float(state["share"]) - share) < 1e-9:  # another share is other takes: every shard is read again
+            done = set(state["done"]) & set(shards)
+    todo = [s for s in shards if s not in done]
+    log(f"{name}: {len(shards)} shards on the Hub ({info['gb']:.0f} GB), {len(done)} unpacked by an earlier try; "
+        f"{share:.0%} of its takes are kept ({share * info['hours']:.0f} h of {info['hours']:.0f} h)")  # fmt: skip
+    began, lock, failed = time.time(), threading.Lock(), []
+
+    def one(shard: str) -> None:
+        if should_stop():
+            return
+        try:
+            path = Path(hf_hub_download(info["hub"], shard, repo_type="dataset", local_dir=str(cache),
+                                        token=token()))  # fmt: skip
+            file = parquet.ParquetFile(path)
+
+            def rows():
+                for batch in file.iter_batches(batch_size=64, columns=["segment_id", "audio"]):
+                    ids, sounds = batch.column("segment_id").to_pylist(), batch.column("audio").to_pylist()
+                    for segment_id, sound in zip(ids, sounds, strict=True):
+                        yield segment_id, (sound or {}).get("bytes")
+
+            for take, sounds in ace_takes(rows(), name, share):
+                if should_stop():
+                    return
+                if not (folder / take).exists():
+                    write_ace_take(folder / take, sounds)
+            file.close()
+            path.unlink(missing_ok=True)
+            with lock:
+                done.add(shard)
+                state_file.write_text(json.dumps({"share": share, "done": sorted(done)}))
+        except Exception as error:
+            if getattr(error, "errno", None) == errno.ENOSPC:
+                raise  # a full disk does not empty itself
+            with lock:
+                failed.append(f"{Path(shard).name}: {type(error).__name__}: {str(error)[:80]}")
+
+    with ThreadPoolExecutor(4) as pool:
+        list(pool.map(one, todo))
+    takes = sorted(p.name for p in folder.glob(f"{info['short']}-*__*.wav"))
+    singers = {ace_singer(Path(t)) for t in takes}
+    # a set that is whole has every shard unpacked and all of its voices (a shard that fails says so: it is not
+    # counted as unpacked)
+    whole = not failed and len(done) == len(shards) and len(singers) >= info["singers"]
+    log(f"{'' if whole else '!! '}{name}: {len(takes):,} takes of {len(singers)} voices in "
+        f"{time.time() - began:.0f} s (CC BY-NC 4.0)"
+        + ("" if whole else f"; {len(done)} of {len(shards)} shards unpacked"
+           + (f", {len(failed)} failed ({failed[0]})" if failed else "")
+           + f"; the set has {info['singers']} voices: it is not whole, and is gone on with at the next "
+           "try"))  # fmt: skip
+    if not whole:
+        return 0
+    shutil.rmtree(cache, ignore_errors=True)
+    marker.write_text(json.dumps({"takes": len(takes), "share": share}))
+    return len(takes)
+
+
 def vocalset_singer(path: Path) -> str:
     """``f1_arpeggios_belt_c_a.wav`` -> ``vocalset/f1``. When the singer's folder (``FULL/female2``) names a
     benchmark singer and the file name does not agree, the folder decides: the singers held out must stay out."""
@@ -3382,6 +3624,9 @@ def stage_prepare(args) -> None:
         ("raw/dagstuhl-choirset", False, "unknown", True, None, "choir", True, None),
         ("raw/esmuc", False, "unknown", True, None, "choir", True, None),
         ("raw/gtsinger", False, "unknown", True, gtsinger_singer, "singing", False, gtsinger_technique),
+        # the ACE sets: renditions of a known score by a synthesizer, dry by making; no song analysis
+        ("raw/ace-opencpop", False, "unknown", False, ace_singer, "singing", False, None),
+        ("raw/ace-kising", False, "unknown", False, ace_singer, "singing", False, None),
         ("raw/emilia-yodas", False, "unknown", False, emilia_speaker, "speech", True, None),  # no song analysis
     ]
     for folder, is_mixture, accent, analysis, singer_of, domain, gate, technique_of in sources:
@@ -5090,9 +5335,19 @@ def stage_train(args) -> None:
     if args.hard_boost != 1.0 and bool((boost != 1.0).any()):
         log(f"train: {int((boost != 1.0).sum())} clips of the hard kinds of singing are drawn "
             f"{args.hard_boost:g} times as often as the other sung clips")  # fmt: skip
+    # the ACE sets' renditions (2.9.8) add voices; they do not get to outnumber the recordings of people
+    renditions = torch.tensor([t.singer.startswith("ace-") for t in train_tags], dtype=torch.bool)
+    ace_cap = float(getattr(args, "ace_share", 1.0))
+    if bool(renditions.any()):
+        free = mixture_weights(train_tags, 0.0, boost=boost)[renditions].sum()
+        log(f"train: {int(renditions.sum()):,} clips are a synthesizer's renditions (the ACE sets, "
+            f"{len({t.singer for t in train_tags if t.singer.startswith('ace-')})} voices); by their number they "
+            f"would be {float(free):.0%} of the sung clips drawn, and are held to {min(ace_cap, float(free)):.0%} "
+            f"(--ace-share {ace_cap:g})")  # fmt: skip
     # shared memory: the curriculum updates it in place and the batch workers (other processes) read it
     weights = mixture_weights(
-        train_tags, speech_share_at(0.0, args.speech_share_start, args.speech_share_end), boost=boost
+        train_tags, speech_share_at(0.0, args.speech_share_start, args.speech_share_end), boost=boost,
+        capped=renditions, cap=ace_cap,
     ).share_memory_()
     run = root / "runs" / args.size
     run.mkdir(parents=True, exist_ok=True)
@@ -6114,7 +6369,7 @@ def stage_train(args) -> None:
                 drawn = share
                 if pair_feed is not None:
                     drawn = min(1.0, share / max(1e-6, 1.0 - args.convert_share * distill_share))
-                weights.copy_(mixture_weights(train_tags, drawn, boost=boost))
+                weights.copy_(mixture_weights(train_tags, drawn, boost=boost, capped=renditions, cap=ace_cap))
                 last_share = share
                 log(f"curriculum: speech share now {share:.0%}"
                     + (f" ({drawn:.0%} of the recordings drawn: the teacher's pairs are all sung)"
@@ -7612,6 +7867,17 @@ def main(argv: list[str] | None = None) -> int:
         "--emilia-hours", type=float, default=300.0, help="data: hours of Emilia-YODAS speech (CC BY) to fetch"
     )
     parser.add_argument(
+        "--ace-hours", type=float, default=45.0,
+        help="data: with --train-on-noncommercial, hours of ACE-Opencpop and ACE-KiSing (CC BY-NC; 149 h in 64 "
+        "voices of a singing synthesizer, every voice the same phrases) to fetch: the same phrases for every "
+        "voice; 0: none, and fewer than 10 are taken as 10",
+    )  # fmt: skip
+    parser.add_argument(
+        "--ace-share", type=float, default=0.25,
+        help="train: the most of the sung clips drawn that may be the ACE sets' (renditions by a synthesizer: "
+        "they add voices, and are kept from outnumbering the recordings of people)",
+    )  # fmt: skip
+    parser.add_argument(
         "--data-attempts", type=int, default=5, help="data: runs that insist on every source before going on"
     )
     parser.add_argument("--speech-share-start", type=float, default=0.5, help="train: speech share of a batch, start")
@@ -7636,8 +7902,9 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--train-on-noncommercial", action="store_true",
-        help="data: also fetch and train on GTSinger (CC BY-NC-SA), Dagstuhl ChoirSet (CC BY-NC-SA) and ESMUC "
-        "(CC BY-NC), less the ones named with --skip; the model is then not for commercial use",
+        help="data: also fetch and train on GTSinger (CC BY-NC-SA), Dagstuhl ChoirSet (CC BY-NC-SA), ESMUC "
+        "(CC BY-NC) and --ace-hours of ACE-Opencpop and ACE-KiSing (CC BY-NC), less the ones named with --skip; "
+        "the model is then not for commercial use",
     )  # fmt: skip
     parser.add_argument("--allow-cpu", action="store_true", help="train on the CPU when there is no GPU (a test)")
     parser.add_argument("--no-check", action="store_true", help="skip the checks before the run")
