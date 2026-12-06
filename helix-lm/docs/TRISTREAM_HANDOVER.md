@@ -322,7 +322,10 @@ Suggested split of about 49 machine hours (spot at $5.84):
 | spare for a spot preemption (a new machine prepares again) or slow downloads | 5 |
 
 Stop rule: if the 20-pair WavLM voice match has not moved past about 0.82 by the middle of training, stop and
-look rather than spend the rest; more of the same will not reach 0.90.
+look rather than spend the rest; more of the same will not reach 0.90. (Since 2.9.7: two real takes of one singer
+score about 0.81 on this judge, so 0.82 is already the level of real takes. Read each listening in
+`eval/listen.json` against the real-take score the log prints at the first one, and stop when the voice has not
+risen by the middle.)
 
 ## 4b. A real song, heard by the owner (5 December 2026)
 

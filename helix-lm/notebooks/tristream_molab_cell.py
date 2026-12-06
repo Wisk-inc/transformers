@@ -96,7 +96,9 @@ PATIENCE_HOURS = 0                          # training ends once this many hours
                                             # on the flow (0: it trains to the end of its hours). 0 for this run:
                                             # that score says nothing of the voice, and with new lessons it may
                                             # take hours to pass the old one. eval/listen.json says how the voice
-                                            # goes; stop the cell if it is not past 0.82 by the middle
+                                            # goes. The log's first listening says what two real takes of the
+                                            # voices score (about 0.81 on VocalSet): read the voice against that,
+                                            # and stop the cell if it has not risen by the middle
 VOICE_LESSONS = True                        # True: the lessons 2.9.4 adds (see above and below)
 SOULX_EVAL = False                          # True: the comparison also runs on SoulX-Singer-Eval's 50 singers
                                             # (CC BY-NC 4.0: only for non-commercial use; 60 MB, never trained on,
