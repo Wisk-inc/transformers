@@ -120,6 +120,11 @@ class Heard:
     # of it, and the share of frames further off (failsafe.pitch_errors; the notes lost are counted apart)
     pitch_cents: float = math.nan
     pitch_far: float = math.nan
+    # the voice by the measure published results use (2.9.8): the result against the very clip that showed the
+    # voice (SoulX-Singer-Eval's ``prompt_gen_cos_sim``, with the same speaker verification model; SoulX-Singer
+    # reports 0.92 by it). ``voice`` above is the result against another take of that singer, which is harder:
+    # two real takes of one singer score 0.81 by it at the median. This one is said and not locked
+    voice_shown: float = math.nan
 
     @property
     def margin(self) -> float:
@@ -131,7 +136,9 @@ class Heard:
                 f"x{self.top_movement:.2f} and warble x{self.warble:.2f} of the take heard, words {self.words:.3f}, "
                 f"onsets {self.onsets:.2f}"
                 + (f", pitch {self.pitch_cents:.0f} cents off ({self.pitch_far:.1%} of the frames far off)"
-                   if math.isfinite(self.pitch_cents) and math.isfinite(self.pitch_far) else ""))  # fmt: skip
+                   if math.isfinite(self.pitch_cents) and math.isfinite(self.pitch_far) else "")
+                + (f"; against the clip shown, as published results measure it, {self.voice_shown:.3f}"
+                   if math.isfinite(self.voice_shown) else ""))  # fmt: skip
 
     def of(self, group: str) -> Heard:
         """The same, over the conversions into one group of voices (``"male"``, ``"low"``: :class:`Pair`)."""
@@ -171,7 +178,7 @@ def heard_from(rows: list) -> Heard:
 
     return Heard(mean("voice"), mean("old_voice"), mean("clarity_db"), mean("notes_lost"), list(rows),
                  mean("top_movement"), mean("warble"), mean("liveliness"), mean("words"), mean("onsets"),
-                 mean("pitch_cents"), mean("pitch_far"))  # fmt: skip
+                 mean("pitch_cents"), mean("pitch_far"), mean("voice_shown"))  # fmt: skip
 
 
 def hear(converter, pairs: list[Pair], sample_rate: int, judge: Judge, keep: list | None = None) -> Heard:
@@ -219,6 +226,7 @@ def hear(converter, pairs: list[Pair], sample_rate: int, judge: Judge, keep: lis
         rows.append({
             "pair": pair.name, "group": pair.group, "voice": judge.similarity(made, pair.target, sample_rate),
             "old_voice": judge.similarity(made, source, sample_rate),
+            "voice_shown": judge.similarity(made, reference, sample_rate),
             "clarity_db": hnr_db(made[None], sample_rate), "notes_lost": lost,
             "top_movement": alive["top_movement_ratio"], "warble": alive["warble_ratio"],
             "liveliness": alive["liveliness_error"], "words": words_kept(converter.codec, made, source),

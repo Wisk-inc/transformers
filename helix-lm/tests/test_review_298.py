@@ -228,7 +228,51 @@ def test_the_head_to_head_hears_the_contender_beside_the_model_and_the_published
     assert saved["contender"]["pairs"] == saved["tristream"]["pairs"] > 0 and "contender" in saved["rows"]
     assert "contender" in results["held-out singers"]
     assert any(line.startswith("[head-to-head] TriStream's contender.pt (not handed on) on ") for line in said), said
+    # every converter's voice is also given against the very clip that showed it, as published results measure it
+    for side in ("tristream", "soulx_singer_svc", "contender"):
+        assert math.isfinite(saved[side]["voice_shown"]) and "voice_shown" in saved["rows"][side][0]
+    assert any("against the clip shown, as published results measure it" in line for line in said), said
     # one the weights handed on have passed is not heard again
     molab.write_json(run / "contender.json", {**molab.checkpoint_meta(run / "contender.pt"), "contends": False})
     molab.head_to_head(args, root, torch.device("cpu"))
     assert "contender" not in json.loads((root / "eval" / "head_to_head.json").read_text())
+
+
+# ------------------------------------------------- the voice as published results measure it (against the prompt) --
+def test_the_voice_is_also_heard_against_the_clip_shown_and_that_number_is_not_locked():
+    """SoulX-Singer-Eval's speaker similarity is the result against the prompt (``prompt_gen_cos_sim``, the same
+    WavLM model). Until 2.9.8 only the harder number was heard: the result against another take of the singer."""
+    from helix_lm.music.listen import LOCKS, Pair, hear, heard_from, measures
+
+    class Judge:
+        name = "a judge"
+
+        def similarity(self, a, b, sample_rate):  # the two sounds' first samples say what it hears
+            return round(float(a.reshape(-1)[0]) * float(b.reshape(-1)[0]), 6)
+
+    class Converter:
+        codec = type("Codec", (), {"config": type("Config", (), {"frame_rate": 93.75})()})()
+
+        def embed(self, reference, sample_rate):
+            return None
+
+        def convert(self, source, f0, speaker, sample_rate, reference=None):
+            made = _voice(220.0, seconds=1.0, seed=3)
+            made[0] = 0.5                                     # what the judge hears of the result
+            return made, "made"
+
+    def clip(first, f0=220.0, seed=0):
+        wave = _voice(f0, seconds=1.0, seed=seed)
+        wave[0] = first
+        return wave
+
+    pairs = [Pair(clip(0.2), clip(0.8, 250.0, 1), clip(0.6, 250.0, 2), "a as b", "female")]
+    heard = hear(Converter(), pairs, SR, Judge())
+    assert heard.voice == pytest.approx(0.5 * 0.6) and heard.voice_shown == pytest.approx(0.5 * 0.8)
+    assert heard.old_voice == pytest.approx(0.5 * 0.2) and heard.rows[0]["voice_shown"] == pytest.approx(0.4)
+    assert "against the clip shown, as published results measure it, 0.400" in heard.said()
+    assert "voice_shown" not in measures(heard) and "voice_shown" not in LOCKS  # said, never locked
+    assert heard.of("female").voice_shown == pytest.approx(0.4)
+    # a listening made before 2.9.8 has no such number, and says none
+    old = heard_from([{k: v for k, v in heard.rows[0].items() if k != "voice_shown"}])
+    assert math.isnan(old.voice_shown) and "against the clip shown" not in old.said()

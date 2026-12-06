@@ -5791,7 +5791,7 @@ def stage_train(args) -> None:
                 write_json(lock_file.with_suffix(".json"), {**meta, **settings, "records": lock["records"],
                                                             "listened": listening["told"]})  # fmt: skip
                 note_listening(root, {"step": lock["step"], "hours": round(budget.elapsed, 3), "what": "voice.pt",
-                                      "heard": lock["records"], "kept": True}, lock)  # fmt: skip
+                                      "heard": lock["records"], "kept": True, **shown_said(heard)}, lock)  # fmt: skip
                 log(f"train: listened to voice.pt (step {lock['step']}): {heard.said()}{groups_said(heard)}")
             log(f"train: locked at step {lock['step']}: "
                 + ", ".join(said(name, value) for name, value in lock["records"].items())
@@ -5907,7 +5907,7 @@ def stage_train(args) -> None:
             took = time.time() - began  # a listening is paid for in the stage's hours: the log says what it costs
             now = measures(heard)
             entry = {"step": step, "hours": round(budget.elapsed, 3), "what": "the averaged weights", "heard": now,
-                     "seconds": round(took, 1)}  # fmt: skip
+                     "seconds": round(took, 1), **shown_said(heard)}  # fmt: skip
             line = (f"listening at step {step} ({budget.elapsed:.1f} h, heard in {took:.0f} s): {heard.said()}"
                     f"{groups_said(heard)}")  # fmt: skip
             if not lock["records"]:
@@ -6569,6 +6569,14 @@ def listening_judge(device, codec, encoder):
     return judge
 
 
+def shown_said(heard) -> dict:
+    """``{"voice_shown": ...}`` for a listening's entry: the voice against the very clip that showed it, as
+    published results measure it (:class:`helix_lm.music.listen.Heard`). It is written beside the locked
+    measures and is not one of them. {} when it was not measured."""
+    value = getattr(heard, "voice_shown", math.nan)
+    return {"voice_shown": round(float(value), 4)} if math.isfinite(value) else {}
+
+
 def lock_of(run: Path) -> dict:
     """What is said beside ``voice.pt``, the averaged weights whose highs are locked
     (:func:`helix_lm.music.listen.ratchet`): their step, the highs (``records``), what those were measured with
@@ -6782,7 +6790,7 @@ def pick_by_listening(args, root: Path, codec, device) -> None:
 
         def noted(name: str, heard, **what) -> None:
             """One listening of the pick, written to eval/listen.json and kept for eval/pick.json."""
-            entry = {"what": name, "heard": measures(heard), **what}
+            entry = {"what": name, "heard": measures(heard), **shown_said(heard), **what}
             verdict["listenings"].append(entry)
             note_listening(root, {"hours": float(checkpoint_meta(latest_file).get("hours", 0.0)), **entry},
                            {"records": records, "step": holder["step"] if holder else None})  # fmt: skip
