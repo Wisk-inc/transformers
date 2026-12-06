@@ -1634,6 +1634,10 @@ def model_card(root: Path, args) -> str:
                 if restricted
                 else "Sets licensed for non-commercial use were left out of training."
             ),
+            *(["The ACE sets are renditions by a singing synthesizer (ACE Studio), not recordings of people: they "
+               f"are held to {float(getattr(args, 'ace_share', 0.25)):.0%} of the sung clips drawn, and none of "
+               "their voices is among the voices the model is scored on."]
+              if any(f.startswith("raw/ace-") for f in restricted) else []),  # fmt: skip
             *taught_by,
             "",
             "## Evaluation",

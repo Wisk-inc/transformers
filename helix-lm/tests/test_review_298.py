@@ -849,3 +849,25 @@ def test_each_measure_is_held_to_the_bar_against_the_published_converter():
     held = against(ours, flat)
     assert held["measures"]["margin"]["times"] is None and held["measures"]["margin"]["met"]
     assert "voice_shown" not in held["measures"] and "no ratio" in against_said(held)
+
+
+def test_the_models_page_names_the_ace_sets_and_says_they_are_renditions(tmp_path):
+    from types import SimpleNamespace
+
+    import helix_lm.scripts.tristream_molab as molab
+
+    args = SimpleNamespace(root=str(tmp_path), hf_repo="", size="ts-tiny", train_on_noncommercial=True,
+                           speech_share_start=0.5, speech_share_end=0.1, ace_share=0.25, teacher="none",
+                           teacher_hours=0.0, sample_rate=SR)  # fmt: skip
+    (tmp_path / "prepared").mkdir()
+    sources = ["raw/vocalset", "raw/gtsinger", "raw/ace-opencpop", "raw/ace-kising", "raw/emilia-yodas"]
+    summary = tmp_path / "prepared" / "summary.json"
+    summary.write_text(json.dumps({"hours": 400.0, "accepted": 9, "sources": sources}))
+    card = molab.model_card(tmp_path, args)
+    assert ("This run also trained on GTSinger (CC BY-NC-SA 4.0) and ACE-Opencpop (CC BY-NC 4.0) and ACE-KiSing "
+            "(CC BY-NC 4.0): **the model is not for commercial use**") in card  # fmt: skip
+    assert "renditions by a singing synthesizer (ACE Studio), not recordings of people" in card
+    assert "held to 25% of the sung clips drawn" in card
+    # a run without them says nothing of them
+    summary.write_text(json.dumps({"hours": 400.0, "accepted": 9, "sources": ["raw/vocalset", "raw/gtsinger"]}))
+    assert "ACE" not in molab.model_card(tmp_path, args)
