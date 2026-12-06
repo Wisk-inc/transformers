@@ -340,6 +340,17 @@ def done(root: Path, stage: str) -> bool:
     return (root / "markers" / stage).exists()
 
 
+def new_release(root: Path, args) -> bool:
+    """True when the run is asked for a release (``--release 2.1``) other than the one its singing model was
+    trained as: the next model of the family, trained on from the one handed on (TRISTREAM_HANDOVER.md, 1a). Only
+    then do the lessons of a model that has trained already change (more pairs from the teacher), and --from-best
+    goes back to best.pt once more. A run stopped and started again in the middle of its hours is not one: its
+    checkpoint says the release asked for."""
+    asked = str(getattr(args, "release", "") or "")
+    latest = root / "runs" / str(getattr(args, "size", "")) / "latest.pt"
+    return bool(asked) and latest.exists() and asked != str(checkpoint_meta(latest).get("release", "") or "")
+
+
 def has_audio(folder: Path) -> bool:
     return folder.exists() and any(p.suffix.lower() in AUDIO_SUFFIXES for p in folder.rglob("*"))
 
@@ -485,9 +496,10 @@ def complete(root: Path, stage: str, args) -> bool:
         if not teacher_on(args):
             return True
         state = teacher_state(root)
-        return (root / "teacher" / "manifest.json").exists() and (
-            state.get("exhausted", False) or state.get("hours", 0.0) + 0.02 >= args.teacher_hours
-        )
+        spent = state.get("hours", 0.0) + 0.02 >= args.teacher_hours
+        if new_release(root, args) and state.get("release") != args.release and not spent:
+            return False  # a new release, and the pairs were planned for the one before: the stage plans again
+        return (root / "teacher" / "manifest.json").exists() and (state.get("exhausted", False) or spent)
     if stage in ("codec", "refiner", "air", "train") and getattr(args, f"{stage}_hours", 0) <= 0:
         return True
     artifact = {
@@ -641,13 +653,20 @@ def best_to_go_on_from(args, state: dict | None, best_file: Path, device) -> dic
     that scored best, and the steps after them left behind). Once per run: a run that went back before goes on
     from latest.pt, also when the program starts again after a fault. None when there is nothing to go back to.
     For a run whose later steps went wrong: in the B300 run of 2.9.2 the singer adversary ran away after step
-    7,645, and every score after it was worse than that one."""
+    7,645, and every score after it was worse than that one. And once more for each new release (``--release``):
+    the next model of the family is trained on from the one handed on."""
     if not getattr(args, "from_best", False) or state is None:
         return None
+    asked, trained_as = str(getattr(args, "release", "") or ""), str(state.get("release", "") or "")
     if state.get("restarted_from") is not None:
-        log(f"train: this run went back to best.pt (step {state['restarted_from']}) before; it goes on from "
-            "latest.pt")  # fmt: skip
-        return None
+        if not asked or asked == trained_as:
+            log(f"train: this run went back to best.pt (step {state['restarted_from']}) before; it goes on from "
+                "latest.pt")  # fmt: skip
+            return None
+        # a new release (2.9.7): trained on from the model handed on. Until then a run that had gone back once
+        # (the B300 run of 2.9.3, to step 7,645) could never go on from its best.pt again
+        log(f"train: release {asked} is asked for and these weights were trained as "
+            f"{trained_as or 'the release before it'}: the run goes back to best.pt once more, for it")  # fmt: skip
     try:
         kept = load_checkpoint(best_file, device, "best.pt") if best_file.exists() else None
     except CheckpointUnreadable as error:
@@ -2051,7 +2070,10 @@ def disk_needed_gb(args, root: Path | None = None) -> float:
     size = getattr(args, "size", "ts-765m")
     checkpoints = max(0.0, 40.0 - here("codec/*.pt", "refiner/*.pt", "air/*.pt", f"runs/{size}/*.pt"))
     weights = max(0.0, 3.0 + (3.1 if teacher else 0.0) - here("hf/hub/**/blobs/*"))
-    pairs = max(0.0, 12.9 - here("teacher/pairs/*.wav")) if teacher else 0.0
+    # a pair is 12 s of sound, 0.58 MB: 12.9 GB for the 16,098 of a first plan with a tar on its way to the Hub,
+    # and as much again for each such number asked for (--teacher-pairs)
+    asked = max(16098, int(getattr(args, "teacher_pairs", 0) or 0))
+    pairs = max(0.0, 12.9 * asked / 16098 - here("teacher/pairs/*.wav")) if teacher else 0.0
     return raw + prepared + checkpoints + weights + pairs
 
 
@@ -4606,7 +4628,9 @@ def finish_teacher(args, root: Path, out: Path, rows: list[dict], failed: str | 
 
     drop = 0.0 if getattr(args, "teacher_keep_all", False) else args.teacher_drop
     pairs = write_pair_list(out, rows, drop, failed, limits)
-    write_json(out / "state.json", {"hours": budget.elapsed, "exhausted": exhausted, "starts": 0, "rows": len(rows)})
+    release = str(getattr(args, "release", "") or "")  # the release these pairs were planned for (complete())
+    write_json(out / "state.json", {"hours": budget.elapsed, "exhausted": exhausted, "starts": 0, "rows": len(rows),
+                                    **({"release": release} if release else {})})  # fmt: skip
     if rows:
         hard = sum(distill.is_hard(row["source"]["technique"]) for row in pairs)
         spoken_voices = sum(row["voice"]["domain"] == "speech" for row in pairs)
@@ -4663,7 +4687,9 @@ def stage_teacher(args) -> None:
         log("!! teacher: the Hub's pairs could not be pulled after several tries; this session trains with the "
             f"{len(kept_pairs(root))} pairs here, and the next one pulls them again")  # fmt: skip
         return
-    if getattr(args, "size", None) and (root / "runs" / args.size / "latest.pt").exists():
+    if getattr(args, "size", None) and (root / "runs" / args.size / "latest.pt").exists() and not new_release(
+        root, args
+    ):
         # the pairs come before training: a run that has trained already (more teacher hours asked for on a later
         # run, or a stage that ended without its marker) keeps the pairs it has, and does not change what the
         # lessons draw from halfway through
@@ -6995,7 +7021,13 @@ def main(argv: list[str] | None = None) -> int:
                         help="train: keep best.pt by the flow score alone, without listening to the last weights")
     parser.add_argument("--from-best", action="store_true",
                         help="train: go on from best.pt (the weights that scored best) with fresh optimizer "
-                             "moments and the patience from zero, leaving the steps after it behind; once per run")
+                             "moments and the patience from zero, leaving the steps after it behind; once per run, "
+                             "and once more for each new --release")
+    parser.add_argument("--release", default="",
+                        help="the release this run trains, as in TriStream-2.1-765M (\"2.1\"): saved with the "
+                             "weights. A release other than the one the weights were trained as is the next model "
+                             "of the family: --from-best goes back to best.pt for it, and the teacher may make more "
+                             "pairs for it")
     parser.add_argument("--skip", nargs="*", default=[])
     parser.add_argument(
         "--uploads-are-mixtures", action="store_true", help="prepare: the uploads are full songs (separate them)"

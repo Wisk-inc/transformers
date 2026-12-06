@@ -67,9 +67,17 @@
 
 HF_TOKEN = "PASTE_YOUR_ORG_TOKEN_HERE"      # a Hugging Face write token for the CorxLabs organisation
 HF_REPO = "CorxLabs/Tristream-V2-SVS"       # private: checkpoints, backups, markers, benchmark results
-GPU_HOURS = 30                              # the GPU hours you have in total for this model; 0 = the full budgets.
-                                            # 30 caps the singing model at about 25 h in all (9 are done)
-MACHINE_HOURS = 26                          # the hours the machine is rented for, counted from its start (0: no
+RELEASE = "2.1"                             # the model this run trains: TriStream-2.1-765M, trained on from the
+                                            # best.pt of 2.0 ("" keeps going with the model as it is)
+TRAIN_HOURS = 58                            # the singing model's hours in all: the 25.8 it has, and 32 more.
+                                            # 0: split GPU_HOURS between the stages, as a first run does
+GPU_HOURS = 30                              # only with TRAIN_HOURS = 0: the GPU hours in total for this model
+TEACHER_HOURS = 3                           # only with TRAIN_HOURS > 0: the teacher's hours in all (0.6 are spent);
+                                            # what it does not need goes to the singing model
+TEACHER_PAIRS = 28000                       # the pairs the teacher plans for this release (16 GB; 0: six a take)
+LISTEN_HOURS = 2                            # hours of training between two listenings. Each converts the 20
+                                            # held-out pairs once; the log says how long it took (0: none)
+MACHINE_HOURS = 49                          # the hours the machine is rented for, counted from its start (0: no
                                             # end; 0 on molab): the run saves and pushes 30 minutes before that
 SIZE = "ts-765m"                            # "ts-300m" for a smaller, faster model
 ROOT = "auto"                               # "auto": the folder that already holds this run, else the disk with
@@ -83,9 +91,12 @@ BACKEND = "pretrained"                      # "pretrained": published vocoder an
 TEACHER = True                              # True: about a twentieth of the hours (half an hour to two) go to making
                                             # pairs of one take in two voices with a published converter first
                                             # (with BACKEND = "pretrained"; with "own" those hours go to training)
-RESTART_FROM_BEST = True                    # True: training goes on from best.pt, once (see above)
-PATIENCE_HOURS = 3                          # training ends once this many hours of it pass with no new best score
-                                            # (0: it trains to the end of its hours)
+RESTART_FROM_BEST = True                    # True: training goes on from best.pt, once for each release
+PATIENCE_HOURS = 0                          # training ends once this many hours of it pass with no new best score
+                                            # on the flow (0: it trains to the end of its hours). 0 for this run:
+                                            # that score says nothing of the voice, and with new lessons it may
+                                            # take hours to pass the old one. eval/listen.json says how the voice
+                                            # goes; stop the cell if it is not past 0.82 by the middle
 VOICE_LESSONS = True                        # True: the lessons 2.9.4 adds (see above and below)
 SOULX_EVAL = False                          # True: the comparison also runs on SoulX-Singer-Eval's 50 singers
                                             # (CC BY-NC 4.0: only for non-commercial use; 60 MB, never trained on,
@@ -288,7 +299,11 @@ else:                                       # a value left by an earlier run of 
 #    With the pretrained backend the program gives the codec's and the refiner's hours to the singing model.
 def plan(gpu_hours: float, backend: str, teacher: bool = False) -> list:
     pretrained = backend != "own"
-    if gpu_hours <= 0:
+    if TRAIN_HOURS > 0:  # a model that has trained: its hours in all, and the teacher's
+        hours = {"--emilia-hours": "300", "--codec-hours": "0", "--refiner-hours": "0",
+                 "--train-hours": str(TRAIN_HOURS), "--push-every-hours": "1",
+                 "--teacher-hours": str(TEACHER_HOURS) if teacher else "0"}
+    elif gpu_hours <= 0:
         hours = {"--emilia-hours": "300", "--codec-hours": "240", "--refiner-hours": "48", "--train-hours": "200",
                  "--push-every-hours": "2", "--teacher-hours": "2.0" if teacher else "0"}
     else:
@@ -312,6 +327,9 @@ COMMAND = ([sys.executable, "-m", PROGRAM, "--root", root, "--stage", "all", "--
            + (["--skip", "dagstuhl-choirset", "esmuc"] if NONCOMMERCIAL and not CHOIRS else [])
            + (["--soulx-eval"] if SOULX_EVAL else [])
            + (["--from-best"] if RESTART_FROM_BEST else [])
+           + (["--release", RELEASE] if RELEASE else [])
+           + (["--teacher-pairs", str(TEACHER_PAIRS)] if TEACHER and TEACHER_PAIRS else [])
+           + ["--listen-hours", str(LISTEN_HOURS)]
            + ["--patience-hours", str(PATIENCE_HOURS), "--patience-margin", "0"]
            # the voice of best.pt stayed near the singer it heard (speaker verification 0.73 to the new voice, a
            # singer's own two takes 0.93 to 0.97): more lessons where the singer heard is not the singer asked for.

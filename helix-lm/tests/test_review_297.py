@@ -476,6 +476,108 @@ def test_training_locks_the_weights_handed_on_and_takes_only_weights_that_hold_e
 
 
 # ------------------------------------------------- the next model of the family: trained on from the one handed on --
+def test_a_new_release_goes_back_to_best_pt_once_more_and_a_restart_in_its_hours_does_not(tmp_path, monkeypatch):
+    """The plan of the next run (TRISTREAM_HANDOVER.md, 4): training from best.pt, with new lessons. The run it
+    goes on from went back to best.pt once before (step 7,645, in 2.9.3), and --from-best works once per run: the
+    next model would have been trained on from latest.pt, the steps after the weights handed on."""
+    from types import SimpleNamespace
+
+    import helix_lm.scripts.tristream_molab as molab
+
+    said = []
+    monkeypatch.setattr(molab, "log", lambda *parts: said.append(" ".join(map(str, parts))))
+    run = tmp_path / "runs" / "ts-tiny"
+    cpu = torch.device("cpu")
+
+    def checkpoint(path, step, **more):
+        molab.save_checkpoint({"model": {"w": torch.zeros(2)}, "speaker": {"w": torch.zeros(2)}, "step": step,
+                               "hours": step / 1000, **more}, path, backup=False)  # fmt: skip
+        return molab.load_checkpoint(path, cpu, "test")
+
+    latest = checkpoint(run / "latest.pt", 45400, restarted_from=7645)  # as the run of 2.9.6 left it
+    checkpoint(run / "best.pt", 44313, averaged=True)
+    best_file = run / "best.pt"
+    # the same cell again: not again, as before
+    assert molab.best_to_go_on_from(SimpleNamespace(from_best=True), latest, best_file, cpu) is None
+    assert molab.best_to_go_on_from(SimpleNamespace(from_best=True, release=""), latest, best_file, cpu) is None
+    # the next release: once more, to the weights handed on
+    next_one = SimpleNamespace(from_best=True, release="2.1", size="ts-tiny")
+    assert molab.new_release(tmp_path, next_one)
+    kept = molab.best_to_go_on_from(next_one, latest, best_file, cpu)
+    assert kept is not None and kept["step"] == 44313
+    assert any("release 2.1 is asked for" in line and "goes back to best.pt once more" in line for line in said)
+    # the flag alone does nothing, and a release is not a reason to go back without it
+    assert molab.best_to_go_on_from(SimpleNamespace(from_best=False, release="2.1"), latest, best_file, cpu) is None
+    # once it trains as 2.1 (its checkpoint says so), a start in the middle of its hours goes on from latest.pt
+    going = checkpoint(run / "latest.pt", 46000, restarted_from=44313, release="2.1")
+    assert molab.checkpoint_meta(run / "latest.pt")["release"] == "2.1" and not molab.new_release(tmp_path, next_one)
+    assert molab.best_to_go_on_from(next_one, going, best_file, cpu) is None
+    # and the release after that goes back once more
+    later = SimpleNamespace(from_best=True, release="2.2", size="ts-tiny")
+    assert molab.new_release(tmp_path, later) and molab.best_to_go_on_from(later, going, best_file, cpu) is not None
+    assert not molab.new_release(tmp_path, SimpleNamespace(release="", size="ts-tiny"))  # no release asked for
+
+
+def test_the_teacher_plans_again_for_a_new_release_and_not_for_a_run_in_the_middle_of_its_hours(tmp_path, monkeypatch):
+    """The next run's plan gives the teacher hours for more pairs. A run that had trained got none, whatever the
+    hours: its stage was done for good (the first plan was made whole), and "the singing model has trained
+    already". On the Hub: 16,098 pairs made in 0.56 h of the 2 h given, exhausted."""
+    import json
+    import os
+    from types import SimpleNamespace
+
+    os.environ.setdefault("HELIX_TINY_PRETRAINED", "1")
+    os.environ.setdefault("HELIX_ALLOW_CPU", "1")
+    import helix_lm.scripts.tristream_molab as molab
+    from helix_lm.audio.data import synthetic_voice, write_wave
+
+    said = []
+    monkeypatch.setattr(molab, "log", lambda *parts: said.append(" ".join(map(str, parts))))
+    monkeypatch.setattr(molab, "token", lambda: None)
+    monkeypatch.setattr(molab, "SESSION", molab.session().__class__(None))
+    root = tmp_path
+    folder = root / "prepared" / "raw_vocalset"
+    folder.mkdir(parents=True)
+    clips = []
+    for s, f0 in enumerate((120.0, 180.0, 260.0, 330.0)):
+        for k, (technique, domain) in enumerate((("belting", "singing"), ("plain", "speech"))):
+            stem = f"x{s}_take_{k}"
+            write_wave(folder / f"{stem}.vocal.wav", 0.5 * synthetic_voice(3.0, SR, f0=f0 * (1 + 0.1 * k), seed=s), SR)
+            clips.append({"path": f"/data/{stem}.wav", "seconds": 3.0, "accepted": True, "reason": "",
+                          "tags": {"singer": f"x{s}", "technique": technique, "domain": domain,
+                                   "f0_low": 0.8 * f0, "f0_high": 1.2 * f0}})  # fmt: skip
+    (folder / "manifest.json").write_text(json.dumps({"clips": clips}))
+    args = SimpleNamespace(root=str(root), sample_rate=SR, clip_seconds=2.0, units=16, unit_clips=8, allow_cpu=True,
+                           hf_repo="", public=False, teacher_hours=0.5, teacher_pairs=4, teacher_speech=0.35,
+                           teacher_prompt_seconds=1.0, teacher_batch=2, teacher_steps=2, teacher_drop=0.0,
+                           teacher_keep_all=True, size="ts-tiny", release="")  # fmt: skip
+    molab.stage_units(args)
+    molab.stage_teacher(args)
+    rows = lambda: len((root / "teacher" / "pairs.jsonl").read_text().splitlines())  # noqa: E731
+    assert rows() == 4 and molab.complete(root, "teacher", args)
+    # the model trains, and a later start asks for more pairs: none are made (as before)
+    molab.save_checkpoint({"step": 10, "hours": 0.1}, root / "runs" / "ts-tiny" / "latest.pt", backup=False)
+    args.teacher_pairs = 8
+    assert molab.complete(root, "teacher", args)
+    molab.stage_teacher(args)
+    assert rows() == 4 and any("has trained already; no more pairs are made" in line for line in said), said
+    # the next release asks for them: the stage is open again, and makes the pairs it did not have
+    args.release = "2.1"
+    assert not molab.complete(root, "teacher", args)
+    molab.stage_teacher(args)
+    assert rows() == 8, "\n".join(said)
+    assert json.loads((root / "teacher" / "state.json").read_text())["release"] == "2.1"
+    assert molab.complete(root, "teacher", args)  # planned for 2.1, and made whole
+    assert len(json.loads((root / "teacher" / "manifest.json").read_text())["pairs"]) == 8  # the old ones are kept
+    # once the model trains as 2.1, the pairs are settled again
+    molab.save_checkpoint({"step": 20, "hours": 0.2, "release": "2.1"}, root / "runs" / "ts-tiny" / "latest.pt",
+                          backup=False)  # fmt: skip
+    args.teacher_pairs = 12
+    assert molab.complete(root, "teacher", args)
+    molab.stage_teacher(args)
+    assert rows() == 8
+
+
 # --------------------------------------------------------------- GTSinger: 20 more voices that sing songs --
 def _gtsinger_on_the_hub(folder):
     """A few takes laid out as the set is on the Hub, and what is there besides them."""
