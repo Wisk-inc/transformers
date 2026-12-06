@@ -16,6 +16,9 @@ from helix_lm.tokenizer import train_tokenizer
 os.environ.setdefault("HELIX_ALLOW_CPU", "1")
 # and its pretrained backend is stood in for by small random networks: no test downloads the published weights
 os.environ.setdefault("HELIX_TINY_PRETRAINED", "1")
+# nor the voice judge (WavLM): since 2.9.7 the check stage fetches it, and a converter's tries are heard by it.
+# The model's own speaker encoder is asked for by name here; a test about the judge takes this away again
+os.environ.setdefault("HELIX_LISTEN_JUDGE", "encoder")
 
 try:  # nor loads the published HT-Demucs: a copy in this machine's cache would decide what a song test hears
     import demucs.pretrained as _demucs_pretrained

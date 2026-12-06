@@ -23,6 +23,7 @@ trained one safe to put in front of a listener.
 
 from __future__ import annotations
 
+import contextlib
 from dataclasses import dataclass, field
 
 import torch
@@ -170,8 +171,9 @@ def synthesize_with_gates(
 
     2.9.4: ``shape_frames(frames) -> frames`` is done to every sampled set of frames before it is heard (the
     converter's :func:`helix_lm.music.postfilter.calm_warble`). ``tries`` draws are made in the first round and
-    the one heard nearest the voice asked for (by ``judge``, a :class:`helix_lm.music.listen.Judge`, else by the
-    speaker encoder), with the fewest pitch errors, goes on through the gates.
+    the one heard nearest the voice asked for by ``judge`` (a :class:`helix_lm.music.listen.Judge`), with the
+    fewest pitch errors, goes on through the gates. Without a judge the fewest pitch errors pick alone: until
+    2.9.7 the model's speaker encoder heard the voice then, and its pick was heard worse by WavLM than one take.
     """
     gates = gates or Gates()
     report = FailsafeReport()
@@ -239,14 +241,9 @@ def synthesize_with_gates(
     def heard_score(w: torch.Tensor) -> float:
         """How a try sounds for the pick among the first round's draws: its voice, less its pitch errors."""
         score = 0.0
-        if reference_wave is not None:
-            try:
-                if judge is not None:
-                    score += judge.similarity(w.detach().float().cpu(), reference_wave.float().cpu(), sample_rate)
-                elif speaker_encoder is not None:
-                    score += voice_similarity(codec, speaker_encoder, w, reference_wave.to(device))
-            except Exception:  # a judge that cannot be run picks nothing
-                pass
+        if reference_wave is not None and judge is not None:
+            with contextlib.suppress(Exception):  # a judge that cannot be run picks nothing
+                score += judge.similarity(w.detach().float().cpu(), reference_wave.float().cpu(), sample_rate)
         pitch = pitch_errors(w, f0_hz, sample_rate, gates.frame_rate)
         return score - 2.0 * pitch["gross"] - pitch["missing"]
 

@@ -19,8 +19,12 @@ the voices of other such singers, and is heard for:
   and how much of the source's onset flux it keeps. Hiding the singer heard harder takes on the new voice better
   and, pushed too far, blurs fast consonants and the words with them; a pick never trades those for the voice.
 
-Without ``transformers`` the voice is heard with a speaker encoder given by the caller instead (one encoder for
-every candidate, so they are heard alike).
+The voice is heard by WavLM alone (2.9.7). Until then a machine where it could not be loaded heard the voice with
+the model's own speaker encoder instead, without a word: the second B300 run's pick and its comparison with a
+published converter were made on that other scale (0.36 where WavLM hears 0.74), and takes picked by that encoder
+were heard worse by WavLM than a single take (0.67 against 0.71). :meth:`Judge.speaker_verification` now raises
+:class:`JudgeUnavailable` with the reason, and what needs the judge says so and is not done.
+:meth:`Judge.from_encoder` stays for a caller that asks for it by name (a test with no network).
 """
 
 from __future__ import annotations
@@ -31,6 +35,10 @@ from dataclasses import dataclass, field
 import torch
 
 SV_MODEL = "microsoft/wavlm-base-plus-sv"
+
+
+class JudgeUnavailable(RuntimeError):
+    """The speaker verification model could not be loaded here; the message says why."""
 
 
 class Judge:
@@ -47,21 +55,25 @@ class Judge:
         return float((self.embed(a, sample_rate) * self.embed(b, sample_rate)).sum())
 
     @classmethod
-    def speaker_verification(cls, device=None) -> Judge | None:
-        """WavLM's speaker verification head, or None when ``transformers`` or the download is not there."""
+    def speaker_verification(cls, device=None) -> Judge:
+        """WavLM's speaker verification head. :class:`JudgeUnavailable`, with the reason, when ``transformers`` or
+        the weights are not there. It needs nothing else: until 2.9.7 it resampled with torchaudio, which a machine
+        can lack with everything else in place, and any failure came back as None."""
         try:
-            import torchaudio
             from transformers import AutoFeatureExtractor, WavLMForXVector
 
             extractor = AutoFeatureExtractor.from_pretrained(SV_MODEL)
             model = WavLMForXVector.from_pretrained(SV_MODEL).eval()
             if device is not None:
                 model = model.to(device)
-        except Exception:
-            return None
+        except Exception as error:
+            raise JudgeUnavailable(f"the voice judge {SV_MODEL} could not be loaded ({type(error).__name__}: "
+                                   f"{str(error)[:160]})") from error  # fmt: skip
 
         def embed(wave: torch.Tensor, sample_rate: int) -> torch.Tensor:
-            wave = torchaudio.functional.resample(wave.cpu(), sample_rate, 16000)
+            from ..audio.teacher import sinc_resample
+
+            wave = sinc_resample(wave.cpu()[None], sample_rate, 16000)[0]
             inputs = extractor(wave.numpy(), sampling_rate=16000, return_tensors="pt")
             inputs = {k: v.to(model.device) for k, v in inputs.items()}
             return model(**inputs).embeddings[0]
@@ -70,7 +82,8 @@ class Judge:
 
     @classmethod
     def from_encoder(cls, codec, speaker_encoder) -> Judge:
-        """A model's own speaker encoder on its codec's frames: the fallback."""
+        """A model's own speaker encoder on its codec's frames: only for a caller that asks for it by name. It hears
+        voices on another scale than WavLM, and less well."""
 
         def embed(wave: torch.Tensor, sample_rate: int) -> torch.Tensor:
             device = next(speaker_encoder.parameters()).device

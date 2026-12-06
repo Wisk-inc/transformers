@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import contextlib
 import math
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -129,11 +130,15 @@ class Converter:
         # the rest of the song goes on: swap_voice asks for this. The benchmark does not, and such a fault is
         # raised there, so that the vocal as it came in is never scored as the model's
         self.hand_back = False
-        # a speaker verification model that hears each try of best_of against the voice prompt (2.9.4;
-        # helix_lm.music.listen.Judge), "auto" for WavLM's when transformers and its weights are there, None for
-        # the model's own judges alone. Draws differ in voice by more than the model's speaker encoder can tell
+        # the speaker verification model that hears the voice of each try against the voice shown (2.9.4;
+        # helix_lm.music.listen.Judge): "auto" loads WavLM's the first time tries are picked, None hears no voice.
+        # The tries are never picked by the model's own speaker encoder (2.9.7): draws differ in voice by more than
+        # it can tell, and the best of three by it was heard worse by WavLM than one take (0.67 against 0.71, two
+        # pairs). Picked this way, three tries were not heard nearer the voice than one either (four conversions,
+        # docs/TRISTREAM.md 23.5): what the tries guard is the words, the pitch and the consonants
         self.judge = None
         self.judge_weight = 1.0
+        self.judge_problem = ""  # why "auto" could not be loaded, for the report
         # how the person converting asked the voice to sing (helix_lm.music.style.VoiceStyle sets these; the
         # defaults change nothing): the voice made bigger (+) or smaller (-), the vibrato's depth, pitch correction,
         # and the strength the fail-safe loop's guidance is scaled by
@@ -149,6 +154,9 @@ class Converter:
         # True once the sampler above was set for these weights (converter_from_state, a VoiceStyle): the fail-safe
         # loop then samples with it. A converter built by hand keeps the loop's own (Gates.temperature, finish_at)
         self.sampler_set = False
+        # what became of each chunk of the last long conversion (2.9.7): its start and end in seconds, how it was
+        # made, and the gates its last take failed. A chunk handed back or sketched is named with its time
+        self.chunks: list[dict] = []
 
     def device(self) -> torch.device:
         """Where the model runs. Audio comes in on any device (read from disk: the CPU) and is moved here; until
@@ -208,12 +216,26 @@ class Converter:
         return prompt
 
     def voice_judge(self):
-        """The judge best_of hears the voice with, loaded the first time it is asked for (None: none)."""
+        """The judge the tries' voice is heard by, loaded the first time it is asked for. None when there is none:
+        not asked for, asked not to be loaded (``HELIX_LISTEN_JUDGE=encoder``: a test with no network), or not
+        loadable here, and then :attr:`judge_problem` says why and the tries are picked without their voice."""
         if isinstance(self.judge, str):
-            from .listen import Judge
+            from .listen import Judge, JudgeUnavailable
 
-            self.judge = Judge.speaker_verification(self.device()) if self.judge == "auto" else None
+            asked, self.judge = self.judge, None
+            if asked == "auto" and os.environ.get("HELIX_LISTEN_JUDGE") != "encoder":
+                try:
+                    self.judge = Judge.speaker_verification(self.device())
+                except JudgeUnavailable as error:
+                    self.judge_problem = str(error)
         return self.judge
+
+    def picked_by(self) -> str:
+        """How the tries were picked, for the report: with the voice heard by the judge, or without it and why."""
+        name = getattr(self.judge, "name", None)
+        if name:
+            return f"the voice heard by {name}"
+        return "the voice not heard" + (f": {self.judge_problem}" if self.judge_problem else "")
 
     def calmer(self, heard_from: torch.Tensor):
         """What is done to sampled frames before they are heard: with :attr:`calm`, the wavering of their vowels
@@ -234,25 +256,21 @@ class Converter:
                 f0: torch.Tensor | None = None, sample_rate: int = 24000,
                 reference: torch.Tensor | None = None, shape=None) -> torch.Tensor:  # fmt: skip
         """``self.candidates`` tries from different noise, each judged, and the best kept. Flow sampling is a
-        draw; taking the best of a few by the model's own judges costs only time at conversion, and none in
-        training. The judges:
+        draw; taking the best of a few costs only time at conversion, and none in training. The judges:
 
-        * the voice: how near the speaker encoder hears the try to the voice asked for;
+        * the voice (2.9.4, with :attr:`judge` and ``reference``): speaker verification of the try's sound
+          against the voice shown, ``judge_weight`` times. Until 2.9.7 the model's own speaker encoder heard the
+          voice as well (over the whole try, and on its held notes): the best of three by it was heard worse by
+          WavLM than a single take, so it no longer picks. Without a judge the voice is not part of the pick;
         * the words: half the share of frames whose content codes are the input's (the codec of this package
           reads them from the frames; the pretrained backend turns the frames into sound and hears it);
-        * the held notes (2.8): the voice again, heard on the long notes alone (``f0`` steady for 0.4 s and
-          more). A note held for two seconds is where a voice shown for four seconds of speech drifts back to
-          a voice like any other, and the mean over a whole chunk hides it;
         * the pitch (2.8, with ``source`` and ``f0``): the share of voiced frames more than three semitones
           off the melody asked for counts double against a try, and its fine error a little;
-        * the consonants (2.8, with ``source``): how much of the input's onsets the try keeps;
-        * the voice once more (2.9.4, with :attr:`judge` and ``reference``): speaker verification of the try's
-          sound against the voice prompt, ``judge_weight`` times.
+        * the consonants (2.8, with ``source``): how much of the input's onsets the try keeps.
 
-        The last three listen to the sound, so they need a backend that makes it here (the pretrained one)."""
+        The voice, the pitch and the consonants listen to the sound, so they need a backend that makes it here
+        (the pretrained one)."""
         best, best_score = None, float("-inf")
-        held = held_mask(f0, self.codec.config.frame_rate) if f0 is not None else None
-        want = torch.nn.functional.normalize(speaker.float(), dim=-1)
         sounds = getattr(self.codec, "backend", "own") != "own"
         judge = self.voice_judge() if sounds and torch.is_tensor(reference) and self.candidates > 1 else None
         for seed in range(max(1, self.candidates)):
@@ -263,16 +281,11 @@ class Converter:
             if shape is not None:
                 frames = shape(frames)
             with torch.no_grad():
-                heard = torch.nn.functional.normalize(self.speaker_encoder(frames).float(), dim=-1)
-                score = float((heard * want).sum(-1).mean())
+                score = 0.0
                 if batch.get("semantic") is not None:
                     codes = self.codec.content_of_frames(frames)  # the content codes of what was produced
                     n = min(codes.shape[1], batch["semantic"].shape[1])
                     score += 0.5 * float((codes[:, :n] == batch["semantic"][:, :n]).float().mean())
-                if held is not None and int(held[: frames.shape[1]].sum()) >= 40:
-                    notes = frames[:, : held.numel()][:, held[: frames.shape[1]]]
-                    on_notes = torch.nn.functional.normalize(self.speaker_encoder(notes).float(), dim=-1)
-                    score += 0.5 * float((on_notes * want).sum(-1).mean())
                 wave = None
                 if sounds and ((source is not None and f0 is not None) or judge is not None):
                     with contextlib.suppress(Exception):  # a judge that cannot be run adds nothing
@@ -321,6 +334,7 @@ class Converter:
         pitch ``f0_hz`` (any frame rate; it is brought to the codec's). A model taught on clips at a set level
         hears the vocal at that level, and the result is given back at the vocal's own."""
         self.source_spans = []
+        self.chunks = []
         if self.model is None or self.codec is None:
             self.source_spans = [(0, vocal.shape[-1])]
             return vocal, "no model: the vocal was passed through unchanged"
@@ -460,6 +474,8 @@ class Converter:
             )  # fmt: skip
             self.last_report = report
             how = f"converted with TriStream-2 through the fail-safe loop ({len(report.rounds)} round(s)"
+            if tries > 1:
+                how += f", the best of {tries} tries with {self.picked_by()}"
             # a stand-in passes the gates where the model did not: "passed" would then say the opposite of what
             # happened
             if report.final.get("fallback") == "source":
@@ -475,9 +491,8 @@ class Converter:
         if self.candidates > 1 and self.speaker_encoder is not None:
             out_frames = self.best_of(batch, steps, speaker, vocal, f0[0], sample_rate, reference=reference,
                                       shape=shape)  # fmt: skip
-            how += f", the best of {self.candidates} tries by voice, words, held notes, pitch and consonants"
-            if getattr(self.judge, "name", None):  # a judge that was loaded (not "auto" that could not be)
-                how += f" (the voice heard by {self.judge.name} too)"
+            how += (f", the best of {self.candidates} tries by words, pitch and consonants, with "
+                    f"{self.picked_by()}")  # fmt: skip
         else:
             out_frames = self.model.sample(batch, steps=steps, guidance=self.guidance, temperature=self.temperature,
                                            solver=self.solver, finish_at=self.finish_at)  # fmt: skip
@@ -509,9 +524,11 @@ class Converter:
         def synth(start: int, end: int) -> torch.Tensor:
             seg = vocal[start * hop : end * hop]
             ratio = curve[start:end] if curve is not None else tract_ratio
+            self.last_report = None
             try:
                 out, how = self._convert(seg, f0[start:end], speaker, sample_rate, steps, reference, quality, ratio,
                                          whole=True)  # fmt: skip
+                failed = list((getattr(self.last_report, "final", None) or {}).get("failed", []))
             except Exception as error:  # this chunk as it came in, and the song goes on (see hand_back)
                 if not self.hand_back:
                     raise
@@ -521,7 +538,10 @@ class Converter:
                 out = seg
                 how = (f"{start * hop / sample_rate:.1f}-{end * hop / sample_rate:.1f} s failed "
                        f"({type(error).__name__}): the vocal as it came in, unconverted")  # fmt: skip
+                failed = [type(error).__name__]
             hows.append(how)
+            self.chunks.append({"start": start * hop / sample_rate, "end": end * hop / sample_rate, "how": how,
+                                "failed": failed})  # fmt: skip
             if "unconverted" in how:  # the last chunk reaches the vocal's end, the part of a frame past it too
                 self.source_spans.append((start * hop, vocal.shape[-1] if end >= total_frames else end * hop))
             return out
@@ -547,11 +567,23 @@ class Converter:
         unconverted = sum("unconverted" in h for h in hows)
         if unconverted:
             how += (f"; {unconverted} of {len(hows)} chunks failed the gates and are the vocal as it came in, "
-                    "unconverted")
+                    "unconverted" + self._where("unconverted"))
         sketched = sum("sketch" in h for h in hows)
         if sketched:
-            how += f"; {sketched} of {len(hows)} chunks are the source-filter sketch, not the model's singing"
+            how += (f"; {sketched} of {len(hows)} chunks are the source-filter sketch, not the model's singing"
+                    + self._where("sketch"))
         return fit_to(wave, vocal.shape[-1]), how
+
+    def _where(self, word: str) -> str:
+        """The chunks of the last long conversion whose making says ``word``, each with its time in the song and
+        the gates its last take failed: `` (0:36.0 to 0:45.2: pitch, robotic; ...)``."""
+
+        def clock(seconds: float) -> str:
+            return f"{int(seconds // 60)}:{seconds % 60:04.1f}"
+
+        said = [f"{clock(c['start'])} to {clock(c['end'])}" + (": " + ", ".join(c["failed"]) if c["failed"] else "")
+                for c in self.chunks if word in c["how"]]  # fmt: skip
+        return f" ({'; '.join(said)})" if said else ""
 
 
 def held_mask(f0_hz: torch.Tensor, frame_rate: float, seconds: float = 0.4, cents: float = 80.0) -> torch.Tensor:
@@ -671,6 +703,7 @@ def converter_from_state(state: dict, codec, device: str | torch.device | None =
     converter = Converter(model, codec, speaker)
     converter.chunk_seconds = chunk_for(config)
     converter.candidates = 3
+    converter.judge = "auto"  # the voice of the tries is heard by WavLM, loaded when tries are first picked
     converter.guidance = 2.0 if getattr(config, "guide_prompt", False) else 1.0  # a model taught for guidance
     converter.texture = 1.0 if measured(config) else 0.0  # the breath of the new voice, not of the old one
     # measured on held-out singers (2.9.4): a colder start, the end of the path in one step, the tracker's jitter

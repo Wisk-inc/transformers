@@ -73,3 +73,428 @@ def test_long_unbroken_runs_tell_song_from_speech_where_the_spread_cannot():
     # the same frames at 100 a second are runs of 0.4 and 0.5 s: only the second is long
     assert long_runs(held, frame_rate=100.0) == pytest.approx(50 / 90)
     assert voice_range(speech, "spoken")["known"]
+
+
+# ------------------------------------------------------------------------------------------- the judge --
+SR = 24000
+
+
+def _voice(f0, seconds=1.6, seed=0):
+    from helix_lm.audio.data import synthetic_voice
+
+    return 0.5 * synthetic_voice(seconds, SR, f0=f0, seed=seed)
+
+
+def _run_with_a_model(tmp_path, singers=("m1", "f2", "f8", "m3")):
+    """A run folder with prepared clips of ``singers`` (two each), a codec and a best.pt of untrained weights."""
+    import json
+
+    import helix_lm.scripts.tristream_molab as molab
+    from helix_lm.audio import MelCodec, SpeakerEncoder
+    from helix_lm.audio.data import write_wave
+    from helix_lm.music.tristream import TriStreamConfig, TriStreamForSinging
+
+    root = tmp_path / "run"
+    folder = root / "prepared" / "raw_vocalset"
+    folder.mkdir(parents=True)
+    clips = []
+    for k, singer in enumerate(singers):
+        for i, technique in enumerate(("belting", "plain")):
+            stem = f"{singer}_take{i}_{technique}"
+            write_wave(folder / f"{stem}.vocal.wav", _voice(150.0 + 30 * k + 20 * i, seed=len(clips)), SR)
+            clips.append({"path": f"FULL/{singer}/{technique}/{stem}.wav", "accepted": True,
+                          "tags": {"singer": f"vocalset/{singer}", "technique": technique, "f0_high": 300.0,
+                                   "f0_low": 150.0, "accent": "unknown", "domain": "singing"}})  # fmt: skip
+    (folder / "manifest.json").write_text(json.dumps({"clips": clips}))
+    codec = MelCodec.tiny(64)
+    molab.save_checkpoint({**codec.state(), "step": 1, "hours": 0.0}, root / "codec" / "codec.pt")
+    cfg = TriStreamConfig.named("ts-tiny", frame_dim=codec.config.dim, semantic_codebook=64)
+    speaker = SpeakerEncoder(frame_dim=codec.config.dim, embedding_dim=cfg.speaker_dim)
+    molab.save_checkpoint({"model": TriStreamForSinging(cfg).state_dict(), "speaker": speaker.state_dict(),
+                           "config": vars(cfg), "step": 1, "averaged": True},
+                          root / "runs" / "ts-tiny" / "best.pt", backup=False)  # fmt: skip
+    return root
+
+
+def _no_judge(monkeypatch, reason="OSError: no route to huggingface.co"):
+    """The voice judge cannot be loaded on this machine, and nobody asked for another."""
+    import helix_lm.music.listen as listen
+
+    monkeypatch.delenv("HELIX_LISTEN_JUDGE", raising=False)
+
+    def refuse(cls, device=None):
+        raise listen.JudgeUnavailable(f"the voice judge {listen.SV_MODEL} could not be loaded ({reason})")
+
+    monkeypatch.setattr(listen.Judge, "speaker_verification", classmethod(refuse))
+
+
+def test_the_voice_judge_needs_no_torchaudio_and_says_why_it_cannot_be_loaded(monkeypatch):
+    """The second B300 run: the judge came back as None (the failure was caught and dropped), and the model's own
+    speaker encoder heard the voices instead, on another scale. torchaudio is one thing that machine could lack."""
+    import sys
+    import types
+
+    import helix_lm.music.listen as listen
+
+    monkeypatch.delenv("HELIX_LISTEN_JUDGE", raising=False)
+    monkeypatch.setitem(sys.modules, "torchaudio", None)  # importing it now fails, as on a machine without it
+    transformers = types.SimpleNamespace(AutoFeatureExtractor=types.SimpleNamespace(),
+                                         WavLMForXVector=types.SimpleNamespace())  # fmt: skip
+    monkeypatch.setitem(sys.modules, "transformers", transformers)  # stand-ins: nothing is downloaded
+    heard_at = []
+
+    class Extractor:
+        def __call__(self, wave, sampling_rate, return_tensors):
+            heard_at.append((sampling_rate, len(wave)))
+            return {"input_values": torch.as_tensor(wave)[None]}
+
+    class Model:
+        device = torch.device("cpu")
+
+        def eval(self):
+            return self
+
+        def to(self, device):
+            return self
+
+        def __call__(self, input_values):
+            spectrum = torch.fft.rfft(input_values[0])[:64].abs()
+            return type("Out", (), {"embeddings": spectrum[None]})()
+
+    transformers.AutoFeatureExtractor.from_pretrained = lambda name: Extractor()
+    transformers.WavLMForXVector.from_pretrained = lambda name: Model()
+    judge = listen.Judge.speaker_verification("cpu")
+    wave = _voice(200.0, 1.0)
+    assert judge.similarity(wave, wave, SR) == pytest.approx(1.0, abs=1e-5)
+    assert heard_at[0] == (16000, 16000)  # a second at 24 kHz reaches the model as a second at 16 kHz
+
+    def offline(name):
+        raise OSError("We couldn't connect to 'https://huggingface.co' to load this file")
+
+    transformers.WavLMForXVector.from_pretrained = offline
+    with pytest.raises(listen.JudgeUnavailable, match="could not be loaded .OSError: We couldn't connect"):
+        listen.Judge.speaker_verification("cpu")
+
+
+def test_without_the_judge_nothing_is_picked_and_nothing_is_compared_and_both_say_so(tmp_path, monkeypatch):
+    """Until 2.9.7 both went on with the model's own speaker encoder and did not say so."""
+    from types import SimpleNamespace
+
+    import helix_lm.music.listen as listen
+    import helix_lm.scripts.tristream_molab as molab
+
+    monkeypatch.setenv("HELIX_SESSION_HOURS", "0")
+    said = []
+    monkeypatch.setattr(molab, "log", lambda *parts: said.append(" ".join(map(str, parts))))
+    root = _run_with_a_model(tmp_path)
+    _no_judge(monkeypatch)
+    cpu = torch.device("cpu")
+    before = (root / "runs" / "ts-tiny" / "best.pt").read_bytes()
+    molab.pick_by_listening(SimpleNamespace(size="ts-tiny", sample_rate=SR), root, molab.load_codec(root, cpu), cpu)
+    assert any(line.startswith("!! train: the pick by listening failed (JudgeUnavailable") for line in said), said
+    assert not any("listened to" in line for line in said) and not (root / "eval" / "pick.json").exists()
+    assert (root / "runs" / "ts-tiny" / "best.pt").read_bytes() == before  # best.pt stays as it is
+    with pytest.raises(listen.JudgeUnavailable):
+        molab.head_to_head(SimpleNamespace(size="ts-tiny", sample_rate=SR), root, cpu)
+    assert not (root / "eval" / "head_to_head.json").exists()
+    with pytest.raises(listen.JudgeUnavailable):
+        molab.judge_test(cpu)  # the check stage finds it before anything is spent
+
+
+class _Scripted:
+    """A judge that hears each try's voice as the next number of a list."""
+
+    name = "a scripted judge"
+
+    def __init__(self, scores):
+        self.scores, self.heard = list(scores), 0
+
+    def similarity(self, a, b, sample_rate):
+        self.heard += 1
+        return self.scores[(self.heard - 1) % len(self.scores)]
+
+
+def _a_converter():
+    import helix_lm.scripts.tristream_molab as molab  # noqa: F401  (the tiny pretrained stand-ins are set up)
+    from helix_lm.audio import MelCodec, SpeakerEncoder
+    from helix_lm.music.conversion import converter_from_state
+    from helix_lm.music.tristream import TriStreamConfig, TriStreamForSinging
+
+    torch.manual_seed(0)
+    codec = MelCodec.tiny(64)
+    cfg = TriStreamConfig.named("ts-tiny", frame_dim=codec.config.dim, semantic_codebook=64)
+    speaker = SpeakerEncoder(frame_dim=codec.config.dim, embedding_dim=cfg.speaker_dim)
+    state = {"model": TriStreamForSinging(cfg).state_dict(), "speaker": speaker.state_dict(), "config": vars(cfg)}
+    return converter_from_state(state, codec, "cpu")
+
+
+def test_tries_are_picked_by_the_judge_and_never_by_the_models_own_speaker_encoder(monkeypatch):
+    """Measured on the second run's weights: the best of three by the model's own encoder was heard worse by WavLM
+    (0.67) than a single take (0.71). The encoder no longer has a say in which try is kept."""
+    from helix_lm.audio.singing import estimate_f0
+
+    converter = _a_converter()
+    assert converter.judge == "auto" and converter.candidates == 3  # WavLM, loaded when tries are first picked
+    take, voice = _voice(180.0, 1.0, 1), _voice(240.0, 1.5, 2)
+    f0 = estimate_f0(take[None], SR, float(converter.codec.config.frame_rate))[0]
+    speaker = converter.embed(voice, SR)
+    drawn = []
+    sample = converter.model.sample
+
+    def recording(*args, **kwargs):
+        frames = sample(*args, **kwargs)
+        drawn.append(frames)
+        return frames
+
+    monkeypatch.setattr(converter.model, "sample", recording)
+
+    def never(*args, **kwargs):
+        raise AssertionError("the model's own speaker encoder was asked which try to keep")
+
+    monkeypatch.setattr(converter.speaker_encoder, "forward", never)
+    # the three tries differ in nothing but the judge's verdict here: the second is heard nearest the voice
+    monkeypatch.setattr(converter, "_heard", lambda *args, **kwargs: 0.0)
+    converter.judge = _Scripted([0.2, 0.9, 0.5])
+    converter.judge_weight = 100.0
+    converter.calm = False  # the frames drawn are the frames heard: which try is kept can be told by the tensor
+    decoded = []
+    decode = converter.codec.decode_frames
+
+    def decoding(frames):
+        decoded.append(frames)
+        return decode(frames)
+
+    monkeypatch.setattr(converter.codec, "decode_frames", decoding)
+    made, how = converter.convert(take, f0, speaker, SR, steps=2, reference=voice)
+    assert len(drawn) == 3 and converter.judge.heard == 3
+    assert decoded[-1] is drawn[1]  # the sound given back is the second try's
+    assert bool(torch.isfinite(made).all())
+    assert "the best of 3 tries" in how and "the voice heard by a scripted judge" in how
+
+
+def test_a_judge_that_cannot_be_loaded_is_said_in_the_report_and_no_voice_picks(monkeypatch):
+    from helix_lm.audio.singing import estimate_f0
+
+    converter = _a_converter()
+    _no_judge(monkeypatch)
+    take, voice = _voice(180.0, 1.0, 1), _voice(240.0, 1.5, 2)
+    f0 = estimate_f0(take[None], SR, float(converter.codec.config.frame_rate))[0]
+    speaker = converter.embed(voice, SR)
+
+    def never(*args, **kwargs):
+        raise AssertionError("the model's own speaker encoder was asked which try to keep")
+
+    monkeypatch.setattr(converter.speaker_encoder, "forward", never)
+    made, how = converter.convert(take, f0, speaker, SR, steps=2, reference=voice)
+    assert bool(torch.isfinite(made).all()) and converter.judge is None
+    assert "the voice not heard: the voice judge microsoft/wavlm-base-plus-sv could not be loaded" in how
+
+
+def test_the_fail_safe_loop_picks_its_first_draws_by_the_judge_or_by_pitch_alone(monkeypatch):
+    from helix_lm.audio.singing import estimate_f0
+    from helix_lm.music import failsafe
+    from helix_lm.music.inputs import clip_inputs
+
+    converter = _a_converter()
+    take, voice = _voice(180.0, 1.0, 1), _voice(240.0, 1.5, 2)
+    made = clip_inputs(converter.codec, converter.model.config, take[None], SR)
+    batch = {"source": made["source"], "noise": made["noise"], "frames": made["frames"],
+             "phonemes": torch.full((1, 1), -1, dtype=torch.long), "speaker": converter.embed(voice, SR),
+             "semantic": made["semantic"]}  # fmt: skip
+    f0 = estimate_f0(take[None], SR, float(converter.codec.config.frame_rate))[0][: made["frames"].shape[1]]
+    asked = []
+
+    def counting(codec, speaker_encoder, wave, reference):
+        asked.append(1)
+        return 0.9
+
+    monkeypatch.setattr(failsafe, "voice_similarity", counting)
+    gates = failsafe.Gates(max_rounds=1, steps=2, min_similarity=None, use_sketch_fallback=False,
+                           frame_rate=float(converter.codec.config.frame_rate))  # fmt: skip
+    judge = _Scripted([0.1, 0.8])
+    failsafe.synthesize_with_gates(converter.model, converter.codec, batch, SR, f0, reference_wave=voice,
+                                   source_wave=take, gates=gates, tries=2, judge=judge,
+                                   speaker_encoder=converter.speaker_encoder)  # fmt: skip
+    assert judge.heard == 2 and not asked  # each draw heard by the judge; the encoder not asked
+    failsafe.synthesize_with_gates(converter.model, converter.codec, batch, SR, f0, reference_wave=voice,
+                                   source_wave=take, gates=gates, tries=2, judge=None,
+                                   speaker_encoder=converter.speaker_encoder)  # fmt: skip
+    assert not asked  # without a judge the pitch picks alone: the encoder is still not asked
+
+
+# ------------------------------------------------------------------ the lock: a score that was reached stays --
+def _heard(voice=0.74, male=None, female=None, words=0.87, onsets=0.93, clarity=17.9, lost=0.039, tone=0.20):
+    """A listening of two conversions, one into a man's voice and one into a woman's."""
+    from helix_lm.music.listen import heard_from
+
+    male, female = (voice if male is None else male), (voice if female is None else female)
+    row = {"old_voice": 0.30, "clarity_db": clarity, "notes_lost": lost, "words": words, "onsets": onsets,
+           "liveliness": tone, "top_movement": 0.95, "warble": 1.05}  # fmt: skip
+    return heard_from([{**row, "group": "male", "voice": male}, {**row, "group": "female", "voice": female}])
+
+
+def _weights(root, name, step, mark, **more):
+    """Averaged weights in ``runs/ts-tiny/<name>`` whose first number is ``mark`` (so a test can tell them apart);
+    ``latest.pt`` holds them as a run's last averaged weights."""
+    import helix_lm.scripts.tristream_molab as molab
+
+    run = root / "runs" / "ts-tiny"
+    state = torch.load(run / "best.pt", map_location="cpu") if (run / "best.pt").exists() else None
+    if state is None:
+        state = torch.load(run / "voice.pt", map_location="cpu")
+    model = {k: v.clone() for k, v in state["model"].items()}
+    first = next(iter(model))
+    model[first].view(-1)[0] = float(mark)
+    made = {"speaker": state["speaker"], "config": state["config"], "step": step, "hours": step / 1000.0, **more}
+    if name == "latest.pt":
+        made.update(model=model, ema_model=model, ema_speaker=state["speaker"])
+    else:
+        made.update(model=model, averaged=True)
+    molab.save_checkpoint(made, run / name, backup=False)
+
+
+def _scripted_hear(monkeypatch, script, heard_as):
+    """Every listening returns what ``script`` says of the weights (their mark), the strength, whether the singer
+    heard is hidden and where the flow finishes; ``heard_as`` is given each key in the order it was heard."""
+    import helix_lm.music.listen as listen
+
+    def hear(converter, pairs, sample_rate, judge, keep=None):
+        mark = int(round(float(next(iter(converter.model.state_dict().values())).view(-1)[0])))
+        key = (mark, converter.base_strength, converter.hide_voice, converter.finish_at)
+        heard_as.append(key)
+        for want, result in script.items():
+            if all(a is None or a == b for a, b in zip(want, key, strict=True)):
+                return result
+        raise AssertionError(f"nothing scripted for {key}")
+
+    monkeypatch.setattr(listen, "hear", hear)
+
+
+def _pick(root):
+    from types import SimpleNamespace
+
+    import helix_lm.scripts.tristream_molab as molab
+
+    cpu = torch.device("cpu")
+    molab.pick_by_listening(SimpleNamespace(size="ts-tiny", sample_rate=SR), root, molab.load_codec(root, cpu), cpu)
+
+
+def _mark_of(path):
+    return int(round(float(next(iter(torch.load(path, map_location="cpu")["model"].values())).view(-1)[0])))
+
+
+def test_training_locks_the_weights_handed_on_and_takes_only_weights_that_hold_every_high(tmp_path, monkeypatch):
+    """The paid run's path: a run that ended before (best.pt, a train marker, no voice.pt, as 2.9.6 left it) goes
+    on. The weights handed on are kept and heard first; then the averaged weights are heard as training goes, and
+    kept only when nothing they score falls."""
+    import json
+    import os
+
+    os.environ.setdefault("HELIX_TINY_PRETRAINED", "1")
+    os.environ.setdefault("HELIX_ALLOW_CPU", "1")
+    import helix_lm.music.listen as listen
+    import helix_lm.scripts.tristream_molab as molab
+    from helix_lm.audio import MelCodec
+    from helix_lm.audio.data import write_wave
+
+    monkeypatch.setenv("HELIX_LISTEN_JUDGE", "encoder")
+    monkeypatch.setenv("HELIX_SESSION_HOURS", "0")
+    monkeypatch.setattr(molab, "SAVE_SECONDS", 0.0)  # a checkpoint, and so a listening, after every step
+    said = []
+    monkeypatch.setattr(molab, "log", lambda *parts: said.append(" ".join(map(str, parts))))
+    root = tmp_path / "run"
+    codec = MelCodec.tiny(64)
+    molab.save_checkpoint({**codec.state(), "step": 1, "hours": 0.0}, root / "codec" / "codec.pt")
+    folder = root / "prepared" / "raw_vocalset"
+    folder.mkdir(parents=True)
+    clips = []
+    for k, singer in enumerate(("f2", "f8", "m3", "m1")):  # three the model is never taught, one it is
+        for i, technique in enumerate(("belting", "plain")):
+            stem = f"{singer}_take{i}_{technique}"
+            write_wave(folder / f"{stem}.vocal.wav", _voice(150.0 + 40 * k + 20 * i, seed=len(clips)), SR)
+            clips.append({"path": f"FULL/{singer}/{technique}/{stem}.wav", "accepted": True,
+                          "tags": {"singer": f"vocalset/{singer}", "technique": technique, "f0_high": 300.0,
+                                   "f0_low": 150.0, "accent": "unknown", "domain": "singing"}})  # fmt: skip
+    (folder / "manifest.json").write_text(json.dumps({"clips": clips}))
+    for stage in ("setup", "check", "data", "prepare", "codec", "refiner", "air", "teacher"):
+        molab.mark(root, stage)
+
+    def train(hours, *more):
+        return molab.main(["--root", str(root), "--hf-repo", "", "--emilia-hours", "0", "--allow-cpu", "--size",
+                           "ts-tiny", "--batch", "2", "--loader-mode", "thread", "--loader-workers", "1",
+                           "--backend", "pretrained", "--codec-hours", "0", "--refiner-hours", "0",
+                           "--clip-seconds", "2", "--train-hours", str(hours), "--val-clips", "2",
+                           "--patience-hours", "0", "--stage", "train", *more])  # fmt: skip
+
+    base = _heard()
+    monkeypatch.setattr(listen, "hear", lambda converter, pairs, sample_rate, judge, keep=None: base)
+    assert train(0.002, "--listen-hours", "0") == 0, "\n".join(said[-20:])
+    run = root / "runs" / "ts-tiny"
+    # a first run locks nothing while it trains, and its end sets the highs
+    text = "\n".join(said)
+    assert "no weights were handed on before this stage, so nothing is locked yet" in text, text
+    assert json.loads((run / "voice.json").read_text())["records"]["voice"] == pytest.approx(0.74)
+    # as 2.9.6 left a run: best.pt and the train marker, and nothing locked. Its weights are marked to be told
+    handed_on = molab.checkpoint_meta(run / "best.pt")["step"]
+    _weights(root, "best.pt", handed_on, mark=1)
+    for name in ("voice.pt", "voice.json"):
+        (run / name).unlink()
+    (root / "eval" / "listen.json").unlink()
+    later = iter([_heard(voice=0.80, clarity=16.9),   # a better voice and a worse sound: not kept
+                  _heard(voice=0.78, clarity=17.7)])  # a better voice, the sound held: kept
+    after = _heard(voice=0.78, clarity=17.7)          # and from then on the same: nothing rises
+
+    def hear(converter, pairs, sample_rate, judge, keep=None):
+        mark = int(round(float(next(iter(converter.model.state_dict().values())).view(-1)[0])))
+        return base if mark == 1 else next(later, after)
+
+    monkeypatch.setattr(listen, "hear", hear)
+    said.clear()
+    assert train(0.006, "--listen-hours", "0.000001") == 0, "\n".join(said[-20:])
+    text = "\n".join(said)
+    assert f"best.pt (step {handed_on}), the weights handed on before this stage, is kept as voice.pt" in text, text
+    assert f"train: locked at step {handed_on}: voice 0.740" in text, text
+    story = json.loads((root / "eval" / "listen.json").read_text())
+    heard = story["heard"]
+    assert heard[0]["what"] == "voice.pt" and heard[0]["heard"]["voice"] == pytest.approx(0.74)
+    during = [e for e in heard if e["what"] == "the averaged weights"]
+    assert len(during) >= 3, text  # one after every step
+    assert during[0]["kept"] is False and during[0]["fell"] == ["clarity_db"] and "voice" in during[0]["rose"]
+    assert f"not kept (clarity 16.9 dB (its high 17.9 dB)): voice.pt stays at step {handed_on}" in text, text
+    assert during[1]["kept"] is True and "voice" in during[1]["rose"]
+    assert f"rose: kept as voice.pt (it was step {handed_on})" in text, text
+    assert all(e["kept"] is False and not e["fell"] for e in during[2:])  # nothing rose again
+    assert "not kept (nothing rose over its high)" in text, text
+    # what the stage hands on is the weights the second listening kept: every high held, the voice up
+    locked = during[1]["step"]
+    assert story["locked_step"] == locked and story["records"]["voice"] == pytest.approx(0.78)
+    assert story["records"]["clarity_db"] == pytest.approx(17.9)  # the best of everything kept
+    side = json.loads((run / "best.json").read_text())
+    assert side["step"] == locked and (run / "best.pt").samefile(run / "voice.pt") and _mark_of(run / "best.pt") != 1
+    assert side["records"]["voice"] == pytest.approx(0.78)
+
+
+# ------------------------------------------------- the next model of the family: trained on from the one handed on --
+# --------------------------------------------------------------- GTSinger: 20 more voices that sing songs --
+def _gtsinger_on_the_hub(folder):
+    """A few takes laid out as the set is on the Hub, and what is there besides them."""
+    from helix_lm.audio.data import write_wave
+
+    takes = [
+        ("English/EN-Alto-1/Breathy/all is found/Breathy_Group/0000.wav", 220.0),
+        ("English/EN-Alto-1/Breathy/all is found/Control_Group/0000.wav", 220.0),
+        ("English/EN-Alto-1/Breathy/all is found/Paired_Speech_Group/0000.wav", 200.0),
+        ("English/EN-Alto-1/Vibrato/all is found/Control_Group/0000.wav", 230.0),  # the same song, another folder
+        ("English/EN-Alto-2/Mixed_Voice_and_Falsetto/A Thousand Years/Falsetto_Group/0000.wav", 330.0),
+        ("English/EN-Alto-2/Mixed_Voice_and_Falsetto/A Thousand Years/Mixed_Voice_Group/0000.wav", 300.0),
+        ("Korean/KO-Tenor-1/Breathy/EYES, NOSE, LIPS/Breathy_Group/0001.wav", 150.0),
+        ("Italian/IT-Bass-1/Breathy/Con ardore/Paired_Speech_Group/0003.wav", 110.0),
+        ("processed/English/EN-Alto-1/0000.wav", 220.0),  # not a take: left where it is
+    ]
+    for k, (name, f0) in enumerate(takes):
+        path = folder / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_wave(path, _voice(f0, seconds=1.0, seed=k), SR)
+    return takes
+
+

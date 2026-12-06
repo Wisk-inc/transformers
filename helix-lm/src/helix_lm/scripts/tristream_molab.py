@@ -2335,6 +2335,23 @@ def rehearse_use(scratch: Path, size: str, rate: int, voice) -> None:
         torch.cuda.empty_cache()
 
 
+def judge_test(device) -> None:
+    """The voice judge (:meth:`helix_lm.music.listen.Judge.speaker_verification`) loaded on this machine and run
+    once: a sound against itself is heard as one voice."""
+    import torch
+
+    from helix_lm.audio.data import synthetic_voice
+    from helix_lm.music.listen import Judge
+
+    judge = Judge.speaker_verification(device)
+    voice = synthetic_voice(2.0, 24000, 180.0, seed=5)
+    same = judge.similarity(voice, voice, 24000)
+    if not (math.isfinite(same) and same > 0.99):
+        raise RuntimeError(f"the voice judge heard a sound against itself as {same:.3f}, not 1")
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
 def pretrained_test(device, fallback: Path | None = None) -> None:
     """The pretrained parts once on the card: frames from a waveform, the content model in bf16, the units, the
     reader, and frames turned back into sound."""
@@ -2451,6 +2468,18 @@ def stage_check(args) -> None:
             problems.append(failed("the pretrained backend (its weights come from huggingface.co)", error,
                                    "cannot be used here; --backend own trains this package's codec instead (about "
                                    "half of the hours then go to it)", 140))  # fmt: skip
+    # the judge the end of training and the evaluation hear voices by (2.9.7): fetched and run now. In the second
+    # B300 run it could not be loaded, which was found out after the last hour of training, in a number on the
+    # wrong scale
+    if os.environ.get("HELIX_LISTEN_JUDGE") != "encoder":
+        try:
+            patiently(lambda: judge_test(device), "check: the voice judge")
+            log("check: the voice judge is fetched and hears here (microsoft/wavlm-base-plus-sv)")
+        except Exception as error:
+            refused = ("cannot be used here: the pick at the end of training and the comparison with a published "
+                       "converter hear voices by it")
+            problems.append(failed("the voice judge (microsoft/wavlm-base-plus-sv from huggingface.co, run by the "
+                                   "transformers package)", error, refused, 200))  # fmt: skip
     # the teacher is tested only while it has work left; its "no" is written down only once everything else
     # passed. Until 2.9.2 a check that failed for another reason (a token, a disk) wrote it at once, the marker
     # went to the Hub with the next push, and every later start on every machine ran without the teacher

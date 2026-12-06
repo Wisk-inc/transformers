@@ -542,7 +542,9 @@ def test_a_conversion_takes_its_breath_from_the_reference_and_judges_its_tries_b
     try:
         out, how = converter.convert(vocal, f0, converter.embed(reference, SR), SR, steps=2, reference=reference)
         assert out.shape == vocal.shape and "breath and roughness set to the new voice's" in how
-        assert "held notes, pitch and consonants" in how
+        # since 2.9.7 the model's own speaker encoder does not pick the tries (not on the whole try, not on its
+        # held notes): the voice is heard by the judge, and the report says when there is none (as in the tests)
+        assert "the best of 2 tries by words, pitch and consonants, with the voice not heard" in how
         textured = seen.pop("noise")
         converter.texture = 0.0
         _, how = converter.convert(vocal, f0, converter.embed(reference, SR), SR, steps=2, reference=reference)
