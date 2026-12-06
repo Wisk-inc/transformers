@@ -2606,6 +2606,20 @@ def stage_check(args) -> None:
     for name, info in sources.items():
         if name in args.skip or name == "slakh2100" or source_on_disk(root / "raw" / name):
             continue
+        if "hub" in info:  # a set kept on the Hub (GTSinger): it is listed there, with sound files in it
+            # (until 2.9.8 this asked Zenodo for a record the set does not have, and the KeyError that came of it
+            # stopped every run that was told to train on the licensed sets, at its check)
+            try:
+                listed = patiently(lambda info=info: hub_set_files(info["hub"]), f"check: {name}")
+                if not listed:
+                    raise OSError("no sound file is listed in it")
+                log(f"check: {name} answers ({len(listed):,} files listed in {info['hub']} on the Hub, "
+                    f"{info['gb']:.0f} GB)")  # fmt: skip
+            except Exception as error:
+                problems.append(failed(f"{name} (huggingface.co/datasets/{info['hub']})", error,
+                                       "the Hub does not hand it out to this machine; pass --skip "
+                                       f"{name} to train without it", 100))  # fmt: skip
+            continue
         try:
             files = patiently(lambda info=info: zenodo_files(info["zenodo"]), f"check: {name}")
             files = [f for f in files if f["name"].lower().endswith((".zip", ".tar.gz", ".tgz"))]
@@ -2711,6 +2725,14 @@ def emilia_shards(hours: float) -> int:
 #: sets fetched for evaluation only, with --include-research. None now: GTSinger was here until 2.9.7, fetched
 #: whole into the folder its takes are now trained from (NONCOMMERCIAL_SOURCES), and nothing ever read it
 RESEARCH_SOURCES: dict = {}
+
+
+def hub_set_files(repo: str) -> list[str]:
+    """The sound files (and the parquet shards that hold sound) a dataset on the Hub lists."""
+    from huggingface_hub import list_repo_files
+
+    return [f for f in list_repo_files(repo, repo_type="dataset", token=token())
+            if f.lower().endswith((".wav", ".flac", ".parquet"))]  # fmt: skip
 
 
 def zenodo_files(record: str) -> list[dict]:

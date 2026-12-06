@@ -276,3 +276,57 @@ def test_the_voice_is_also_heard_against_the_clip_shown_and_that_number_is_not_l
     # a listening made before 2.9.8 has no such number, and says none
     old = heard_from([{k: v for k, v in heard.rows[0].items() if k != "voice_shown"}])
     assert math.isnan(old.voice_shown) and "against the clip shown" not in old.said()
+
+
+# --------------------------------------------------- the check asks each set where it is kept (2.9.8) --
+def _check(tmp_path, monkeypatch, files, *more, skip=()):
+    """The check stage with the licensed sets asked for and nothing on the disk; ``files(repo)`` stands in for
+    the Hub's list of a set's files and Zenodo answers. Returns ``(exit code, what was logged)``."""
+    import helix_lm.scripts.tristream_molab as molab
+
+    for name, value in (("HELIX_SESSION_HOURS", "0"), ("HELIX_SKIP_DISK_CHECK", "1"), ("HELIX_ALLOW_CPU", "1"),
+                        ("HELIX_LISTEN_JUDGE", "encoder")):  # fmt: skip
+        monkeypatch.setenv(name, value)
+    said = []
+    monkeypatch.setattr(molab, "log", lambda *parts: said.append(" ".join(map(str, parts))))
+    monkeypatch.setattr(molab, "zenodo_files", lambda record: [
+        {"name": "a.zip", "size": 10, "url": "http://x/a.zip", "checksum": "", "licence": "cc-by-nc-4.0"}])
+    monkeypatch.setattr(molab, "first_bytes", lambda url: (4096, 1.0))
+    monkeypatch.setattr(molab, "hub_set_files", files)
+    code = molab.main(["--root", str(tmp_path), "--hf-repo", "", "--emilia-hours", "0", "--skip", "vocalset",
+                       "slakh2100", *skip, "--size", "ts-tiny", "--teacher", "none", "--backend", "own",
+                       "--stage", "check", "--no-rehearsal", "--train-on-noncommercial", "--retries", "0",
+                       *more])  # fmt: skip
+    return code, "\n".join(said)
+
+
+def test_the_check_asks_the_hub_for_a_set_that_is_kept_there(tmp_path, monkeypatch):
+    # 2.9.7 asked Zenodo for GTSinger's record. The set is on the Hub and has none: a KeyError, and every run told
+    # to train on the licensed sets stopped at its check before it trained (found on 2026-12-06, before a paid run)
+    asked = []
+
+    def files(repo):
+        asked.append(repo)
+        return ["English/EN-Alto-1/Breathy/song/Breathy_Group/0000.wav"]
+
+    code, text = _check(tmp_path, monkeypatch, files)
+    assert code == 0, text[-2000:]
+    assert "AaronZ345/GTSinger" in asked and "check: gtsinger answers (1 files listed" in text
+    assert "check: esmuc answers" in text and "check: passed" in text
+    assert (tmp_path / "markers" / "check").exists()
+
+
+def test_a_set_the_hub_does_not_hand_out_stops_the_check_with_what_to_do(tmp_path, monkeypatch):
+    def refused(repo):
+        raise PermissionError("403 Forbidden")
+
+    code, text = _check(tmp_path / "a", monkeypatch, refused)
+    assert code == 2 and not (tmp_path / "a" / "markers" / "check").exists()
+    assert "gtsinger (huggingface.co/datasets/AaronZ345/GTSinger)" in text and "--skip gtsinger" in text
+    # a list with no sound in it is not an answer either
+    code, text = _check(tmp_path / "b", monkeypatch, lambda repo: [])
+    assert code == 2 and "no sound file is listed in it" in text
+    # and a set that is skipped is not asked for
+    asked = []
+    code, text = _check(tmp_path / "c", monkeypatch, lambda repo: asked.append(repo) or [], skip=["gtsinger"])
+    assert code == 0 and not asked, text[-1500:]
