@@ -1,7 +1,7 @@
 # TriStream-V2-SVS: one cell, plain Python. Runs in Jupyter, in molab, or as "python tristream_molab_cell.py" on
 # a rented GPU (written for one B300 with 24 CPU cores). Paste your Hugging Face token below and run it.
 #
-# What it does, in order: stops any earlier run, installs helix-lm 2.9.7, pulls the latest checkpoints from the
+# What it does, in order: stops any earlier run, installs helix-lm 2.9.8, pulls the latest checkpoints from the
 # private repo, then checks the machine before anything long starts: the disk has room, the GPU does the work (a
 # bf16 step, the trunk's attention, the transforms, the production lessons, the glitch repair), the pretrained
 # parts are fetched and run, the token reads the speech data and writes to the repo (a large file too), the
@@ -63,6 +63,23 @@
 # and the teacher makes TEACHER_PAIRS more pairs for it. With NONCOMMERCIAL = True the run also learns from
 # GTSinger (20 singers of 9 languages, 80 hours of songs, each technique beside a plain take and the words
 # spoken; CC BY-NC-SA 4.0): the model is then not for commercial use and is shared under CC BY-NC-SA 4.0.
+#
+# Since 2.9.8, after a review of 2.9.7 by the owner (docs/TRISTREAM.md section 24):
+# * The check before the run no longer stops on GTSinger. 2.9.7 asked the wrong site for it, and with
+#   NONCOMMERCIAL = True the run ended at its check before it trained.
+# * The best weights the lock turns away are kept as contender.pt, beside voice.pt and on the Hub: weights that
+#   take on the voice clearly better and lose a little of one other score. They are never handed on by
+#   themselves. eval/pick.json and the head-to-head give their scores beside best.pt's, to choose from.
+# * With NONCOMMERCIAL = True the run also learns from ACE_HOURS hours of ACE-Opencpop and ACE-KiSing (CC BY-NC
+#   4.0): 64 more voices that sing, every voice the same phrases. They are a singing synthesizer's renditions and
+#   not people, so they are held to a quarter of the sung clips, and none of them is among the voices the model
+#   is scored on. A tenth of the conversion lessons hear a phrase in one of those voices and are asked for
+#   another voice's take of it. ACE_HOURS = 0 trains without them.
+# * Every listening also gives the voice against the very clip that showed it, which is how published results
+#   measure it (SoulX-Singer's 0.92 is that number). The lock still holds the harder one, against another take.
+# * SOULX_EVAL is True: after training the model and SoulX-Singer-SVC also convert pairs of SoulX-Singer-Eval's 50
+#   singers. The head-to-head says, measure by measure, whether the model is at 1.01 times the published
+#   converter or better, and names the measures that are not.
 # ruff: noqa: E402  (the settings come first, so they are the first thing seen in the notebook)
 
 HF_TOKEN = "PASTE_YOUR_ORG_TOKEN_HERE"      # a Hugging Face write token for the CorxLabs organisation
@@ -82,8 +99,12 @@ MACHINE_HOURS = 49                          # the hours the machine is rented fo
 SIZE = "ts-765m"                            # "ts-300m" for a smaller, faster model
 ROOT = "auto"                               # "auto": the folder that already holds this run, else the disk with
                                             # the most room (/workspace/tristream first)
-NONCOMMERCIAL = True                        # True also trains on GTSinger (CC BY-NC-SA 4.0): the model is then
-                                            # not for commercial use, and is shared under CC BY-NC-SA 4.0
+NONCOMMERCIAL = True                        # True also trains on GTSinger (CC BY-NC-SA 4.0) and on ACE_HOURS of
+                                            # the two ACE sets (CC BY-NC 4.0): the model is then not for
+                                            # commercial use, and is shared under CC BY-NC-SA 4.0
+ACE_HOURS = 30                              # with NONCOMMERCIAL: hours of ACE-Opencpop and ACE-KiSing (64 voices of
+                                            # a singing synthesizer, the same phrases in every voice; about 13 GB
+                                            # and a quarter of an hour of prepare). 0: none of them
 CHOIRS = False                              # with NONCOMMERCIAL: True also trains on two choir sets (CC BY-NC)
 BACKEND = "pretrained"                      # "pretrained": published vocoder and content model, all hours to the
                                             # singing model. "own": this package's codec, trained here first (about
@@ -100,10 +121,10 @@ PATIENCE_HOURS = 0                          # training ends once this many hours
                                             # voices score (about 0.81 on VocalSet): read the voice against that,
                                             # and stop the cell if it has not risen by the middle
 VOICE_LESSONS = True                        # True: the lessons 2.9.4 adds (see above and below)
-SOULX_EVAL = False                          # True: the comparison also runs on SoulX-Singer-Eval's 50 singers
+SOULX_EVAL = True                           # True: the comparison also runs on SoulX-Singer-Eval's 50 singers
                                             # (CC BY-NC 4.0: only for non-commercial use; 60 MB, never trained on,
                                             # its sound stays on this machine)
-HELIX = "2.9.7"
+HELIX = "2.9.8"
 
 import contextlib
 import os
@@ -258,8 +279,9 @@ print(f"helix-lm {installed()[0]}; packages ready", flush=True)
 
 
 # 3. the working folder: the one that already holds this run, so nothing is downloaded or prepared twice; else
-#    the disk with the most room (the run fills about 140 GB, and about 200 GB with GTSinger)
-FILLS = 200 if NONCOMMERCIAL else 140
+#    the disk with the most room (the run fills about 140 GB, about 200 GB with GTSinger, and about 215 GB
+#    with the ACE sets as well)
+FILLS = (200 + (15 if ACE_HOURS > 0 else 0)) if NONCOMMERCIAL else 140
 
 
 def progress(folder: Path) -> int:
@@ -326,6 +348,7 @@ def plan(gpu_hours: float, backend: str, teacher: bool = False) -> list:
 
 COMMAND = ([sys.executable, "-m", PROGRAM, "--root", root, "--stage", "all", "--hf-repo", HF_REPO, "--size", SIZE]
            + plan(GPU_HOURS, BACKEND, TEACHER) + (["--train-on-noncommercial"] if NONCOMMERCIAL else [])
+           + (["--ace-hours", str(ACE_HOURS)] if NONCOMMERCIAL else [])
            + (["--skip", "dagstuhl-choirset", "esmuc"] if NONCOMMERCIAL and not CHOIRS else [])
            + (["--soulx-eval"] if SOULX_EVAL else [])
            + (["--from-best"] if RESTART_FROM_BEST else [])
