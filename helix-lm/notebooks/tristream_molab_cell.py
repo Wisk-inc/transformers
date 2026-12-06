@@ -1,7 +1,7 @@
 # TriStream-V2-SVS: one cell, plain Python. Runs in Jupyter, in molab, or as "python tristream_molab_cell.py" on
 # a rented GPU (written for one B300 with 24 CPU cores). Paste your Hugging Face token below and run it.
 #
-# What it does, in order: stops any earlier run, installs helix-lm 2.9.6, pulls the latest checkpoints from the
+# What it does, in order: stops any earlier run, installs helix-lm 2.9.7, pulls the latest checkpoints from the
 # private repo, then checks the machine before anything long starts: the disk has room, the GPU does the work (a
 # bf16 step, the trunk's attention, the transforms, the production lessons, the glitch repair), the pretrained
 # parts are fetched and run, the token reads the speech data and writes to the repo (a large file too), the
@@ -101,7 +101,7 @@ VOICE_LESSONS = True                        # True: the lessons 2.9.4 adds (see 
 SOULX_EVAL = False                          # True: the comparison also runs on SoulX-Singer-Eval's 50 singers
                                             # (CC BY-NC 4.0: only for non-commercial use; 60 MB, never trained on,
                                             # its sound stays on this machine)
-HELIX = "2.9.6"
+HELIX = "2.9.7"
 
 import contextlib
 import os
@@ -242,8 +242,8 @@ if installed()[0] != HELIX:
 for module in ("torch", "soundfile", "huggingface_hub", "hf_xet"):   # added if missing
     if not have(module):
         run(PIP + [module])
-# the ear the end of training listens with (speaker verification, WavLM): without it the model's own encoder
-# hears the conversions, and the run goes on either way
+# the ear the listenings hear the voice with (speaker verification, WavLM). The check before the run loads it
+# and runs it once, and stops the run if it cannot: nothing is picked by an ear that is not there
 if not have("transformers"):
     run(PIP + ["transformers"])
 missing = [m for m in ("torch", "soundfile", "huggingface_hub") if not have(m)]
@@ -282,9 +282,9 @@ root.mkdir(parents=True, exist_ok=True)
 (root / "stop").unlink(missing_ok=True)     # a stop file left by an earlier run would end this one at once
 free = shutil.disk_usage(root).free / 1e9
 print(f"working folder {root} ({free:.0f} GB free); the run's log: {root / 'run.log'}", flush=True)
-if free < 150 and not progress(root):
-    print(f"!! {free:.0f} GB free: the run fills about 140 GB. The check cuts the speech to fit, or stops and says so",
-          flush=True)
+if free < FILLS + 10 and not progress(root):
+    print(f"!! {free:.0f} GB free: the run fills about {FILLS} GB. The check cuts the speech to fit, or stops and "
+          "says so", flush=True)  # fmt: skip
 # the run saves, pushes and stops 30 minutes before the machine's end. The program counts from the oldest process
 # above it that started within those hours: in a rented container, the container's first process. The boot time
 # in /proc/stat is the host's, often days earlier, and would have ended the run before it began
@@ -331,8 +331,9 @@ COMMAND = ([sys.executable, "-m", PROGRAM, "--root", root, "--stage", "all", "--
            + (["--teacher-pairs", str(TEACHER_PAIRS)] if TEACHER and TEACHER_PAIRS else [])
            + ["--listen-hours", str(LISTEN_HOURS)]
            + ["--patience-hours", str(PATIENCE_HOURS), "--patience-margin", "0"]
-           # the voice of best.pt stayed near the singer it heard (speaker verification 0.73 to the new voice, a
-           # singer's own two takes 0.93 to 0.97): more lessons where the singer heard is not the singer asked for.
+           # the voice of best.pt stayed near the singer it heard (speaker verification 0.73 to the new voice; two
+           # real takes of one singer score 0.81 at the median): more lessons where the singer heard is not the
+           # singer asked for.
            # The teacher's pairs (0.4 -> 0.6 of the conversion lessons), mostly the way round that asks for the real
            # take (0.5 -> 0.7), and the words heard in another voice (0.25 -> 0.5); the flow's lessons spread to the
            # end of its path, where the last noise in the frames is taken off; and the bands below 1.5 kHz of a note
@@ -369,4 +370,5 @@ print(SAID.get(code, f"!! The run did not finish (code {code}); its newest state
 if code in (0, 130):
     print(f"checkpoints and benchmark results: https://huggingface.co/{HF_REPO}/tree/main", flush=True)
     print("The model to use is checkpoints/runs/<size>/best.pt (with checkpoints/codec/codec.pt beside it).")
+    print("eval/listen.json has every listening of the run, and eval/pick.json what the end of it handed on.")
     print("Run this cell again at any time: it goes on from the last checkpoint.")

@@ -146,6 +146,9 @@ class Converter:
         self.vibrato = 1.0
         self.tune, self.tune_speed_ms = 0.0, 20.0
         self.strength = 1.0
+        # the strength these weights convert at when none is asked for (2.9.7): the one the end of their training
+        # heard best (use_settings). A style's strength multiplies it, and the two together never pass 2
+        self.base_strength = 1.0
         self.plain: dict | None = None  # the settings the converter was loaded with (VoiceStyle starts from them)
         self.style = None
         # True: the wavering of the new voice's vowels (their envelope at 2 to 13 Hz) is brought down to the
@@ -463,8 +466,9 @@ class Converter:
             # the loop's guidance scaled by the style's strength: until 2.9.4 the loop kept its own
             # the strength scales the guidance the loop starts at and the steps it climbs by when a round fails
             sampler = {"temperature": self.temperature, "finish_at": float(self.finish_at)} if self.sampler_set else {}
-            gates = replace(gates, guidance=1.0 + (gates.guidance - 1.0) * self.strength,
-                            guidance_step=gates.guidance_step * self.strength, **sampler)  # fmt: skip
+            press = min(2.0, self.strength * self.base_strength)  # the style's strength on the weights' own
+            gates = replace(gates, guidance=1.0 + (gates.guidance - 1.0) * press,
+                            guidance_step=gates.guidance_step * press, **sampler)  # fmt: skip
             tries = max(1, int(self.candidates))
             wave, report = synthesize_with_gates(
                 self.model, self.codec, batch, sample_rate, f0[0], refiner=self.refiner,
@@ -700,6 +704,38 @@ def converter_from_state(state: dict, codec, device: str | torch.device | None =
     speaker = SpeakerEncoder(frame_dim=codec.config.dim, embedding_dim=config.speaker_dim).to(device).eval()
     speaker.load_state_dict(state.get("ema_speaker") or state["speaker"])
     load_reader(codec, state)
+    # what the end of training heard best on these very weights: the sampler (2.9.4), whether the singer heard is
+    # hidden (2.9.6) and the strength (2.9.7)
+    return use_settings(converter_for(model, speaker, codec), state.get("sampler"), state.get("hide_voice"),
+                        state.get("strength"))  # fmt: skip
+
+
+def use_settings(converter: Converter, sampler: dict | None = None, hide_voice: bool | None = None,
+                 strength: float | None = None) -> Converter:  # fmt: skip
+    """The settings an end of training saves with weights, put on a converter of them (each left as it is when
+    None): the ``sampler`` (``temperature`` of the low bands, ``top`` of the top band, ``finish_at``), whether the
+    singer heard is hidden, and the ``strength`` the weights convert at when a style asks for none (above 0, 2 at
+    most: the guidance on the voice is scaled by it, as :class:`helix_lm.music.style.VoiceStyle` scales it)."""
+    if isinstance(sampler, dict):
+        low = float(sampler.get("temperature", SAMPLE_TEMPERATURE))
+        converter.temperature = band_temperature(converter.codec, low, float(sampler.get("top", low)))
+        converter.finish_at = float(sampler.get("finish_at", converter.finish_at))
+    if isinstance(hide_voice, bool):
+        converter.hide_voice = hide_voice
+    if strength is not None:
+        strength = float(strength)
+        if not 0.0 < strength <= 2.0:
+            raise ValueError(f"a strength of {strength:g} was saved with these weights; it is above 0 and 2 at most")
+        unit = 1.0 + (converter.guidance - 1.0) / converter.base_strength  # the guidance at strength 1
+        converter.base_strength = strength
+        converter.guidance = 1.0 + (unit - 1.0) * strength
+    return converter
+
+
+def converter_for(model, speaker, codec) -> Converter:
+    """A :class:`Converter` over a model and its speaker encoder as they are (no copy is made: training listens to
+    its own averaged weights through this), set up the way every converter of these weights is."""
+    config = model.config
     converter = Converter(model, codec, speaker)
     converter.chunk_seconds = chunk_for(config)
     converter.candidates = 3
@@ -715,13 +751,6 @@ def converter_from_state(state: dict, codec, device: str | torch.device | None =
     # the vowels' wavering brought down to the vocal's own: on eight conversions x1.25 of the take's to x1.13, with
     # 6.4% of the notes lost (7.2%), the clarity, the words and the voice as they were or a little better (2.9.4)
     converter.calm = True
-    sampler = state.get("sampler")
-    if isinstance(sampler, dict):  # the sampler the end of training heard best on these very weights (2.9.4)
-        low = float(sampler.get("temperature", SAMPLE_TEMPERATURE))
-        converter.temperature = band_temperature(codec, low, float(sampler.get("top", low)))
-        converter.finish_at = float(sampler.get("finish_at", converter.finish_at))
-    if isinstance(state.get("hide_voice"), bool):  # whether hiding the singer heard sounded better (2.9.6)
-        converter.hide_voice = state["hide_voice"]
     return converter
 
 

@@ -139,7 +139,7 @@ def test_the_end_of_training_listens_to_both_weights_and_keeps_the_better_voice(
                            "--clip-seconds", "2", "--train-hours", str(hours), "--val-clips", "2", "--stage",
                            "train", *more])  # fmt: skip
 
-    assert train(0.003) == 0, "\n".join(said[-20:])
+    assert train(0.003, "--no-pick") == 0, "\n".join(said[-20:])
     run = root / "runs" / "ts-tiny"
     if molab.checkpoint_meta(run / "best.pt").get("step", 0) >= molab.checkpoint_meta(run / "latest.pt")["step"]:
         # best.pt is the last step: an earlier one stands in for it, so that there are two to listen to
@@ -147,26 +147,29 @@ def test_the_end_of_training_listens_to_both_weights_and_keeps_the_better_voice(
         molab.save_checkpoint({"model": latest["ema_model"], "speaker": latest["ema_speaker"], "averaged": True,
                                "step": 1, "config": latest["config"], "hours": 0.0001},
                               run / "best.pt", backup=False)  # fmt: skip
-        said.clear()
-        molab.pick_by_listening(molab.argparse.Namespace(size="ts-tiny", sample_rate=sr), root,
-                                molab.load_codec(root, torch.device("cpu")), torch.device("cpu"))  # fmt: skip
+    said.clear()
+    molab.pick_by_listening(molab.argparse.Namespace(size="ts-tiny", sample_rate=sr), root,
+                            molab.load_codec(root, torch.device("cpu")), torch.device("cpu"))  # fmt: skip
     heard = [line for line in said if line.startswith("train: listened to")]
     # both weights on the default sampler, then the weights kept on each other sampler of the list, then on the
-    # sampler kept without hiding the singer heard (2.9.6)
-    assert len(heard) == 2 + len(molab.SAMPLERS), "\n".join(said)
+    # sampler kept without hiding the singer heard (2.9.6), then at each other strength (2.9.7)
+    assert len(heard) == 2 + len(molab.SAMPLERS) + len(molab.STRENGTHS), "\n".join(said)
     assert "best.pt (step" in heard[0] and "the last averaged weights" in heard[1], "\n".join(said)
-    assert all("best.pt (temperature" in line for line in heard[2:]), "\n".join(said)
-    assert "the singer heard not hidden" in heard[-1], "\n".join(said)
+    assert all("the weights kept (temperature" in line for line in heard[2 : 1 + len(molab.SAMPLERS)]), "\n".join(said)
+    assert "the singer heard not hidden" in heard[1 + len(molab.SAMPLERS)], "\n".join(said)
+    assert all(f"(strength {strength:g})" in line
+               for strength, line in zip(molab.STRENGTHS, heard[-len(molab.STRENGTHS):], strict=True))  # fmt: skip
     verdict = json.loads((root / "eval" / "pick.json").read_text())
     assert verdict["kept"] in ("best", "last") and "margin" in verdict["best"] and "margin" in verdict["last"]
     assert verdict["sampler"] in [dict(x) for x in molab.SAMPLERS]
     assert all(key in verdict["best"] for key in ("top_movement", "warble", "liveliness"))  # how alive, too
     kept = torch.load(run / "best.pt", map_location="cpu")
-    if verdict["kept"] == "last":  # then best.pt holds the last averaged weights, and says how it was picked
-        assert kept["picked"] == "listening"
-    # the sampler heard best is the converter's (the default one is never written), and so is the hiding
-    assert kept.get("sampler", dict(molab.SAMPLERS[0])) == verdict["sampler"]
-    assert kept.get("hide_voice", True) == verdict["hide_voice"] and "words" in verdict["not_hidden"]
+    assert kept["picked"] == "listening"  # best.pt says how it was picked, whichever weights it holds (2.9.7)
+    # the sampler heard best is the converter's, and so are the hiding and the strength (2.9.7: all are written)
+    assert kept["sampler"] == verdict["sampler"] and kept["strength"] == verdict["strength"]
+    assert kept["hide_voice"] == verdict["hide_voice"] and "words" in verdict["not_hidden"]
+    # and what best.pt scored is locked with it: the next weights are held to it (2.9.7)
+    assert kept["records"] == verdict["records"] and (run / "best.pt").samefile(run / "voice.pt")
 
 
 def test_the_converter_sings_with_the_sampler_saved_with_its_weights():

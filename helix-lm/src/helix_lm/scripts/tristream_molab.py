@@ -96,7 +96,8 @@ BAD_STEPS_LIMIT = 20                    # this many steps in a row with a loss t
 PAIRS_PER_SHARD = 2000                  # the teacher's renditions to one tar on the Hub: about 1.2 GB of 12 s clips
 #: the disk a training stage of each size needs at its peak (latest.pt, its backup, the copy being written and
 #: best.pt): what the teacher's pairs leave free
-CHECKPOINT_ROOM_GB = {"ts-765m": 46.0, "ts-300m": 19.0}  # 2.9.2: 35 left ts-765m 1.3 GB of margin at a save
+# 2.9.2: 35 left ts-765m 1.3 GB of margin at a save. 2.9.7: voice.pt, a second kept copy of the averaged weights
+CHECKPOINT_ROOM_GB = {"ts-765m": 50.0, "ts-300m": 21.0}
 PULL_TRIES = 8                          # the run's first pull from the Hub: 1, 2, 4, 8, 15, 15, 15 minutes apart
 #: an old version of a file on the Hub is deleted once it is this old: younger, another machine's push may be
 #: about to commit it (a push of ours keeps its own files whatever their age)
@@ -813,8 +814,11 @@ def save_checkpoint(obj: dict, path: Path, backup: bool = True) -> None:
         side["backend"] = obj["backend"]
     if obj.get("finished_at") is not None:  # the stage ended before its hours did, at this many hours asked for
         side["finished_at"] = float(obj["finished_at"])
-    # the units a model learned on; a step gone back from; a score; the best.pt a run went on from (--from-best)
-    for key in ("units_id", "supersedes", "score", "restarted_from"):
+    # the units a model learned on; a step gone back from; a score; the best.pt a run went on from (--from-best);
+    # and what a listening locked with the weights (2.9.7): the highs, what they were measured with, and how the
+    # weights convert
+    for key in ("units_id", "supersedes", "score", "restarted_from", "records", "listened", "sampler", "hide_voice",
+                "strength", "release"):  # fmt: skip
         if obj.get(key) is not None:
             side[key] = obj[key]
     with contextlib.suppress(Exception):  # who wrote it: a resumed state says what it was made by
@@ -1409,7 +1413,8 @@ def repo_missing(error: BaseException) -> bool:
 
 def checkpoint_files(root: Path, size: str, backups: bool = True) -> list[tuple[Path, str]]:
     """``(file on disk, path on the Hub)`` of every checkpoint, each followed by its backup; then ``best.pt``,
-    the averaged weights that scored best on held-out clips (a kept copy itself: it has no backup)."""
+    the averaged weights that scored best on held-out clips, and ``voice.pt``, the averaged weights whose highs
+    are locked (2.9.7; each a kept copy itself: they have no backup)."""
     files = [
         (root / "codec" / "codec.pt", "checkpoints/codec/codec.pt"),
         (root / "refiner" / "refiner.pt", "checkpoints/refiner/refiner.pt"),
@@ -1417,12 +1422,13 @@ def checkpoint_files(root: Path, size: str, backups: bool = True) -> list[tuple[
         (root / "runs" / size / "latest.pt", f"checkpoints/runs/{size}/latest.pt"),
     ]
     best = (root / "runs" / size / "best.pt", f"checkpoints/runs/{size}/best.pt")
+    lock = (root / "runs" / size / "voice.pt", f"checkpoints/runs/{size}/voice.pt")
     if not backups:
-        return [*files, best]
+        return [*files, best, lock]
     both = []
     for local, remote in files:
         both += [(local, remote), (backup_of(local), remote[:-3] + ".backup.pt")]
-    return [*both, best]
+    return [*both, best, lock]
 
 
 def hub_pull(args) -> None:
@@ -1495,10 +1501,11 @@ def hub_pull(args) -> None:
             got = Path(hf_hub_download(args.hf_repo, f"markers/{name}", token=token(), local_dir=str(cache)))
             (root / "markers").mkdir(parents=True, exist_ok=True)
             shutil.move(str(got), str(root / "markers" / name))
-    if "eval/summary.json" in files and not (root / "eval" / "summary.json").exists():
-        got = Path(hf_hub_download(args.hf_repo, "eval/summary.json", token=token(), local_dir=str(cache)))
-        (root / "eval").mkdir(parents=True, exist_ok=True)
-        shutil.move(str(got), str(root / "eval" / "summary.json"))
+    for name in ("eval/summary.json", "eval/listen.json"):  # the scores, and the story of the listenings (2.9.7)
+        if name in files and not (root / name).exists():
+            got = Path(hf_hub_download(args.hf_repo, name, token=token(), local_dir=str(cache)))
+            (root / "eval").mkdir(parents=True, exist_ok=True)
+            shutil.move(str(got), str(root / name))
     log(f"hub: {pulled} checkpoint(s) pulled from https://huggingface.co/{args.hf_repo}")
 
 
@@ -1538,8 +1545,10 @@ def model_card(root: Path, args) -> str:
             "* the content model: nine layers of [HuBERT base](https://huggingface.co/facebook/hubert-base-ls960)",
             "  (Meta, Apache-2.0).",
             "",
-            f"`checkpoints/runs/{args.size}/best.pt` is the averaged model that scored best on singers it was not",
-            "taught; `latest.pt` is the state training goes on from.",
+            f"`checkpoints/runs/{args.size}/best.pt` is the model: the averaged weights the end of training handed",
+            "on. `voice.pt` is the averaged weights whose scores are locked while training goes on (weights are",
+            "kept over them only when none of their scores on held-out singers falls and one rises;",
+            "`eval/listen.json` has every listening). `latest.pt` is the state training goes on from.",
             "",
         ]
         if pretrained
@@ -1606,8 +1615,7 @@ def model_card(root: Path, args) -> str:
                 f"This run also trained on {' and '.join(NONCOMMERCIAL_NAMES[f] for f in restricted)}: "
                 "**the model is not for commercial use**, and is shared under CC BY-NC-SA 4.0."
                 if restricted
-                else "Sets licensed for non-commercial use were left out of training; research sets are fetched "
-                "only with `--include-research`, and then only for evaluation."
+                else "Sets licensed for non-commercial use were left out of training."
             ),
             *taught_by,
             "",
@@ -4692,7 +4700,9 @@ def stage_teacher(args) -> None:
     ):
         # the pairs come before training: a run that has trained already (more teacher hours asked for on a later
         # run, or a stage that ended without its marker) keeps the pairs it has, and does not change what the
-        # lessons draw from halfway through
+        # lessons draw from halfway through. A new release (2.9.7) is not halfway through: it is trained on from
+        # the model handed on, and its lessons are planned for it (until then the next run of a trained model
+        # could not be given one pair more, whatever hours the teacher was given)
         out.mkdir(parents=True, exist_ok=True)
         if not (out / "manifest.json").exists() and pair_rows(out):
             # the pairs are here and their list is not (a last push that failed): the list is made again from
@@ -5088,6 +5098,8 @@ def stage_train(args) -> None:
     if state is not None and state.get("supersedes") is not None:
         supersedes = max(int(state["supersedes"]), supersedes if supersedes is not None else -1)
     restart = best_to_go_on_from(args, state, best_file, device)
+    # the release these weights are trained as: the one asked for, else the one they were trained as before
+    release = str(getattr(args, "release", "") or (state or {}).get("release", "") or "")
     lr_scale = min(0.5**falls, float((state or {}).get("lr_scale", 1.0)))
     if falls:
         log(f"train: the loss blew up before; the learning rate is at {lr_scale:g} of its schedule")
@@ -5154,8 +5166,8 @@ def stage_train(args) -> None:
                 f"with fresh optimizer moments; the {step - int(restart['step']):,} steps after it are left behind "
                 f"(the count of steps goes on from {step:,})")  # fmt: skip
         warn_if_codec_moved(root, ckpt, "singing model")
-    else:  # a new run: the best checkpoint of an older one in this folder is not this run's
-        for old in (best_file, best_file.with_suffix(".json")):
+    else:  # a new run: the best checkpoint of an older one in this folder is not this run's, nor its locked one
+        for old in (best_file, best_file.with_suffix(".json"), run / "voice.pt", run / "voice.json"):
             old.unlink(missing_ok=True)
     average = Average(taught, args.ema_decay)  # going on from best.pt: its averaged weights, with a long memory
     average.load(state if restart is None else {"ema_updates": (state or {}).get("ema_updates", 0)})
@@ -5374,6 +5386,7 @@ def stage_train(args) -> None:
                 **({"units_id": trained_on} if trained_on else {}),
                 **({"supersedes": supersedes} if supersedes is not None else {}),
                 **({"restarted_from": restarted_from} if restarted_from is not None else {}),
+                **({"release": release} if release else {}),
                 "batch": sizer.size,
                 "batch_done": sizer.done,
                 "batch_card": card,
@@ -5653,11 +5666,221 @@ def stage_train(args) -> None:
                 "hours": budget.elapsed,
                 **({"scores": scores, "score": value} if scores is not None else {"scored": False}),
                 **({"units_id": trained_on} if trained_on else {}),
+                **({"release": release} if release else {}),
                 "recipe": 4,
             },
             best_file,
             backup=False,
         )
+
+    # ---- the lock (2.9.7). best.pt is kept by the flow score, which says nothing of the voice: the voice of one
+    # best.pt after another went up and down as if drawn. So the averaged weights are also listened to every few
+    # hours, on the same conversions and the same noise, and kept as voice.pt only when every high heard so far is
+    # held and one is raised (helix_lm.music.listen.ratchet). What voice.pt scores can only go up; the end of the
+    # stage hands it on as best.pt (pick_by_listening)
+    lock_file = run / "voice.pt"
+    listen_hours = max(0.0, float(getattr(args, "listen_hours", 0.0) or 0.0))
+    listening: dict = {}  # the conversions and the judge of this stage's listenings, made at the first one
+    lock: dict = {"records": {}, "step": -1, "settings": {}}
+    listen_failures, no_listening = 0, ""
+
+    def listening_ready() -> bool:
+        """The conversions and the judge of this stage's listenings, made once; False, and said, without them."""
+        nonlocal no_listening
+        from helix_lm.music.listen import JudgeUnavailable
+
+        if listening or no_listening:
+            return bool(listening)
+        made = listening_pairs(root, args.sample_rate, most_pairs=30)
+        if not made:
+            no_listening = "fewer than two held-out singers with two clips each"
+            log(f"train: no listening ({no_listening})")
+            return False
+        try:
+            heard_by = listening_judge(device, codec, average.copies["speaker"])
+        except JudgeUnavailable as error:
+            no_listening = error_text(error)
+            log(f"!! train: {no_listening}. There is no listening in this stage: nothing is kept by what is heard, "
+                "and the end of the stage asks for the judge again")  # fmt: skip
+            return False
+        listening.update(pairs=made, judge=heard_by, told=listened_with(made, heard_by))
+        log(f"train: listenings are {len(made)} conversions between held-out singers, one draw each on the same "
+            f"noise, the voice heard by {heard_by.name}; "
+            + real_voice_said(made, args.sample_rate, heard_by)[1])  # fmt: skip
+        return True
+
+    def hear_averaged(settings: dict):
+        """The averaged weights as they are, converting every pair of the listening the way ``settings`` say."""
+        from helix_lm.music.conversion import converter_for, use_settings
+        from helix_lm.music.listen import hear as hear_pairs
+
+        converter = use_settings(converter_for(average.copies["model"], average.copies["speaker"], codec),
+                                 **{**PLAIN_SETTINGS, **settings})  # fmt: skip
+        converter.candidates = 1  # one draw each, on the same noise at every listening (hear seeds it)
+        try:
+            return hear_pairs(converter, listening["pairs"], args.sample_rate, listening["judge"])
+        finally:
+            converter = None
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+
+    def hear_file(path: Path):
+        """``(what is heard, how they convert)`` of the averaged weights in ``path``: they are put in the averaged
+        copies for the listening and the copies are put back (as best.pt is scored again). (None, {}) when the
+        file holds no weights."""
+        kept = load_checkpoint(path, torch.device("cpu"), path.name)
+        if kept is None or kept.get("model") is None or kept.get("speaker") is None:
+            return None, {}
+        settings = {k: kept[k] for k in ("sampler", "hide_voice", "strength") if kept.get(k) is not None}
+        held_back = {name: {k: v.detach().to("cpu", copy=True) for k, v in copy_.state_dict().items()}
+                     for name, copy_ in average.copies.items()}  # fmt: skip
+        try:
+            for name in ("model", "speaker", "reader"):
+                if name in average.copies and kept.get(name) is not None:
+                    average.copies[name].load_state_dict(kept[name])
+            kept = None
+            return hear_averaged(settings), settings
+        finally:
+            for name, weights_ in held_back.items():
+                average.copies[name].load_state_dict(weights_)
+
+    def lock_start() -> None:
+        """Before the first step: the weights handed on before this stage (best.pt, when the stage goes on from it
+        or ended once before) are kept as voice.pt and heard, and what is heard is the highs every listening of
+        this stage is held against. Kept first, by a second name for the file: the first better flow score writes
+        over best.pt. A run with nothing handed on yet locks nothing until its end: the weights of its first hours
+        are not a model to hold later ones to (a buzz reads as a clear voice). Never stops the stage."""
+        from helix_lm.music.listen import measures, said
+
+        try:
+            if not lock_file.exists():
+                if not (best_file.exists() and (went_back or done(root, "train"))):
+                    log("train: no weights were handed on before this stage, so nothing is locked yet: its "
+                        "listenings are said and written to eval/listen.json, and its end sets the highs")  # fmt: skip
+                    return
+                keep_as(best_file, lock_file)
+                side = {k: v for k, v in checkpoint_meta(best_file).items() if k not in ("records", "listened")}
+                write_json(lock_file.with_suffix(".json"), side)
+                log(f"train: best.pt (step {side.get('step', '?')}), the weights handed on before this stage, is "
+                    "kept as voice.pt: what it scores is locked")  # fmt: skip
+            meta = checkpoint_meta(lock_file)
+            lock["step"] = int(meta.get("step", -1))
+            lock["settings"] = {k: meta[k] for k in ("sampler", "hide_voice", "strength") if meta.get(k) is not None}
+            if not listening_ready():
+                return
+            # (the rehearsal hears the file whatever is said beside it: the card runs this before the paid hours)
+            if (meta.get("records") and meta.get("listened") == listening["told"]
+                    and not getattr(args, "every_lesson", False)):  # fmt: skip
+                lock["records"] = dict(meta["records"])
+            else:
+                heard, settings = hear_file(lock_file)
+                if heard is None:
+                    log("!! train: voice.pt holds no weights to hear; nothing is locked until the end of the stage")
+                    return
+                lock["settings"], lock["records"] = settings, measures(heard)
+                write_json(lock_file.with_suffix(".json"), {**meta, **settings, "records": lock["records"],
+                                                            "listened": listening["told"]})  # fmt: skip
+                note_listening(root, {"step": lock["step"], "hours": round(budget.elapsed, 3), "what": "voice.pt",
+                                      "heard": lock["records"], "kept": True}, lock)  # fmt: skip
+                log(f"train: listened to voice.pt (step {lock['step']}): {heard.said()}{groups_said(heard)}")
+            log(f"train: locked at step {lock['step']}: "
+                + ", ".join(said(name, value) for name, value in lock["records"].items())
+                + ". Weights are kept over these only when none of it falls and some of it rises")  # fmt: skip
+        except Exception as error:
+            if getattr(args, "every_lesson", False):  # the rehearsal shows it
+                raise
+            if device.type == "cuda":
+                torch.cuda.empty_cache()
+            log(f"!! train: the weights handed on could not be heard ({type(error).__name__}: "
+                f"{error_text(error)[:120]}); nothing is kept by what is heard until they are")  # fmt: skip
+
+    def save_lock(records: dict, now: dict) -> None:
+        """The averaged weights as voice.pt, with the highs they hold and what those were measured with."""
+        copies = average.copies
+        save_checkpoint(
+            {
+                "model": copies["model"].state_dict(),
+                "speaker": copies["speaker"].state_dict(),
+                **({"reader": copies["reader"].state_dict()} if "reader" in copies else {}),
+                "averaged": True,
+                "step": step,
+                "config": config.__dict__,
+                "hours": budget.elapsed,
+                **({"units_id": trained_on} if trained_on else {}),
+                **({"release": release} if release else {}),
+                "recipe": 4,
+                "picked": "listening",
+                "records": records,
+                "heard": now,
+                "listened": listening["told"],
+                **lock["settings"],
+                **superseding(lock_file, step),
+            },
+            lock_file,
+            backup=False,
+        )
+        lock.update(records=records, step=step)
+
+    def listen_now() -> None:
+        """One listening of the averaged weights. They become voice.pt when every high locked so far is held and
+        at least one is raised; else voice.pt stays, and what fell is said. Either way the listening is written to
+        eval/listen.json. Never stops the stage: a listening that fails is said, and after three in a row the
+        stage goes on without (the end of the stage listens again)."""
+        nonlocal listen_failures, no_listening
+        from helix_lm.music.listen import falls_said, measures, ratchet
+
+        if no_listening:
+            return
+        failed = None
+        try:
+            if lock_file.exists() and not lock["records"]:
+                lock_start()  # the weights handed on, not heard yet (a listening that failed before)
+            if not listening_ready():
+                return
+            began = time.time()
+            heard = hear_averaged(lock["settings"])
+            took = time.time() - began  # a listening is paid for in the stage's hours: the log says what it costs
+            now = measures(heard)
+            entry = {"step": step, "hours": round(budget.elapsed, 3), "what": "the averaged weights", "heard": now,
+                     "seconds": round(took, 1)}  # fmt: skip
+            line = (f"listening at step {step} ({budget.elapsed:.1f} h, heard in {took:.0f} s): {heard.said()}"
+                    f"{groups_said(heard)}")  # fmt: skip
+            if not lock["records"]:
+                log(f"{line}; nothing is locked yet")
+            else:
+                kept, records, fell, rose = ratchet(heard, lock["records"])
+                if kept and not all_finite(*average.copies.values()):
+                    kept, fell = False, []
+                if kept:
+                    held_at = lock["step"]
+                    save_lock(records, now)
+                    entry.update(kept=True, rose=rose)
+                    log(f"{line}; every high is held and {', '.join(rose)} rose: kept as voice.pt (it was step "
+                        f"{held_at})")  # fmt: skip
+                else:
+                    entry.update(kept=False, fell=fell, rose=rose)
+                    why = falls_said(now, lock["records"], fell) if fell else "nothing rose over its high"
+                    log(f"{line}; not kept ({why}): voice.pt stays at step {lock['step']}")
+            note_listening(root, entry, lock)
+        except Exception as error:
+            failed = error
+        if failed is None:
+            listen_failures = 0
+            return
+        if device.type == "cuda":  # out of the except clause: its traceback no longer holds the tensors
+            torch.cuda.empty_cache()
+        if getattr(args, "every_lesson", False):  # the rehearsal shows it
+            raise failed
+        if out_of_memory(failed):
+            log("!! train: no memory left to listen this time; training goes on")
+            return
+        listen_failures += 1
+        log(f"!! train: the listening failed ({type(failed).__name__}: {error_text(failed)[:120]}); "
+            f"{listen_failures} of 3")  # fmt: skip
+        if listen_failures >= 3:
+            no_listening = "three listenings in a row failed"
+            log("!! train: no more listenings in this stage; voice.pt stays as it is, and the end of the stage "
+                "listens again")  # fmt: skip
 
     def past_its_best() -> bool:
         """True when the stage should end before its hours do: for --patience-hours of training no score came
@@ -5752,6 +5975,9 @@ def stage_train(args) -> None:
                 f"{describe_recipe(scoring_recipe(config.__dict__))}: best.pt is scored again first")  # fmt: skip
             best["score"] = score_best_again(best["score"])
             budget.restart()  # the score above is set-up: the hours count training
+        lock_start()  # the highs every listening of this stage is held against (2.9.7)
+        budget.restart()  # the listening above is set-up: the hours count training
+        last_listen = budget.elapsed
         # the lessons that are a help to the model and never a reason to stop the stage: one that fails is left
         # out for that step, and after three failures for the rest of the stage (in the rehearsal it raises)
         lesson_failures = {"tuned": 0, "backed": 0, "produced": 0}
@@ -6051,6 +6277,11 @@ def stage_train(args) -> None:
                     f"pairs ({counts['forward']} clips of them asked for the teacher's rendition), "
                     f"{counts['backed']} steps with a second voice under the lead, {counts['produced']} clips heard "
                     f"as a produced vocal, {counts['tuned']} sung pitch-corrected)")  # fmt: skip
+                # after the save, before the push: what it keeps goes to the Hub with this push. Not once a stop
+                # was asked for: a machine that is being taken back has no minutes for it
+                if listen_hours > 0 and not STOP.is_set() and budget.elapsed - last_listen >= listen_hours:
+                    listen_now()
+                    last_listen = budget.elapsed
                 hub_push(args, reason=f"train step {step}")
                 if past_its_best():
                     finished_at = budget.hours
@@ -6068,6 +6299,8 @@ def stage_train(args) -> None:
         keep_best()
     save()
     log(f"saved at step {step}")
+    if getattr(args, "every_lesson", False) and listen_hours > 0 and step > 0 and not STOP.is_set():
+        listen_now()  # the rehearsal: a listening of the paid run is hours in, and must not first run there
     stop_if_session_ends(args, "train")
     if step > 0 and not STOP.is_set() and not getattr(args, "no_pick", False):
         pick_by_listening(args, root, codec, device)
@@ -6132,11 +6365,7 @@ def listening_pairs(root: Path, sample_rate: int, most: int = 6, seconds: float 
             read[(singer, which)] = read_wave(path, sample_rate).reshape(-1)[: int(seconds * sample_rate)].float()
         return read[(singer, which)].clone()  # a pair's own copy: nothing one conversion does reaches another
 
-    def group(singer: str) -> str:
-        found = re.match(r"vocalset/([mf])\d+$", singer, re.IGNORECASE)
-        return ("male" if found.group(1).lower() == "m" else "female") if found else ""
-
-    return ring_pairs(singers, clip, group, most_pairs)
+    return ring_pairs(singers, clip, voice_group, most_pairs)
 
 
 def ring_pairs(singers: list, clip, group, most_pairs: int) -> list:
@@ -6210,139 +6439,398 @@ def soulx_eval_pairs(root: Path, sample_rate: int, most_pairs: int = 50, seconds
 #: times); one taught all of it may sing better finishing the path, and warmer
 SAMPLERS = ({"temperature": 0.5, "top": 0.9, "finish_at": 0.7}, {"temperature": 0.5, "top": 0.9, "finish_at": 1.0},
             {"temperature": 0.7, "top": 0.95, "finish_at": 1.0})  # fmt: skip
+#: the strengths the end of training tries on the weights it hands on, besides the one they have (2.9.7). None
+#: past 2: pressed harder than that the new voice is harsh, and nothing measured it
+STRENGTHS = (1.5, 2.0)
+#: how weights convert when the end of their training saved nothing else with them
+PLAIN_SETTINGS = {"sampler": dict(SAMPLERS[0]), "hide_voice": True, "strength": 1.0}
+
+
+def pairs_id(pairs: list) -> str:
+    """A short name for exactly these conversions: who sings in whose voice, and the clips themselves. Highs
+    measured on one set of conversions say nothing of another set (a machine that prepared other clips, one round
+    of pairs for thirty)."""
+    import hashlib
+
+    digest = hashlib.sha1()
+    for pair in pairs:
+        digest.update(f"{pair.name}|{pair.group}".encode())
+        for wave in (pair.source, pair.reference, pair.target):
+            digest.update(f"|{wave.numel()}|{float(wave.double().abs().sum()):.4g}".encode())
+    return digest.hexdigest()[:12]
+
+
+def listened_with(pairs: list, judge) -> dict:
+    """What the numbers of a listening depend on besides the weights: the conversions, who hears the voice, and
+    the version of this program (how it converts and measures). Two listenings are held against each other only
+    when this is the same; highs measured another way are measured again on the weights that hold them."""
+    import helix_lm
+
+    return {"pairs": pairs_id(pairs), "judge": judge.name, "version": helix_lm.__version__}
+
+
+def listening_judge(device, codec, encoder):
+    """Who hears the voice in a listening: WavLM's speaker verification
+    (:meth:`helix_lm.music.listen.Judge.speaker_verification`; :class:`helix_lm.music.listen.JudgeUnavailable`
+    when it cannot be loaded, which the caller says). With HELIX_LISTEN_JUDGE=encoder (a test, a machine with no
+    network) a copy of ``encoder`` as it is now, named with its weights: what one copy heard is never held
+    against what another heard."""
+    from helix_lm.music.listen import Judge
+
+    if os.environ.get("HELIX_LISTEN_JUDGE") != "encoder":
+        return Judge.speaker_verification(device)
+    import copy
+    import hashlib
+
+    still = copy.deepcopy(encoder).eval()
+    digest = hashlib.sha1()
+    for value in still.state_dict().values():
+        digest.update(value.detach().float().cpu().numpy().tobytes())
+    judge = Judge.from_encoder(codec, still)
+    judge.name = f"{judge.name} ({digest.hexdigest()[:8]})"
+    return judge
+
+
+def lock_of(run: Path) -> dict:
+    """What is said beside ``voice.pt``, the averaged weights whose highs are locked
+    (:func:`helix_lm.music.listen.ratchet`): their step, the highs (``records``), what those were measured with
+    (``listened``) and how the weights convert (``sampler``, ``hide_voice``, ``strength``). {} when no weights are
+    locked."""
+    return checkpoint_meta(run / "voice.pt") if (run / "voice.pt").exists() else {}
+
+
+def superseding(path: Path, step: int) -> dict:
+    """``{"supersedes": N}`` for a checkpoint about to be written at ``step`` over one that is further on (N its
+    step, or the step that one superseded). A listening may hand on older weights than the ones it replaces:
+    without this the push is refused as writing over a state further on (:func:`hub_ahead`), and a pull brings
+    the replaced file back."""
+    if not path.exists():
+        return {}
+    meta = checkpoint_meta(path)
+    before = max(int(meta.get("step", -1)), int(meta.get("supersedes", -1)))
+    return {"supersedes": before} if before > int(step) else {}
+
+
+def real_voice_said(pairs: list, sample_rate: int, judge) -> tuple[dict, str]:
+    """``(the numbers, a line)``: what the judge gives two real takes of each voice asked for
+    (:func:`helix_lm.music.listen.real_voice`), which is what a voice score is read against."""
+    from helix_lm.music.listen import real_voice
+
+    real = real_voice(pairs, sample_rate, judge)
+    apart = ", ".join(f"{group} {value:.3f}" for group, value in real.items() if group != "all")
+    return real, (f"two real takes of each voice asked for score {real['all']:.3f} by this judge"
+                  + (f" ({apart})" if apart else "") + ": a voice score is read against that")  # fmt: skip
+
+
+def groups_said(heard) -> str:
+    """The voice into each group of voices apart, for a line of the log: a mean over all hides the men's."""
+    parts = []
+    for group in sorted({row.get("group") for row in heard.rows if row.get("group")}):
+        part = heard.of(group)
+        parts.append(f"into a {group} voice {part.voice:.3f} ({len(part.rows)})")
+    return ("; the voice " + ", ".join(parts)) if parts else ""
+
+
+def story_said(root: Path) -> str:
+    """The listenings of a run in a line: how many of the averaged weights heard while training were kept, and
+    which measures fell most often among the ones that were not (what the next change to training should look
+    at). Empty when there were none."""
+    try:
+        heard = json.loads((root / "eval" / "listen.json").read_text()).get("heard") or []
+    except (OSError, ValueError):
+        return ""
+    during = [e for e in heard if e.get("what") == "the averaged weights" and e.get("kept") is not None]
+    if not during:
+        return ""
+    fell: dict[str, int] = {}
+    for entry in during:
+        for name in entry.get("fell") or []:
+            fell[name] = fell.get(name, 0) + 1
+    kept = sum(bool(entry.get("kept")) for entry in during)
+    idle = sum(not entry.get("kept") and not entry.get("fell") for entry in during)
+    parts = [f"{count} for {name}" for name, count in sorted(fell.items(), key=lambda item: -item[1])]
+    if idle:
+        parts.append(f"{idle} because nothing rose")
+    return (f"of {len(during)} listenings while training, {kept} were kept"
+            + (f"; the others were not: {', '.join(parts)}" if parts else ""))  # fmt: skip
+
+
+def note_listening(root: Path, entry: dict, lock: dict | None = None) -> None:
+    """One listening added to ``eval/listen.json``, the story of a run's listenings: for each its step and hours,
+    what was heard, whether the weights were kept and what fell; beside them the highs locked now and the step of
+    the weights that hold them. It goes to the Hub with every push. Never raises."""
+    path = root / "eval" / "listen.json"
+    try:
+        data = json.loads(path.read_text()) if path.exists() else {}
+    except (OSError, ValueError):
+        data = {}
+    try:
+        heard = [*(data.get("heard") or []), dict(entry, when=time.strftime("%Y-%m-%d %H:%M:%S"))][-500:]
+        lock = lock or {}
+        write_json(path, {"records": lock.get("records") or data.get("records") or {},
+                          "locked_step": lock.get("step", data.get("locked_step")), "heard": heard}, 1)
+    except Exception as error:
+        log(f"!! eval/listen.json not written ({type(error).__name__}: {error_text(error)[:80]})")
+
+
+def hand_on_locked(run: Path) -> bool:
+    """``best.pt`` made a second name for ``voice.pt``, the weights whose highs are locked, when those were heard
+    (the highs are said beside them). For an end of training that could not listen: what is handed on is then
+    still the weights that hold every high, not whichever scored best on the flow. True when best.pt is those
+    weights afterwards. Never raises."""
+    lock_file, best_file = run / "voice.pt", run / "best.pt"
+    meta = lock_of(run)
+    if not meta.get("records"):
+        return False
+    try:
+        if best_file.exists() and os.path.samefile(best_file, lock_file):
+            return True
+        side = {k: v for k, v in meta.items() if k != "supersedes"} | superseding(best_file, int(meta.get("step", 0)))
+        keep_as(lock_file, best_file)
+        write_json(best_file.with_suffix(".json"), side)
+        log(f"train: voice.pt (step {meta.get('step', '?')}), the weights whose highs are locked, is handed on as "
+            "best.pt")  # fmt: skip
+        return True
+    except OSError as error:
+        log(f"!! train: voice.pt could not be handed on as best.pt ({type(error).__name__}: {error_text(error)[:80]})")
+        return False
+
+
+def held_said(run: Path, heard, told: dict) -> str | None:
+    """Whether what was just heard holds the highs locked with voice.pt, in a line. None when nothing is locked, or
+    the highs were measured another way than ``told`` (other conversions, another judge, another version)."""
+    from helix_lm.music.listen import falls_said, measures, moved
+
+    lock = lock_of(run)
+    if not lock.get("records") or lock.get("listened") != told:
+        return None
+    now = measures(heard)
+    fell, _ = moved(now, lock["records"])
+    return ("every locked high is held" if not fell
+            else "under the locked highs: " + falls_said(now, lock["records"], fell))  # fmt: skip
 
 
 def pick_by_listening(args, root: Path, codec, device) -> None:
-    """The end of training: best.pt (the averaged weights that scored best on the flow) and the averaged weights
-    the stage ended with each convert singers the model was never taught into the voices of other such singers,
-    and are heard for the voice, the sound, the notes and how alive the tone is (:mod:`helix_lm.music.listen`).
-    The ended-with weights become best.pt when they take on the voice asked for clearly better and sound no
-    worse. Then the weights kept are heard with each of :data:`SAMPLERS`, and a sampler that sounds clearly better
-    (clearer, or fewer notes lost) and worse in nothing is saved with them (the converter reads it).
+    """The end of training: which averaged weights are handed on as best.pt, and how they convert.
+
+    Every candidate converts singers the model was never taught into the voices of other such singers, one draw
+    each on the same noise, and is heard for the voice (over all, and into a man's and a woman's voice apart), the
+    words, the consonants, the sound, the notes and how alive the tone is (:mod:`helix_lm.music.listen`). The
+    candidates are voice.pt (the weights whose highs are locked: the ones handed on before this stage, or the last
+    ones a listening of the stage kept), best.pt (the ones that scored best on the flow) and the ones the stage
+    ended with. Weights take the place of the locked ones only when they hold every high and raise at least one
+    (:func:`helix_lm.music.listen.ratchet`); with nothing locked yet (a first run) the first ones heard set the
+    highs. Then the weights kept are heard with each other one of :data:`SAMPLERS`, with the singer heard hidden
+    the other way, and at each other strength of :data:`STRENGTHS`: a setting is saved with them only when it is
+    better by its own rule and no high falls. What is kept is voice.pt and, by a second name, best.pt, with the
+    highs and the settings (the converter reads them).
 
     The flow score measures how well a singer is sung back in their own voice, and not whether a new voice is
-    taken on: until 2.9.4 a run whose later weights took on voices better than best.pt's handed on best.pt.
-    Never stops the stage: a pick that cannot be made is said, and best.pt stays as it is."""
+    taken on: until 2.9.4 a run whose later weights took on voices better than best.pt's handed on best.pt. From
+    2.9.4 one listening at the end chose between two sets of weights, by the voice; a run still handed on a model
+    that was better in one measure and worse in another than the one before it. Never stops the stage: a pick
+    that cannot be made is said, and the weights whose highs are locked are handed on as they are (best.pt stays
+    when nothing is locked)."""
     import torch
 
-    from helix_lm.music.conversion import converter_from_state
-    from helix_lm.music.listen import Judge, better, hear, keeps_more_of_the_song, sounds_better
+    from helix_lm.music.conversion import converter_from_state, use_settings
+    from helix_lm.music.listen import (
+        falls_said,
+        hear,
+        highs,
+        keeps_more_of_the_song,
+        measures,
+        moved,
+        ratchet,
+        said,
+        sounds_better,
+    )
 
     run = root / "runs" / args.size
-    best_file, latest_file = run / "best.pt", run / "latest.pt"
+    best_file, latest_file, lock_file = run / "best.pt", run / "latest.pt", run / "voice.pt"
     try:
-        if not best_file.exists():
+        if not best_file.exists() and not lock_file.exists():
             return
         # every held-out singer into every other (2.9.6); one round of them when under an hour is left
         pairs = listening_pairs(root, args.sample_rate, most_pairs=30 if session().left_hours() > 1.0 else 6)
         if not pairs:
             log("train: no pick by listening (fewer than two held-out singers with two clips each)")
+            hand_on_locked(run)
             return
-        judge = None if os.environ.get("HELIX_LISTEN_JUDGE") == "encoder" else Judge.speaker_verification(device)
+        judge = told = None
 
-        def listen(name: str, path: Path, sampler: dict | None = None, hide: bool = True):
-            """(what was heard, the state) of the averaged weights in ``path``, or (None, None); ``hide`` False
-            converts without hiding the singer heard."""
-            nonlocal judge
-            # on the CPU: latest.pt holds the optimizer's moments too, and the card still holds the training's
-            # model, optimizer and averaged copies; the converter moves only the averaged weights to the card
-            state = load_checkpoint(path, torch.device("cpu"), name)
+        def listen(name: str, source, settings: dict, how: str = ""):
+            """``(what was heard, the averaged weights)`` of ``source`` (a checkpoint's file, or averaged weights
+            already read) converting the way ``settings`` say; (None, None) when there are no averaged weights."""
+            nonlocal judge, told
+            # a file is read on the CPU: latest.pt holds the optimizer's moments too, and the card still holds the
+            # training's model, optimizer and averaged copies; the converter moves only the averaged weights there
+            state = source if isinstance(source, dict) else load_checkpoint(source, torch.device("cpu"), name)
             if state is None or not (state.get("ema_model") or state.get("averaged")):
-                log(f"train: no pick by listening ({name} holds no averaged weights)")
+                log(f"train: {name} is not listened to (it holds no averaged weights)")
                 return None, None
-            converter = converter_from_state(state, codec, device)
+            # every setting is given: never the ones an earlier pick saved with the weights
+            converter = use_settings(converter_from_state(state, codec, device), **settings)
             converter.candidates = 1  # one draw each, on the same noise for every candidate (hear seeds it)
-            # the default sampler unless one is asked for: never the one an earlier pick saved with the weights
-            from helix_lm.music.inputs import band_temperature
-
-            asked = sampler or SAMPLERS[0]
-            converter.temperature = band_temperature(codec, asked["temperature"], asked["top"])
-            converter.finish_at = asked["finish_at"]
-            converter.hide_voice = hide
-            if judge is None:  # one encoder for every candidate: the first one's
-                judge = Judge.from_encoder(codec, converter.speaker_encoder)
+            if judge is None:
+                # WavLM hears the voice, or nothing is picked (JudgeUnavailable is said below). Until 2.9.7 the
+                # model's own speaker encoder stood in without a word: the second B300 run's pick was made by it.
+                # HELIX_LISTEN_JUDGE=encoder asks for that encoder by name: the first candidate's, for all of them
+                judge = listening_judge(device, codec, converter.speaker_encoder)
+                told = listened_with(pairs, judge)
+                if os.environ.get("HELIX_LISTEN_JUDGE") == "encoder":
+                    log(f"train: HELIX_LISTEN_JUDGE=encoder: the voice is heard by {judge.name}, not by WavLM")
             heard = hear(converter, pairs, args.sample_rate, judge)
             converter = None
             if device.type == "cuda":
                 torch.cuda.empty_cache()
-            how = "" if sampler is None else (f" (temperature {sampler['temperature']:g}, top {sampler['top']:g}, "
-                                              f"finish {sampler['finish_at']:g}"
-                                              + ("" if hide else ", the singer heard not hidden") + ")")  # fmt: skip
             log(f"train: listened to {name}{how} (step {state.get('step', '?')}) on {len(pairs)} conversions between "
-                f"held-out singers: {heard.said()}")  # fmt: skip
-            return heard, state
+                f"held-out singers: {heard.said()}{groups_said(heard)}")  # fmt: skip
+            reader = state.get("ema_reader") or state.get("reader")
+            return heard, {
+                "model": state.get("ema_model") or state["model"],
+                "speaker": state.get("ema_speaker") or state["speaker"],
+                **({"reader": reader} if reader else {}),
+                "averaged": True, "step": int(state.get("step", 0)), "config": state["config"],
+                "hours": float(state.get("hours", 0.0)), "picked": "listening",
+                **({"units_id": state["units_id"]} if state.get("units_id") else {}),
+                **({"release": state["release"]} if state.get("release") else {}), "recipe": 4,
+            }  # fmt: skip
 
-        verdict: dict = {}
-        now, state = listen("best.pt", best_file)
+        def whole(heard) -> dict:
+            return {k: v for k, v in vars(heard).items() if k != "rows"} | {"margin": heard.margin}
+
+        def noted(name: str, heard, **what) -> None:
+            """One listening of the pick, written to eval/listen.json and kept for eval/pick.json."""
+            entry = {"what": name, "heard": measures(heard), **what}
+            verdict["listenings"].append(entry)
+            note_listening(root, {"hours": float(checkpoint_meta(latest_file).get("hours", 0.0)), **entry},
+                           {"records": records, "step": holder["step"] if holder else None})  # fmt: skip
+
+        verdict: dict = {"listenings": []}
+        settings = {**PLAIN_SETTINGS, "sampler": dict(PLAIN_SETTINGS["sampler"])}
+        records: dict = {}
+        now = holder = None  # what the weights kept were heard as, and the weights
+        heard_steps: set = set()
+        lock = lock_of(run)
+        if lock:  # the weights whose highs are locked, heard here and now: the others are held against them
+            settings.update({k: lock[k] for k in ("sampler", "hide_voice", "strength") if lock.get(k) is not None})
+            now, holder = listen("voice.pt", lock_file, settings)
+            if now is not None:
+                heard_steps.add(holder["step"])
+                records = measures(now)
+                if lock.get("records") and lock.get("listened") == told:
+                    fell, _ = moved(records, lock["records"])
+                    if fell:  # the same weights, conversions, judge and version, and another number: said
+                        log("!! train: voice.pt scores under the highs locked with it ("
+                            + falls_said(records, lock["records"], fell) + "), on the same conversions: the highs "
+                            "are what it scores here")  # fmt: skip
+                        verdict["rebased"] = fell
+                    else:
+                        records = dict(lock["records"])
+                elif lock.get("records"):
+                    log("train: the highs locked with voice.pt were measured another way (other conversions, another "
+                        "judge or another version of this program): they are what it scores here")  # fmt: skip
+                noted("voice.pt", now, step=holder["step"], kept=True)
+                verdict.update(kept="locked", locked=whole(now))
+        for key, name, path in (("best", "best.pt", best_file), ("last", "the last averaged weights", latest_file)):
+            if not path.exists() or int(checkpoint_meta(path).get("step", 0)) in heard_steps:
+                continue
+            heard, weights = listen(name, path, settings)
+            if heard is None:
+                continue
+            heard_steps.add(weights["step"])
+            verdict[key] = whole(heard)
+            if not records:  # nothing was locked: a first run. The first weights heard set the highs
+                records, now, holder = measures(heard), heard, weights
+                noted(name, heard, step=weights["step"], kept=True)
+                verdict["kept"] = key
+                continue
+            kept, after, fell, rose = ratchet(heard, records)
+            noted(name, heard, step=weights["step"], kept=kept, fell=fell, rose=rose)
+            if kept:
+                log(f"train: {name} (step {weights['step']}) holds every high and raises {', '.join(rose)}: these "
+                    f"are the weights handed on, not the ones of step {holder['step']}")  # fmt: skip
+                records, now, holder = after, heard, weights
+                verdict["kept"] = key
+            else:
+                why = falls_said(measures(heard), records, fell) if fell else "nothing rose over its high"
+                log(f"train: {name} (step {weights['step']}) is not kept ({why}); the weights of step "
+                    f"{holder['step']} stay")  # fmt: skip
+            weights = None
         if now is None:
+            log("train: no pick by listening (no averaged weights could be heard); best.pt stays")
             return
-        saved_sampler, saved_hide = state.get("sampler"), state.get("hide_voice")
-        state = None  # the weights are not held on the card from here
-        verdict["best"] = vars(now) | {"margin": now.margin}
-        verdict["kept"] = "best"
-        if latest_file.exists() and checkpoint_meta(best_file).get("step", 0) < checkpoint_meta(latest_file).get(
-            "step", 0
-        ):
-            last, ended = listen("the last averaged weights", latest_file)
-            if last is not None:
-                verdict["last"] = vars(last) | {"margin": last.margin}
-                if better(last, now):
-                    save_checkpoint({
-                        "model": ended["ema_model"], "speaker": ended["ema_speaker"],
-                        **({"reader": ended["ema_reader"]} if ended.get("ema_reader") else {}),
-                        "averaged": True, "step": ended["step"], "config": ended["config"],
-                        "hours": ended.get("hours", 0.0), "picked": "listening",
-                        **({"units_id": ended["units_id"]} if ended.get("units_id") else {}), "recipe": 4,
-                    }, best_file, backup=False)  # fmt: skip
-                    saved_sampler = saved_hide = None
-                    verdict["kept"] = "last"
-                    log(f"train: the last averaged weights take on the voice asked for better (margin "
-                        f"{last.margin:+.3f} against {now.margin:+.3f}) and sound no worse: they are best.pt "
-                        "now")  # fmt: skip
-                    now = last
-                else:
-                    log("train: best.pt stays (the last averaged weights do not take on the voice asked for "
-                        "clearly better, or sound worse)")  # fmt: skip
-            ended = last = None
-        # the sampler for the weights kept: the first of SAMPLERS is what the converter does without one
-        kept_sampler = dict(SAMPLERS[0])
-        for sampler in SAMPLERS[1:]:
-            heard, _ = listen("best.pt", best_file, sampler)
-            if heard is not None and sounds_better(heard, now):
-                kept_sampler, now = dict(sampler), heard
-        verdict["sampler"] = kept_sampler
-        # the singer heard hidden or not (2.9.6), on the sampler kept. Hiding takes on the new voice better and,
-        # pushed too far, blurs fast consonants and the words with them: it stays unless the words or the
-        # consonants come through clearly better without it and nothing else is worse, on every held-out pair
-        plain, _ = listen("best.pt", best_file, kept_sampler, hide=False)
-        hide = not (plain is not None and keeps_more_of_the_song(plain, now))
-        if plain is not None:
-            verdict["not_hidden"] = vars(plain) | {"margin": plain.margin}
-        verdict["hide_voice"] = hide
-        if not hide:
-            log(f"train: without hiding the singer heard, best.pt keeps more of the words ({plain.words:.3f} against "
-                f"{now.words:.3f}) or of the consonants ({plain.onsets:.2f} against {now.onsets:.2f}) and is worse in "
-                "nothing: it converts that way")  # fmt: skip
-        changes = {}
-        if kept_sampler != SAMPLERS[0] or saved_sampler not in (None, kept_sampler):
-            changes["sampler"] = kept_sampler
-        if not hide or saved_hide is not None:
-            changes["hide_voice"] = hide
-        if changes:
-            state = load_checkpoint(best_file, torch.device("cpu"), "best.pt")
-            if state is not None:
-                save_checkpoint({**state, **changes}, best_file, backup=False)
-                log(f"train: best.pt sings with temperature {kept_sampler['temperature']:g} ({kept_sampler['top']:g} "
-                    f"in the top band), finishes the flow at {kept_sampler['finish_at']:g} and "
-                    + ("hides" if hide else "does not hide") + " the singer heard (saved with it: the converter "
-                    "reads it)")  # fmt: skip
-            state = None
-        write_json(root / "eval" / "pick.json", verdict)
+
+        def try_setting(change: dict, how: str, rule) -> None:
+            """The weights kept heard with ``change``: saved with them when ``rule`` (given what was heard, what
+            the weights were heard as before, and the measures that rose) says it is better and no high falls."""
+            nonlocal now, records
+            heard, _ = listen("the weights kept", holder, {**settings, **change}, f" ({how})")
+            if heard is None:
+                return
+            fell, rose = moved(measures(heard), records)
+            good = bool(rule(heard, now, rose))
+            taken = good and not fell
+            noted(f"the weights kept, {how}", heard, kept=taken, fell=fell, rose=rose)
+            if change.get("hide_voice") is False:
+                verdict["not_hidden"] = whole(heard)
+            if taken:
+                settings.update(change)
+                now, records = heard, highs(records, measures(heard))
+                log(f"train: {how} is better and no high falls: the weights kept convert that way")
+            elif good:
+                log(f"train: {how} is better by its own rule and is not taken: "
+                    + falls_said(measures(heard), records, fell))  # fmt: skip
+
+        # the sampler for the weights kept: one that sounds clearly better (clearer, or fewer notes lost) and is
+        # worse in nothing (2.9.4)
+        for sampler in SAMPLERS:
+            if sampler != settings["sampler"]:
+                how = (f"temperature {sampler['temperature']:g}, top {sampler['top']:g}, finish "
+                       f"{sampler['finish_at']:g}")  # fmt: skip
+                try_setting({"sampler": dict(sampler)}, how, lambda heard, before, rose: sounds_better(heard, before))
+        # the singer heard hidden or not (2.9.6). Hiding takes on the new voice better and, pushed too far, blurs
+        # fast consonants and the words with them: it is left out only when the words or the consonants come
+        # through clearly better without it, and put back only when the voice comes through better with it
+        if settings["hide_voice"]:
+            try_setting({"hide_voice": False}, "the singer heard not hidden",
+                        lambda heard, before, rose: keeps_more_of_the_song(heard, before))  # fmt: skip
+        else:
+            try_setting({"hide_voice": True}, "the singer heard hidden",
+                        lambda heard, before, rose: "voice" in rose or "margin" in rose)  # fmt: skip
+        # how hard the new voice is pressed on (2.9.7): on two conversions strength 2 was heard as the voice asked
+        # for a little better (0.76 against 0.74). A strength is kept only when the voice rises and no high falls
+        for strength in (1.0, *STRENGTHS):
+            if strength != settings["strength"]:
+                try_setting({"strength": strength}, f"strength {strength:g}",
+                            lambda heard, before, rose: "voice" in rose or "margin" in rose)  # fmt: skip
+        # what is kept: voice.pt and, by a second name, best.pt, with the highs and how the weights convert
+        save_checkpoint({**holder, **settings, "records": records, "heard": measures(now), "listened": told,
+                         **superseding(lock_file, holder["step"])}, lock_file, backup=False)  # fmt: skip
+        side = {k: v for k, v in checkpoint_meta(lock_file).items() if k != "supersedes"}
+        side.update(superseding(best_file, holder["step"]))
+        keep_as(lock_file, best_file)
+        write_json(best_file.with_suffix(".json"), side)
+        sampler = settings["sampler"]
+        log(f"train: best.pt is step {holder['step']}: "
+            + ", ".join(said(name, value) for name, value in measures(now).items())
+            + f". It sings with temperature {sampler['temperature']:g} ({sampler['top']:g} in the top band), "
+            f"finishes the flow at {sampler['finish_at']:g}, "
+            + ("hides" if settings["hide_voice"] else "does not hide")
+            + f" the singer heard and presses the voice at strength {settings['strength']:g} (saved with it: the "
+            "converter reads it). These are the highs the next weights must hold")  # fmt: skip
+        story = story_said(root)
+        if story:
+            log(f"train: {story}")
+        verdict.update(judge=judge.name, pairs=len(pairs), step=holder["step"], records=records, **settings)
+        write_json(root / "eval" / "pick.json", verdict, indent=1)
     except Exception as error:
         if getattr(args, "every_lesson", False):  # the rehearsal shows it
             raise
-        log(f"!! train: the pick by listening failed ({type(error).__name__}: {error_text(error)[:120]}); "
-            "best.pt stays")  # fmt: skip
+        log(f"!! train: the pick by listening failed ({type(error).__name__}: {error_text(error)[:120]})")
+        if not hand_on_locked(run):
+            log("train: best.pt stays as it is (no weights with locked highs to hand on)")
 
 
 class _TeacherConverter:
@@ -6419,13 +6907,28 @@ def head_to_head(args, root: Path, device, most_pairs: int = 30) -> dict:
         log("[head-to-head] not run: no model to compare")
         return {}
     converter.candidates = 1  # one draw each, as the published converter makes
-    judge = None if os.environ.get("HELIX_LISTEN_JUDGE") == "encoder" else Judge.speaker_verification(device)
-    if judge is None:
+    # WavLM hears both, or nothing is compared (JudgeUnavailable is the caller's to say); the model's own encoder
+    # only when asked for by name. Until 2.9.7 it stood in without a word, on another scale (0.36 for 0.74)
+    if os.environ.get("HELIX_LISTEN_JUDGE") == "encoder":
         judge = Judge.from_encoder(converter.codec, converter.speaker_encoder)
+        log(f"[head-to-head] HELIX_LISTEN_JUDGE=encoder: the voice is heard by {judge.name}, not by WavLM")
+    else:
+        judge = Judge.speaker_verification(device)
     codec = converter.codec
     made = {name: ([], []) for name, *_ in suites}
     ours = {name: hear(converter, pairs, args.sample_rate, judge, keep=made[name][0]) for name, _, _, pairs in suites}
     converter = None
+    # what the judge gives two real takes of each voice asked for: both converters' voice scores are read
+    # against it (2.9.7; the owner's bar is 0.90, and nothing said how near that two takes of one singer come)
+    real = {}
+    for name, _, _, pairs in suites:
+        real[name], line = real_voice_said(pairs, args.sample_rate, judge)
+        log(f"[head-to-head] {name}: {line}")
+    # the same conversions the end of training locked, by the same judge: the highs hold here too, or it is said
+    if suites[0][0] == "held-out singers":
+        held = held_said(root / "runs" / args.size, ours["held-out singers"], listened_with(suites[0][3], judge))
+        if held:
+            log(("!! " if held.startswith("under") else "") + f"[head-to-head] {held}")
     if device.type == "cuda":
         torch.cuda.empty_cache()
     teacher = _TeacherConverter(new_teacher(device), codec)
@@ -6436,12 +6939,12 @@ def head_to_head(args, root: Path, device, most_pairs: int = 30) -> dict:
     results = {}
     for name, file, folder, pairs in suites:
         results[name] = heard_side_by_side(args, root, name, file, folder, pairs, ours[name], theirs[name],
-                                           *made[name], judge.name)  # fmt: skip
+                                           *made[name], judge.name, real[name])  # fmt: skip
     return results
 
 
 def heard_side_by_side(args, root: Path, name: str, file: str, folder: str, pairs: list, ours, theirs, ours_made: list,
-                       theirs_made: list, judge: str) -> dict:  # fmt: skip
+                       theirs_made: list, judge: str, real_takes: dict | None = None) -> dict:  # fmt: skip
     """One set of singers of :func:`head_to_head`: the numbers to ``eval/<file>.json``, the blind listen to
     ``eval/<folder>``, and both said."""
     import random
@@ -6459,7 +6962,7 @@ def heard_side_by_side(args, root: Path, name: str, file: str, folder: str, pair
         return means(heard) | {group: means(part) for group, part in parts.items() if part.rows}
 
     result = {"singers": name, "judge": judge, "pairs": [p.name for p in pairs], "tristream": summed(ours),
-              "soulx_singer_svc": summed(theirs),
+              "soulx_singer_svc": summed(theirs), "real_takes": real_takes or {},
               "rows": {"tristream": ours.rows, "soulx_singer_svc": theirs.rows}}  # fmt: skip
     write_json(root / "eval" / f"{file}.json", result, indent=1)
     blind = root / "eval" / folder
@@ -6735,7 +7238,7 @@ def stage_eval(args) -> None:
         try:
             head_to_head(args, root, device)
         except Exception as error:
-            log(f"[head-to-head] not run to its end ({type(error).__name__}: {error_text(error)[:160]})")
+            log(f"!! [head-to-head] not run to its end ({type(error).__name__}: {error_text(error)[:200]})")
         if device.type == "cuda":
             with contextlib.suppress(Exception):
                 torch.cuda.empty_cache()
@@ -7018,7 +7521,11 @@ def main(argv: list[str] | None = None) -> int:
     ):
         parser.add_argument(flag, type=kind, default=default, help=text)
     parser.add_argument("--no-pick", action="store_true",
-                        help="train: keep best.pt by the flow score alone, without listening to the last weights")
+                        help="train: keep best.pt by the flow score alone, without listening at the end of the stage")
+    parser.add_argument("--listen-hours", type=float, default=2.0,
+                        help="train: hours between listenings of the averaged weights, which are kept as voice.pt "
+                             "only when every score locked so far is held and one rises (0: no listening while "
+                             "training; the start and the end of the stage still listen)")
     parser.add_argument("--from-best", action="store_true",
                         help="train: go on from best.pt (the weights that scored best) with fresh optimizer "
                              "moments and the patience from zero, leaving the steps after it behind; once per run, "
@@ -7195,7 +7702,8 @@ def main(argv: list[str] | None = None) -> int:
         args.train_hours += args.teacher_hours
         args.teacher_hours = 0.0
     spent = teacher_state(root)  # a teacher stage that ended with hours to spare gave them to the singing model
-    if teacher_on(args) and done(root, "teacher") and spent.get("exhausted"):
+    # (not one that is to plan again for a new release: it gives what it has left when it ends)
+    if teacher_on(args) and done(root, "teacher") and spent.get("exhausted") and complete(root, "teacher", args):
         give_spare_hours(args, args.teacher_hours - float(spent.get("hours", 0.0)))
     cap = root / "markers" / "emilia-hours"  # the check cut the speech to fit this machine's disk
     if cap.exists() and done(root, "check"):

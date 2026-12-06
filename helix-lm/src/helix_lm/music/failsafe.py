@@ -90,7 +90,11 @@ def pitch_errors(
     54 cents by itself. On 24 real VocalSet takes sent through the vocoder and back (what a perfect model would
     produce), the plain RMSE was over the 60-cent gate on 12, with a median error of 2 to 7 cents on every one
     of them; counted apart, the fine error was 5 to 22 cents and the slips 0 to 3 % of the frames."""
-    est = estimate_f0(wave[None], sample_rate, frame_rate=frame_rate)[0]
+    return pitch_apart(estimate_f0(wave[None], sample_rate, frame_rate=frame_rate)[0], f0_hz, gross_cents)
+
+
+def pitch_apart(est: torch.Tensor, f0_hz: torch.Tensor, gross_cents: float = 300.0) -> dict:
+    """:func:`pitch_errors` of a pitch track already read (``est``, at the frame rate of ``f0_hz``)."""
     n = min(est.numel(), f0_hz.numel())
     est, ref = est[:n], f0_hz[:n]
     both = (est > 0) & (ref > 0)

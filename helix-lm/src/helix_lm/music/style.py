@@ -6,7 +6,9 @@ Every control here changes what the model is given or how its sound is drawn; no
 result afterwards. The defaults are what the converter does unasked.
 
 * ``strength``: how hard the new voice is pressed on (the scale of classifier-free guidance on the voice): 0 the
-  least, 1 as the model was set up, 2 the most. More is nearer the new voice and, past a point, harsher;
+  least, 1 as the model was set up, 2 the most. More is nearer the new voice and, past a point, harsher. Weights
+  whose end of training heard them best above 1 are set up at that strength (2.9.7); a strength asked for here
+  multiplies it, and the two together never pass 2;
 * ``depth``: the voice made bigger and deeper (up to 1) or smaller and brighter (down to -1). The voice sample is
   heard at the speed that moves its formants, within the +-20% that training moved voices by;
 * ``breath``: how much of the new voice's own breath and roughness replaces the singer's (0 keeps the singer's);
@@ -79,7 +81,11 @@ class VoiceStyle:
                                        "finish_at": float(converter.finish_at),
                                        "texture": float(converter.texture)}  # fmt: skip
         converter.strength = float(self.strength)
-        converter.guidance = 1.0 + (plain["guidance"] - 1.0) * float(self.strength)
+        # on the strength the weights convert at unasked (2.9.7: the end of training may save one above 1 with
+        # them), and the two together 2 at most. ``plain`` holds the guidance at that strength
+        base = float(getattr(converter, "base_strength", 1.0))
+        unit = 1.0 + (plain["guidance"] - 1.0) / base
+        converter.guidance = 1.0 + (unit - 1.0) * min(2.0, base * float(self.strength))
         lean = (float(self.liveliness) - 0.5) * 2.0 * LIVELY_SPAN
         temperature = plain["temperature"]
         converter.temperature = (min(1.0, max(0.3, temperature + lean)) if isinstance(temperature, (int, float))

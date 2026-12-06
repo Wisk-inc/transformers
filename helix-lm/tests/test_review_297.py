@@ -202,6 +202,25 @@ def test_without_the_judge_nothing_is_picked_and_nothing_is_compared_and_both_sa
         molab.judge_test(cpu)  # the check stage finds it before anything is spent
 
 
+def test_the_pick_says_who_heard_the_voices(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+
+    import helix_lm.scripts.tristream_molab as molab
+
+    monkeypatch.setenv("HELIX_SESSION_HOURS", "0")
+    monkeypatch.setenv("HELIX_LISTEN_JUDGE", "encoder")  # asked for by name: said, and written with the verdict
+    said = []
+    monkeypatch.setattr(molab, "log", lambda *parts: said.append(" ".join(map(str, parts))))
+    root = _run_with_a_model(tmp_path)
+    cpu = torch.device("cpu")
+    molab.pick_by_listening(SimpleNamespace(size="ts-tiny", sample_rate=SR), root, molab.load_codec(root, cpu), cpu)
+    assert any("HELIX_LISTEN_JUDGE=encoder: the voice is heard by the model's speaker encoder" in line
+               for line in said), said  # fmt: skip
+    # (named with its weights: what one copy of the encoder heard is never held against another's)
+    assert json.loads((root / "eval" / "pick.json").read_text())["judge"].startswith("the model's speaker encoder (")
+
+
 class _Scripted:
     """A judge that hears each try's voice as the next number of a list."""
 
@@ -334,6 +353,75 @@ def _heard(voice=0.74, male=None, female=None, words=0.87, onsets=0.93, clarity=
     return heard_from([{**row, "group": "male", "voice": male}, {**row, "group": "female", "voice": female}])
 
 
+def test_weights_are_kept_only_when_no_score_falls_and_one_rises():
+    """The owner, 6 December 2026: "one score keeps going up while one goes down, it's like rolling a dice. I want
+    each high score to stay locked and continue to grow". best.pt was kept by the flow score, which says nothing
+    of these, and the end of training chose between two sets of weights by the voice alone."""
+    from helix_lm.music.listen import falls_said, measures, ratchet
+
+    kept, records, fell, rose = ratchet(_heard(), None)
+    assert kept and not fell and records == measures(_heard())  # the first listening sets the highs
+    # the voice up and the sound down: not kept, and what fell is named with the high it fell from
+    worse = _heard(voice=0.80, clarity=17.0)
+    kept, after, fell, rose = ratchet(worse, records)
+    assert not kept and after == records and fell == ["clarity_db"] and "voice" in rose
+    assert falls_said(measures(worse), records, fell) == "clarity 17.0 dB (its high 17.9 dB)"
+    # the men's voices down under a mean that rose: not kept either
+    kept, _, fell, _ = ratchet(_heard(male=0.70, female=0.84), records)
+    assert not kept and fell == ["voice:male"]
+    # nothing down and nothing up: the weights locked stay
+    kept, _, fell, rose = ratchet(_heard(voice=0.745, clarity=18.1), records)
+    assert not kept and not fell and not rose
+    # everything held and the voice up: kept, and each high is the best of the two
+    kept, after, fell, rose = ratchet(_heard(voice=0.78, clarity=17.6), records)
+    assert kept and not fell and {"voice", "margin", "voice:male", "voice:female"} == set(rose)
+    assert after["voice"] == pytest.approx(0.78) and after["clarity_db"] == pytest.approx(17.9)
+    # a measure cannot slide down a little at a time: the next weights are held to the high, not to the last kept
+    kept, _, fell, _ = ratchet(_heard(voice=0.80, clarity=17.3), after)
+    assert not kept and fell == ["clarity_db"]
+
+
+def test_what_is_locked_never_goes_down_whatever_the_weights_do():
+    import random
+
+    from helix_lm.music.listen import GROUP_LOCK, LOCKS, measures, ratchet
+
+    draw = random.Random(7)
+    records, kept_count = None, 0
+    for _ in range(400):  # weights that wander: every measure up or down by a little, as from one save to the next
+        heard = _heard(male=0.70 + draw.uniform(-0.08, 0.12), female=0.80 + draw.uniform(-0.08, 0.1),
+                       words=0.87 + draw.uniform(-0.03, 0.03), onsets=0.93 + draw.uniform(-0.08, 0.06),
+                       clarity=17.9 + draw.uniform(-1.5, 1.5), lost=0.039 + draw.uniform(-0.02, 0.02),
+                       tone=0.2 + draw.uniform(-0.1, 0.1))  # fmt: skip
+        kept, after, _, _ = ratchet(heard, records)
+        if kept:
+            kept_count += 1
+            now = measures(heard)
+            for name, high in (records or {}).items():  # what is handed on holds every high from before
+                way, least = GROUP_LOCK if name.startswith("voice:") else LOCKS[name]
+                assert way * (now[name] - high) >= -least - 1e-9, (name, now[name], high)
+                assert way * (after[name] - high) >= -1e-12  # and no high is ever lowered
+            records = after
+        else:
+            assert after == records
+    assert kept_count >= 3  # and it still grows: some weights did hold everything and raise something
+
+
+def test_a_high_that_cannot_be_shown_to_hold_is_not_held_and_onsets_count_up_to_all_of_them():
+    import math
+
+    from helix_lm.music.listen import measures, ratchet
+
+    records = measures(_heard())
+    unread = _heard(voice=0.80, words=math.nan)  # the words could not be measured this time
+    kept, _, fell, _ = ratchet(unread, records)
+    assert not kept and fell == ["words"]
+    # more than all of the take's onsets is not more of them kept: a high above 1 would never be held again
+    assert measures(_heard(onsets=1.4))["onsets"] == 1.0
+    kept, _, fell, _ = ratchet(_heard(voice=0.80, onsets=1.0), measures(_heard(onsets=1.4)))
+    assert kept and not fell
+
+
 def _weights(root, name, step, mark, **more):
     """Averaged weights in ``runs/ts-tiny/<name>`` whose first number is ``mark`` (so a test can tell them apart);
     ``latest.pt`` holds them as a run's last averaged weights."""
@@ -382,6 +470,175 @@ def _pick(root):
 
 def _mark_of(path):
     return int(round(float(next(iter(torch.load(path, map_location="cpu")["model"].values())).view(-1)[0])))
+
+
+def test_the_end_of_training_hands_on_the_locked_weights_unless_others_hold_every_high_and_raise_one(
+    tmp_path, monkeypatch
+):
+    import json
+
+    import helix_lm.scripts.tristream_molab as molab
+
+    monkeypatch.setenv("HELIX_SESSION_HOURS", "0")
+    monkeypatch.setenv("HELIX_LISTEN_JUDGE", "encoder")
+    said = []
+    monkeypatch.setattr(molab, "log", lambda *parts: said.append(" ".join(map(str, parts))))
+    root = _run_with_a_model(tmp_path)
+    run = root / "runs" / "ts-tiny"
+    _weights(root, "voice.pt", 40, mark=1)   # the weights handed on before
+    _weights(root, "best.pt", 60, mark=2)    # the flow's best: a better voice, a worse sound
+    _weights(root, "latest.pt", 70, mark=3)  # the last ones: a better voice again, and words lost
+    heard_as = []
+    plain = (None, None, None)
+    _scripted_hear(monkeypatch, {(1, *plain): _heard(), (2, *plain): _heard(voice=0.80, clarity=16.9),
+                                 (3, *plain): _heard(voice=0.82, words=0.84)}, heard_as)  # fmt: skip
+    _pick(root)
+    text = "\n".join(said)
+    assert [key[0] for key in heard_as[:3]] == [1, 2, 3], text  # the locked ones first, the others against them
+    assert "best.pt (step 60) is not kept (clarity 16.9 dB (its high 17.9 dB))" in text, text
+    assert "the last averaged weights (step 70) is not kept (words 0.840 (its high 0.870))" in text, text
+    # what is handed on is the weights that hold every high: best.pt is them, by a second name for the file
+    assert _mark_of(run / "best.pt") == 1 and (run / "best.pt").samefile(run / "voice.pt")
+    side = json.loads((run / "best.json").read_text())
+    assert side["step"] == 40 and side["records"]["voice"] == pytest.approx(0.74)
+    # older than the best.pt they replace: said beside them, or the push is refused and a pull brings 60 back
+    assert side["supersedes"] == 60 and "supersedes" not in json.loads((run / "voice.json").read_text())
+    verdict = json.loads((root / "eval" / "pick.json").read_text())
+    assert verdict["kept"] == "locked" and verdict["step"] == 40
+    assert [e["kept"] for e in verdict["listenings"][:3]] == [True, False, False]
+    assert verdict["listenings"][1]["fell"] == ["clarity_db"] and "voice" in verdict["listenings"][1]["rose"]
+    # the story of the listenings goes to the Hub with the scores
+    story = json.loads((root / "eval" / "listen.json").read_text())
+    assert story["locked_step"] == 40 and story["records"]["voice"] == pytest.approx(0.74)
+    assert [e["what"] for e in story["heard"][:3]] == ["voice.pt", "best.pt", "the last averaged weights"]
+
+    # weights that hold everything and raise the voice take their place, and the highs go up with them
+    _weights(root, "latest.pt", 90, mark=4)
+    heard_as.clear()
+    said.clear()
+    _scripted_hear(monkeypatch, {(1, *plain): _heard(), (4, *plain): _heard(voice=0.79, clarity=17.7)}, heard_as)
+    _pick(root)
+    text = "\n".join(said)
+    assert "the last averaged weights (step 90) holds every high and raises" in text, text
+    assert _mark_of(run / "best.pt") == 4 and (run / "best.pt").samefile(run / "voice.pt")
+    side = json.loads((run / "voice.json").read_text())
+    assert side["step"] == 90 and side["records"]["voice"] == pytest.approx(0.79)
+    assert side["records"]["clarity_db"] == pytest.approx(17.9)  # each high is the best over everything kept
+    assert "supersedes" not in json.loads((run / "best.json").read_text())
+
+
+def test_older_weights_handed_on_are_not_refused_by_the_push_nor_brought_back_by_a_pull(tmp_path):
+    """The push is refused when the Hub holds a checkpoint further on than this machine's (hub_ahead), and a pull
+    brings a checkpoint with more steps back: both would undo a pick of older weights."""
+    import json
+    from types import SimpleNamespace
+
+    import helix_lm.scripts.tristream_molab as molab
+
+    root = tmp_path / "run"
+    run = root / "runs" / "ts-tiny"
+    run.mkdir(parents=True)
+    tiny = {"model": {"w": torch.zeros(2)}, "speaker": {}, "config": {}, "averaged": True}
+    molab.save_checkpoint({**tiny, "step": 60}, run / "best.pt", backup=False)
+    assert molab.superseding(run / "best.pt", 70) == {}  # going on: nothing to say
+    assert molab.superseding(run / "best.pt", 40) == {"supersedes": 60}
+    molab.save_checkpoint({**tiny, "step": 40, **molab.superseding(run / "best.pt", 40)}, run / "best.pt",
+                          backup=False)  # fmt: skip
+    assert molab.superseding(run / "best.pt", 40) == {"supersedes": 60}  # written again at its step: still said
+    hub = tmp_path / "hub" / "checkpoints" / "runs" / "ts-tiny"
+    hub.mkdir(parents=True)
+    (hub / "best.json").write_text(json.dumps({"step": 60, "hours": 0.06}))
+
+    class Api:
+        def get_paths_info(self, repo, names):
+            return [SimpleNamespace(path=name) for name in names if (tmp_path / "hub" / name).exists()]
+
+        def hf_hub_download(self, repo, name, local_dir=None):
+            return str(tmp_path / "hub" / name)
+
+    files = [(run / "best.pt", "checkpoints/runs/ts-tiny/best.pt"),
+             (run / "best.json", "checkpoints/runs/ts-tiny/best.json")]  # fmt: skip
+    assert molab.hub_ahead(Api(), "owner/repo", root, files) is None
+    (run / "best.json").write_text(json.dumps({"step": 40, "hours": 0.04}))  # without it: refused
+    assert "step 60 on the Hub" in molab.hub_ahead(Api(), "owner/repo", root, files)
+    # and the locked weights travel with the others
+    names = [remote for _, remote in molab.checkpoint_files(root, "ts-tiny")]
+    assert names[-2:] == ["checkpoints/runs/ts-tiny/best.pt", "checkpoints/runs/ts-tiny/voice.pt"]
+
+
+def test_a_setting_is_saved_with_the_weights_only_when_it_is_better_and_no_high_falls(tmp_path, monkeypatch):
+    import json
+
+    import helix_lm.scripts.tristream_molab as molab
+    from helix_lm.music.conversion import converter_from_state
+    from helix_lm.music.style import VoiceStyle
+
+    monkeypatch.setenv("HELIX_SESSION_HOURS", "0")
+    monkeypatch.setenv("HELIX_LISTEN_JUDGE", "encoder")
+    said = []
+    monkeypatch.setattr(molab, "log", lambda *parts: said.append(" ".join(map(str, parts))))
+    root = _run_with_a_model(tmp_path)
+    run = root / "runs" / "ts-tiny"
+    state = torch.load(run / "best.pt", map_location="cpu")
+    state["config"]["guide_prompt"] = True  # a model taught for guidance: the strength scales it
+    molab.save_checkpoint(state, run / "best.pt", backup=False)
+    _weights(root, "best.pt", 50, mark=1)
+    heard_as = []
+    base = _heard()
+    _scripted_hear(monkeypatch, {
+        (1, 1.0, True, 0.7): base,
+        (1, 1.0, True, 1.0): base,                                    # the other samplers: no better
+        (1, 1.0, False, None): _heard(words=0.90, male=0.71, female=0.77),  # more words; the men's voices lost
+        (1, 1.5, True, None): _heard(voice=0.78, onsets=0.85),        # a better voice, and consonants lost
+        (1, 2.0, True, None): _heard(voice=0.77, clarity=18.0),       # a better voice, nothing lost
+    }, heard_as)  # fmt: skip
+    _pick(root)
+    text = "\n".join(said)
+    assert [key[1:3] for key in heard_as] == [(1.0, True)] * 3 + [(1.0, False), (1.5, True), (2.0, True)], heard_as
+    # the rule of 2.9.6 looks at the mean of the voice, which is where it was: the lock sees the men's voices fall
+    assert ("the singer heard not hidden is better by its own rule and is not taken: voice into a male voice 0.710 "
+            "(its high 0.740)") in text, text  # fmt: skip
+    assert "strength 1.5 is better by its own rule and is not taken: onsets 0.85 (its high 0.93)" in text, text
+    assert "strength 2 is better and no high falls" in text, text
+    kept = torch.load(run / "best.pt", map_location="cpu")
+    assert (kept["strength"], kept["hide_voice"], kept["sampler"]) == (2.0, True, dict(molab.SAMPLERS[0]))
+    assert kept["records"]["voice"] == pytest.approx(0.77) and kept["records"]["onsets"] == pytest.approx(0.93)
+    side = json.loads((run / "best.json").read_text())
+    assert side["strength"] == 2.0 and side["hide_voice"] is True and side["listened"]["judge"].startswith("the model")
+    # the converter reads it: the guidance on the voice, 2 at strength 1, is 3 at strength 2
+    codec = molab.load_codec(root, torch.device("cpu"))
+    converter = converter_from_state(kept, codec, "cpu")
+    assert converter.base_strength == 2.0 and converter.guidance == pytest.approx(3.0)
+    plain = converter_from_state({k: v for k, v in kept.items() if k != "strength"}, codec, "cpu")
+    assert plain.base_strength == 1.0 and plain.guidance == pytest.approx(2.0)
+    # a style asked for presses on that strength, and the two together never pass 2
+    half = converter_from_state({**kept, "strength": 1.5}, codec, "cpu")
+    VoiceStyle(strength=1.0).apply(half)
+    assert half.guidance == pytest.approx(2.5)
+    VoiceStyle(strength=2.0).apply(half)
+    assert half.guidance == pytest.approx(3.0)
+    VoiceStyle(strength=0.5).apply(half)
+    assert half.guidance == pytest.approx(1.75)
+    with pytest.raises(ValueError, match="strength of 3"):
+        converter_from_state({**kept, "strength": 3.0}, codec, "cpu")
+
+
+def test_a_pick_that_cannot_listen_hands_on_the_locked_weights_and_not_the_flows_best(tmp_path, monkeypatch):
+    import helix_lm.scripts.tristream_molab as molab
+
+    monkeypatch.setenv("HELIX_SESSION_HOURS", "0")
+    said = []
+    monkeypatch.setattr(molab, "log", lambda *parts: said.append(" ".join(map(str, parts))))
+    root = _run_with_a_model(tmp_path)
+    run = root / "runs" / "ts-tiny"
+    _weights(root, "voice.pt", 40, mark=1, records={"voice": 0.74}, listened={"pairs": "x", "judge": "y"})
+    _weights(root, "best.pt", 60, mark=2)
+    _no_judge(monkeypatch)
+    _pick(root)
+    text = "\n".join(said)
+    assert "!! train: the pick by listening failed (JudgeUnavailable" in text, text
+    assert "voice.pt (step 40), the weights whose highs are locked, is handed on as best.pt" in text, text
+    assert _mark_of(run / "best.pt") == 1 and molab.checkpoint_meta(run / "best.pt")["supersedes"] == 60
 
 
 def test_training_locks_the_weights_handed_on_and_takes_only_weights_that_hold_every_high(tmp_path, monkeypatch):
@@ -692,3 +949,39 @@ def test_gtsinger_is_trained_on_only_when_the_run_takes_non_commercial_sets(tmp_
     assert molab.disk_needed_gb(plan) == pytest.approx(plain + 12.9)
 
 
+def test_a_voice_score_is_read_against_what_two_real_takes_of_the_voice_score(tmp_path, monkeypatch):
+    """The owner's bar is a voice match of 0.90. Nothing said what the judge gives two real takes of one singer:
+    on VocalSet, 0.81 at the median. The head-to-head now measures it on its own pairs, beside both converters."""
+    import json
+    from types import SimpleNamespace
+
+    import helix_lm.scripts.tristream_molab as molab
+    from helix_lm.music.listen import Pair, real_voice
+
+    class Heard:
+        name = "a judge"
+
+        def similarity(self, a, b, sample_rate):  # the two clips' first samples say what it hears
+            return round(float(a[0]) * float(b[0]), 6)
+
+    clip = lambda value: torch.full((8,), float(value))  # noqa: E731
+    pairs = [Pair(clip(0), clip(0.9), clip(1.0), "a as m", "male"),
+             Pair(clip(0), clip(0.7), clip(1.0), "b as m", "male"),
+             Pair(clip(0), clip(0.6), clip(1.0), "c as f", "female")]  # fmt: skip
+    real = real_voice(pairs, SR, Heard())
+    assert real == {"all": pytest.approx((0.9 + 0.7 + 0.6) / 3), "male": pytest.approx(0.8),
+                    "female": pytest.approx(0.6)}  # fmt: skip
+    numbers, line = molab.real_voice_said(pairs, SR, Heard())
+    assert numbers == real and line.startswith("two real takes of each voice asked for score 0.733 by this judge "
+                                               "(female 0.600, male 0.800)")  # fmt: skip
+    # and the head-to-head writes it beside the two converters' numbers
+    monkeypatch.setenv("HELIX_TINY_PRETRAINED", "1")
+    monkeypatch.setenv("HELIX_LISTEN_JUDGE", "encoder")
+    said = []
+    monkeypatch.setattr(molab, "log", lambda *parts: said.append(" ".join(map(str, parts))))
+    root = _run_with_a_model(tmp_path)
+    results = molab.head_to_head(SimpleNamespace(size="ts-tiny", sample_rate=SR), root, torch.device("cpu"))
+    saved = json.loads((root / "eval" / "head_to_head.json").read_text())
+    assert set(saved["real_takes"]) == {"all", "male", "female"} and results["held-out singers"]["real_takes"]
+    assert any(line.startswith("[head-to-head] held-out singers: two real takes of each voice asked for score")
+               for line in said), said  # fmt: skip
