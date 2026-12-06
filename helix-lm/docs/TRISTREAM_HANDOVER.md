@@ -43,6 +43,12 @@ nearer the one clip shown than the singer is to themself. The head-to-head print
 voice asked for score on the same pairs (`real_takes`), so every voice score can be read against it. The bar is
 the owner's to keep or restate.
 
+Measured for 2.9.8 on SoulX-Singer-Eval, by the same judge: two real segments of one of its 50 singers score
+0.92 on average (median 0.93, a tenth under 0.86; 37 of 50 at 0.90 or more), and two different singers 0.72.
+Its segments are cut from one recording. So SoulX-Singer's published 0.92 is the level of real takes on its own
+set, and 0.90 is a fair bar there: as near the singer as the singer's own other segment. On VocalSet the equal
+bar is 0.81. With `SOULX_EVAL = True` the head-to-head hears both suites.
+
 Other published converters, by WavLM on the same 2 pairs: SoulX 0.93, Seed-VC 0.93 (GPL-3), NeuCoSVC 0.93,
 kNN-SVC 0.89, Vevo1.5 0.89 (CC BY-NC-ND), kNN-VC 0.75 (41% notes lost), HQ-SVC 0.67. kNN and concatenative
 methods reuse the target's own frames, which inflates a speaker-verification score; read their voice numbers

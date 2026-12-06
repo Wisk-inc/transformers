@@ -2557,9 +2557,23 @@ real takes of one singer score 0.81 at the median on VocalSet (23.5).
 So every listening now carries both. `voice` is the result against another take, and it is what the lock
 holds. `voice_shown` is the result against the clip shown, as published results measure it. It is reported and
 not locked. On four conversions of TriStream-2.0 the two were 0.74 and 0.75: the model is not near 0.92 by
-either. With `SOULX_EVAL = True` the head-to-head prints, on SoulX-Singer-Eval's own singers, both numbers for
-both converters and what two real takes of each voice score there, so 0.92 can be read against what real takes
-reach on that set.
+either.
+
+**What real takes score on SoulX-Singer-Eval.** The set was fetched and its 50 singers' two segments were heard
+by the judge, with no converter in between:
+
+| | mean | median | a tenth under | a tenth over |
+|---|---|---|---|---|
+| two real segments of one singer | 0.917 | 0.928 | 0.857 | 0.971 |
+| two different singers of the set | 0.721 | 0.763 | 0.472 | 0.922 |
+
+English singers 0.915, Mandarin 0.919, low voices 0.896, high voices 0.923; 37 of the 50 are at 0.90 or more.
+So the 0.92 that SoulX-Singer reports is what a singer's own second segment scores on that set. Its two
+segments are cut from one recording; VocalSet's takes of a singer are different exercises, and score 0.81.
+This settles what the owner's bar means. On SoulX-Singer-Eval a voice in the 0.90s is a result as near the
+singer as the singer's own other segment, and it is a fair bar. On VocalSet the same bar is 0.81, and 0.90
+there is above what real takes reach (23.5). The head-to-head prints both suites, each with what its real takes
+score (`real_takes`), and the bar of 1.01 times the published converter on each.
 
 **The bar.** The owner's goal for the release is the voice in the 0.90s and every benchmark at 1.01 or better.
 The head-to-head now holds each measure to that: TriStream better than the published converter by a hundredth
