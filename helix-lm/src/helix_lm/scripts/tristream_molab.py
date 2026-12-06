@@ -7478,8 +7478,12 @@ def heard_side_by_side(args, root: Path, name: str, file: str, folder: str, pair
         parts = {group: heard.of(group) for group in groups}
         return means(heard) | {group: means(part) for group, part in parts.items() if part.rows}
 
+    from helix_lm.music.listen import against, against_said
+
+    # each measure held to the owner's bar for a release: 1.01 times the published converter's, or better (2.9.8)
+    bar = against(ours, theirs, HEAD_TO_HEAD_BAR)
     result = {"singers": name, "judge": judge, "pairs": [p.name for p in pairs], "tristream": summed(ours),
-              "soulx_singer_svc": summed(theirs), "real_takes": real_takes or {},
+              "soulx_singer_svc": summed(theirs), "real_takes": real_takes or {}, "bar": bar,
               **({"contender": summed(contender)} if contender is not None else {}),
               "rows": {"tristream": ours.rows, "soulx_singer_svc": theirs.rows,
                        **({"contender": contender.rows} if contender is not None else {})}}  # fmt: skip
@@ -7510,8 +7514,16 @@ def heard_side_by_side(args, root: Path, name: str, file: str, folder: str, pair
             part = heard.of(group)
             if part.rows:
                 log(f"[head-to-head]   into a {group} voice ({len(part.rows)}): {part.said()}")
+    log(f"[head-to-head] TriStream against SoulX-Singer-SVC on {name}: {against_said(bar)}")
+    if contender is not None:
+        log("[head-to-head] the contender against SoulX-Singer-SVC: "
+            + against_said(against(contender, theirs, HEAD_TO_HEAD_BAR)))  # fmt: skip
     log(f"[head-to-head] eval/{file}.json; the {len(pairs)} pairs for a blind listen in eval/{folder}")
     return result
+
+
+#: what the head-to-head holds each measure to: this many times the published converter's, or better
+HEAD_TO_HEAD_BAR = 1.01
 
 
 # ------------------------------------------------------------------------------------------- eval --

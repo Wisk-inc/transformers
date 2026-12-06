@@ -363,6 +363,49 @@ def said(name: str, value: float) -> str:
     return f"{label} {form.format(value)}"
 
 
+def against(ours: Heard, theirs: Heard, bar: float = 1.01) -> dict:
+    """One converter's listening held to another's, measure by measure, at ``bar`` (2.9.8; the owner's goal for
+    a release is every measure at 1.01 times the published converter's or better).
+
+    A measure meets the bar when ours is better than theirs by at least ``bar - 1`` of theirs: more by a
+    hundredth where more is better, less by a hundredth where less is. The measures are the locked ones
+    (:func:`measures`, the voice into each group of voices among them) and the voice against the clip shown,
+    which is how published results measure it. One that either side could not measure is left out. Returns
+    ``{"bar", "measures": {name: {"ours", "theirs", "times", "met"}}, "met": [...], "missed": [...]}``; ``times``
+    is how many times as good ours is (ours over theirs where more is better, theirs over ours where less is),
+    None where either is not above zero (the margin of a voice can be: it is then held to the same rule, by the
+    difference)."""
+    mine, other = measures(ours), measures(theirs)
+    for held, heard in ((mine, ours), (other, theirs)):
+        if math.isfinite(heard.voice_shown):
+            held["voice_shown"] = float(heard.voice_shown)
+    out: dict = {"bar": bar, "measures": {}, "met": [], "missed": []}
+    for name in mine:
+        if name not in other:
+            continue
+        way = 1 if name == "voice_shown" else _lock(name)[0]
+        a, b = mine[name], other[name]
+        met = way * (a - b) >= (bar - 1.0) * abs(b)
+        times = None
+        if a > 0 and b > 0:
+            times = a / b if way > 0 else b / a
+        out["measures"][name] = {"ours": a, "theirs": b, "times": times, "met": bool(met)}
+        out["met" if met else "missed"].append(name)
+    return out
+
+
+def against_said(held: dict) -> str:
+    """:func:`against` in a line: how many measures meet the bar, then each with how many times as good it is."""
+    parts = []
+    for name, row in held["measures"].items():
+        label, form = ("voice against the clip shown", "{:.3f}") if name == "voice_shown" else _named(name)
+        times = f"{row['times']:.2f}x" if row["times"] is not None else "no ratio"
+        parts.append(f"{label} {times} ({form.format(row['ours'])} against {form.format(row['theirs'])})"
+                     + ("" if row["met"] else " MISSED"))  # fmt: skip
+    total = len(held["measures"])
+    return f"{len(held['met'])} of {total} measures at {held['bar']:g} times or better: " + "; ".join(parts)
+
+
 def falls_said(now: dict, records: dict, fell: list[str]) -> str:
     """The measures that fell, each beside the high it fell from: ``clarity 17.2 dB (its high 17.9 dB)``."""
     parts = []
@@ -433,6 +476,7 @@ def keeps_more_of_the_song(new: Heard, old: Heard, words: float = 0.01, onsets: 
             and new.notes_lost <= old.notes_lost + 0.005 and alive and kept_the_song(new, old))  # fmt: skip
 
 
-__all__ = ["GROUP_LOCK", "LOCKS", "SV_MODEL", "Heard", "Judge", "JudgeUnavailable", "Pair", "better", "contends",
-           "falls_said", "hear", "heard_from", "highs", "keeps_more_of_the_song", "kept_the_song", "measures",
-           "moved", "ratchet", "real_voice", "said", "sounds_better", "words_kept"]
+__all__ = ["GROUP_LOCK", "LOCKS", "SV_MODEL", "Heard", "Judge", "JudgeUnavailable", "Pair", "against",
+           "against_said", "better", "contends", "falls_said", "hear", "heard_from", "highs",
+           "keeps_more_of_the_song", "kept_the_song", "measures", "moved", "ratchet", "real_voice", "said",
+           "sounds_better", "words_kept"]

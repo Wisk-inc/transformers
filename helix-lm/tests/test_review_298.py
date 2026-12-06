@@ -232,6 +232,13 @@ def test_the_head_to_head_hears_the_contender_beside_the_model_and_the_published
     for side in ("tristream", "soulx_singer_svc", "contender"):
         assert math.isfinite(saved[side]["voice_shown"]) and "voice_shown" in saved["rows"][side][0]
     assert any("against the clip shown, as published results measure it" in line for line in said), said
+    # and each measure is held to the owner's bar: 1.01 times the published converter's, or better
+    bar = saved["bar"]
+    assert bar["bar"] == 1.01 and set(bar["met"]) | set(bar["missed"]) == set(bar["measures"])
+    assert {"voice", "words", "clarity_db", "notes_lost", "voice_shown"} <= set(bar["measures"])
+    assert any(line.startswith("[head-to-head] TriStream against SoulX-Singer-SVC on ") and "measures at 1.01 times "
+               "or better" in line for line in said), said  # fmt: skip
+    assert any(line.startswith("[head-to-head] the contender against SoulX-Singer-SVC: ") for line in said)
     # one the weights handed on have passed is not heard again
     molab.write_json(run / "contender.json", {**molab.checkpoint_meta(run / "contender.pt"), "contends": False})
     molab.head_to_head(args, root, torch.device("cpu"))
@@ -806,3 +813,39 @@ def test_the_rehearsal_runs_a_lesson_on_takes_sung_alike_when_the_run_takes_the_
     assert molab.main([*common, "--ace-hours", "0"]) == 0, "\n".join(said)[-3000:]
     text = "\n".join(said)
     assert "44 clips accepted" in text and "takes sung alike" not in text
+
+
+# -------------------------------------------- the owner's bar: 1.01 times the published converter, each measure --
+def test_each_measure_is_held_to_the_bar_against_the_published_converter():
+    import dataclasses
+
+    from helix_lm.music.listen import against, against_said
+
+    theirs = dataclasses.replace(_heard(voice=0.80, words=0.80, onsets=0.90, clarity=17.0, lost=0.050, tone=0.30),
+                                 voice_shown=0.90)  # fmt: skip
+    # better by a hundredth of theirs or more on everything
+    ours = dataclasses.replace(_heard(voice=0.82, words=0.82, onsets=0.92, clarity=17.5, lost=0.040, tone=0.20),
+                               voice_shown=0.92)  # fmt: skip
+    held = against(ours, theirs)
+    assert held["bar"] == 1.01 and not held["missed"], held["missed"]
+    assert set(held["met"]) >= {"voice", "margin", "words", "onsets", "clarity_db", "notes_lost", "liveliness",
+                                "voice:male", "voice:female", "voice_shown"}  # fmt: skip
+    assert held["measures"]["voice"]["times"] == pytest.approx(0.82 / 0.80)
+    assert held["measures"]["notes_lost"]["times"] == pytest.approx(0.050 / 0.040)   # less is better: theirs over ours
+    every = len(held["met"])
+    assert against_said(held).startswith(f"{every} of {every} measures at 1.01 times or better: ")
+    # level with theirs is not the bar, and a measure that is worse is named
+    level = against(theirs, theirs)
+    assert not level["met"] and "voice" in level["missed"]
+    worse = dataclasses.replace(_heard(voice=0.805, words=0.82, onsets=0.92, clarity=17.5, lost=0.0499, tone=0.20),
+                                voice_shown=0.85)  # fmt: skip
+    held = against(worse, theirs)
+    assert {"voice", "notes_lost", "voice_shown"} <= set(held["missed"]) and "words" in held["met"]
+    line = against_said(held)
+    assert "voice 1.01x (0.805 against 0.800) MISSED" in line and "words 1.02x (0.820 against 0.800);" in line
+    assert "voice against the clip shown 0.94x (0.850 against 0.900) MISSED" in line
+    # a margin that is not above zero has no ratio and is held by the difference; what one side lacks is left out
+    flat = dataclasses.replace(_heard(voice=0.30), voice_shown=float("nan"))     # the singer heard is 0.30: margin 0
+    held = against(ours, flat)
+    assert held["measures"]["margin"]["times"] is None and held["measures"]["margin"]["met"]
+    assert "voice_shown" not in held["measures"] and "no ratio" in against_said(held)
