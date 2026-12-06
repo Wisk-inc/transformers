@@ -180,7 +180,9 @@ training data and found if they got in.
   tests in a second, fresh container. (On the machine this was run on, image builds went through a proxy:
   `TRAINOPS_DOCKER_BUILD_OPTIONS="--network host"` and a base image carrying the proxy's certificate. The
   tasks' own files were not changed for it.)
-* The package's tests (tasks, gates, scoring, the agent with scripted models, the API and the command line) pass.
+* The package's 71 tests pass: tasks, gates, scoring, the agent with scripted models, the API, the command
+  line, and three that run in real containers where Docker answers (the agent's machine has no network and
+  none of the tests or the fix; a test runner replaced inside the container does not reach the check).
 * No real model has been run on the benchmark yet. Every agent run so far used a scripted model: one that writes
   the reference fix, one that says "fixed" and does nothing, one that gives up. There are no model scores to
   report.
