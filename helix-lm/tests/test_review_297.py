@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import math
+from pathlib import Path
 
 import pytest
 import torch
@@ -496,5 +497,96 @@ def _gtsinger_on_the_hub(folder):
         path.parent.mkdir(parents=True, exist_ok=True)
         write_wave(path, _voice(f0, seconds=1.0, seed=k), SR)
     return takes
+
+
+def test_every_gtsinger_take_gets_a_name_of_its_own_that_says_who_sings_and_how(tmp_path, monkeypatch):
+    """GTSinger names every take 0000.wav on, in a folder for its singer, technique, song and group. The prepare
+    stage keeps a clip by its file name: read as it is laid out, all but the first 0000.wav would be turned away
+    as "same file name"."""
+    import huggingface_hub
+
+    import helix_lm.scripts.tristream_molab as molab
+
+    said = []
+    monkeypatch.setattr(molab, "log", lambda *parts: said.append(" ".join(map(str, parts))))
+    monkeypatch.setattr(molab, "token", lambda: None)
+    cache, folder = tmp_path / "hf" / "gtsinger", tmp_path / "raw" / "gtsinger"
+    asked = []
+
+    def fetch(repo, **how):
+        asked.append((repo, how))
+        _gtsinger_on_the_hub(cache)
+        return str(cache)
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", fetch)
+    # a set that came in part (a Hub that could not be reached) is not whole: said, and fetched again next time
+    assert molab.fetch_gtsinger(folder, "AaronZ345/GTSinger", cache) == 0
+    assert any(line.startswith("!! gtsinger: 8 takes of 4 singers") and "not whole" in line for line in said), said
+    assert not (folder / ".fetched").exists() and not molab.source_on_disk(tmp_path / "raw" / "nothing")
+    assert asked[0][1]["allow_patterns"] == ["*.wav"] and asked[0][1]["ignore_patterns"] == ["processed/*"]
+    monkeypatch.setattr(molab, "GTSINGER_LEAST", (4, 8))
+    assert molab.fetch_gtsinger(folder, "AaronZ345/GTSinger", cache) == 8
+    names = sorted(p.name for p in folder.glob("*.wav"))
+    assert len(names) == 8 == len(set(names)), names  # every take once, and nothing of processed/
+    assert all(" " not in name and "," not in name for name in names)
+    assert (folder / names[0]).samefile(next(p for p in cache.rglob("*.wav") if p.stat().st_ino ==
+                                             (folder / names[0]).stat().st_ino and p.parent != folder))  # fmt: skip
+    # whole: not fetched a second time
+    assert molab.fetch_gtsinger(folder, "AaronZ345/GTSinger", cache) == 8 and len(asked) == 2
+    assert molab.source_on_disk(folder)
+    by_name = {name: (molab.gtsinger_singer(folder / name), molab.gtsinger_technique(folder / name),
+                      molab.spoken_take(folder / name)) for name in names}  # fmt: skip
+    assert sorted(set(by_name.values())) == [
+        ("gtsinger/EN-Alto-1", "breathy", False), ("gtsinger/EN-Alto-1", "plain", False),
+        ("gtsinger/EN-Alto-1", "plain", True), ("gtsinger/EN-Alto-2", "falsetto", False),
+        ("gtsinger/EN-Alto-2", "mixedvoice", False), ("gtsinger/IT-Bass-1", "plain", True),
+        ("gtsinger/KO-Tenor-1", "breathy", False),
+    ]  # fmt: skip
+    # the two plain takes of one song, one from each technique's folder, are two clips
+    assert sum(value == ("gtsinger/EN-Alto-1", "plain", False) for value in by_name.values()) == 2
+    assert molab.gtsinger_name(Path("processed/English/EN-Alto-1/Breathy/x/y/0000.wav")) is None
+    assert molab.gtsinger_name(Path("English/EN-Alto-1/Breathy/song/Breathy_Group/0000.json")) is None
+    # the listenings sum the voice up for men and women apart: the name says which
+    assert [molab.voice_group(s) for s in ("gtsinger/IT-Bass-1", "gtsinger/KO-Tenor-1", "gtsinger/EN-Alto-2",
+                                           "gtsinger/ES-Soprano-1", "vocalset/m3", "vocalset/f2", "upload")] == [
+        "male", "male", "female", "female", "male", "female", ""]  # fmt: skip
+
+
+def test_gtsinger_is_trained_on_only_when_the_run_takes_non_commercial_sets(tmp_path, monkeypatch):
+    import json
+    from types import SimpleNamespace
+
+    import helix_lm.scripts.tristream_molab as molab
+
+    assert "raw/gtsinger" in molab.NONCOMMERCIAL_FOLDERS and "raw/gtsinger" in molab.PREPARE_FOLDERS
+    assert "gtsinger" not in molab.RESEARCH_SOURCES and "gtsinger" not in molab.CLEAN_SOURCES
+    closed = SimpleNamespace(train_on_noncommercial=False, skip=[], emilia_hours=0)
+    taken = SimpleNamespace(train_on_noncommercial=True, skip=["dagstuhl-choirset", "esmuc"], emilia_hours=0)
+    assert "gtsinger" not in molab.wanted_sources(tmp_path, closed)
+    assert molab.wanted_sources(tmp_path, taken) == ["vocalset", "gtsinger"]
+    # prepared by a run that took it, and met by one that does not: left out, as the other such sets are
+    folder = tmp_path / "prepared" / "raw_gtsinger"
+    folder.mkdir(parents=True)
+    from helix_lm.audio.data import write_wave
+
+    stem = "EN-Alto-1_breathy_0ec1a006_0000"
+    write_wave(folder / f"{stem}.vocal.wav", _voice(220.0, seconds=1.0), SR)
+    (folder / "manifest.json").write_text(json.dumps({"clips": [
+        {"path": f"/data/raw/gtsinger/{stem}.wav", "accepted": True,
+         "tags": {"singer": "gtsinger/EN-Alto-1", "technique": "breathy", "domain": "singing"}}]}))  # fmt: skip
+    monkeypatch.setattr(molab, "SAID", set())
+    monkeypatch.setattr(molab, "log", lambda *parts: None)
+    assert molab.prepared_records(tmp_path, closed) == []
+    assert [r["tags"]["singer"] for r in molab.prepared_records(tmp_path, taken)] == ["gtsinger/EN-Alto-1"]
+    # the disk the run asks for counts the set, its prepared takes, and the pairs asked for
+    plan = SimpleNamespace(emilia_hours=0.0, teacher_hours=1.0, teacher_pairs=0, size="ts-765m", skip=[],
+                           train_on_noncommercial=False)  # fmt: skip
+    plain = molab.disk_needed_gb(plan)
+    plan.train_on_noncommercial = True
+    assert molab.disk_needed_gb(plan) == pytest.approx(plain + 36.0 + 0.18 * 97)
+    plan.teacher_pairs = 2 * 16098
+    assert molab.disk_needed_gb(plan) == pytest.approx(plain + 36.0 + 0.18 * 97 + 12.9)
+    plan.skip = ["gtsinger"]
+    assert molab.disk_needed_gb(plan) == pytest.approx(plain + 12.9)
 
 

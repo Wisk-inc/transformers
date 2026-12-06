@@ -78,10 +78,11 @@ SAME_FAILURE_LIMIT = 3
 AUDIO_SUFFIXES = (".wav", ".flac", ".mp3", ".ogg", ".m4a")
 
 STAGES = ("setup", "check", "data", "prepare", "codec", "refiner", "air", "teacher", "train", "eval", "push", "swap")
-PREPARE_FOLDERS = ("uploads", "raw/vocalset", "raw/dagstuhl-choirset", "raw/esmuc", "raw/emilia-yodas")
+PREPARE_FOLDERS = ("uploads", "raw/vocalset", "raw/dagstuhl-choirset", "raw/esmuc", "raw/gtsinger",
+                   "raw/emilia-yodas")  # fmt: skip
 #: prepared folders whose source is licensed for non-commercial use only (see NONCOMMERCIAL_SOURCES): never
 #: prepared or trained on unless --train-on-noncommercial is given
-NONCOMMERCIAL_FOLDERS = ("raw/dagstuhl-choirset", "raw/esmuc")
+NONCOMMERCIAL_FOLDERS = ("raw/dagstuhl-choirset", "raw/esmuc", "raw/gtsinger")
 
 # When things happen in training, counted in clips so that a bigger batch changes nothing (tests lower them).
 CODEC_DISC_AFTER = 5000 * 96            # codec: the discriminator joins after this many clips
@@ -1583,8 +1584,8 @@ def model_card(root: Path, args) -> str:
             f"{args.speech_share_start:.0%} -> {args.speech_share_end:.0%}), never by corpus size.",
             "Sources: VocalSet and Emilia-YODAS speech (both CC BY 4.0) plus the uploads folder.",
             (
-                "This run also trained on Dagstuhl ChoirSet (CC BY-NC-SA 4.0) and ESMUC (CC BY-NC 4.0): "
-                "**the model is not for commercial use.**"
+                f"This run also trained on {' and '.join(NONCOMMERCIAL_NAMES[f] for f in restricted)}: "
+                "**the model is not for commercial use**, and is shared under CC BY-NC-SA 4.0."
                 if restricted
                 else "Sets licensed for non-commercial use were left out of training; research sets are fetched "
                 "only with `--include-research`, and then only for evaluation."
@@ -2041,8 +2042,12 @@ def disk_needed_gb(args, root: Path | None = None) -> float:
                         total += path.stat().st_size
         return total / 1e9
 
-    raw = max(0.0, 2.2 * shards + 6.0 - here("raw/**/*"))
-    prepared = max(0.0, 0.18 * (shards * EMILIA_SHARD_HOURS + 12) - here("prepared/**/*.wav"))
+    # GTSinger (2.9.7): its 36 GB are in hf/gtsinger (raw/gtsinger holds second names for the same files), and
+    # its 97 h of sung and spoken takes are prepared at the run's rate
+    songs = noncommercial(args) and "gtsinger" not in getattr(args, "skip", [])
+    raw = max(0.0, 2.2 * shards + 6.0 - here("raw/**/*")) + (max(0.0, 36.0 - here("hf/gtsinger/**/*.wav"))
+                                                              if songs else 0.0)  # fmt: skip
+    prepared = max(0.0, 0.18 * (shards * EMILIA_SHARD_HOURS + 12 + (97 if songs else 0)) - here("prepared/**/*.wav"))
     size = getattr(args, "size", "ts-765m")
     checkpoints = max(0.0, 40.0 - here("codec/*.pt", "refiner/*.pt", "air/*.pt", f"runs/{size}/*.pt"))
     weights = max(0.0, 3.0 + (3.1 if teacher else 0.0) - here("hf/hub/**/blobs/*"))
@@ -2651,7 +2656,15 @@ CLEAN_SOURCES = {
 NONCOMMERCIAL_SOURCES = {
     "dagstuhl-choirset": {"zenodo": "4607766", "note": "choir close mics with F0, CC BY-NC-SA 4.0"},
     "esmuc": {"zenodo": "5848990", "note": "12 singers, F0 + notes, CC BY-NC 4.0"},
+    # 2.9.7: 20 more voices that sing songs (9 of them men), each with a plain take beside the technique and the
+    # words spoken. On the Hub, open, about 35 GB of sound (read on 2026-12-06). A model trained with it is
+    # shared under CC BY-NC-SA 4.0
+    "gtsinger": {"hub": "AaronZ345/GTSinger", "gb": 36.0,
+                 "note": "20 singers of 9 languages, 80 h of songs with techniques, CC BY-NC-SA 4.0"},
 }
+#: what each set licensed for non-commercial use is called on the model's page
+NONCOMMERCIAL_NAMES = {"raw/dagstuhl-choirset": "Dagstuhl ChoirSet (CC BY-NC-SA 4.0)",
+                       "raw/esmuc": "ESMUC (CC BY-NC 4.0)", "raw/gtsinger": "GTSinger (CC BY-NC-SA 4.0)"}  # fmt: skip
 #: one Emilia-YODAS EN archive: 68.1 h in 25,482 clips of 820 speakers (EN-B000000.tar, measured), 1.09 GB each
 EMILIA_SHARD_HOURS = 68.0
 #: minutes between the data stage's tries: an outage of an hour or two is waited out, not counted out in ten
@@ -2662,9 +2675,9 @@ DATA_RETRY_MINUTES = (2, 4, 8, 16, 30)
 def emilia_shards(hours: float) -> int:
     """Archives to fetch for at least ``hours`` of speech."""
     return max(1, math.ceil(hours / EMILIA_SHARD_HOURS)) if hours > 0 else 0
-RESEARCH_SOURCES = {
-    "gtsinger": "AaronZ345/GTSinger",  # CC BY-NC-SA: evaluation and research only
-}
+#: sets fetched for evaluation only, with --include-research. None now: GTSinger was here until 2.9.7, fetched
+#: whole into the folder its takes are now trained from (NONCOMMERCIAL_SOURCES), and nothing ever read it
+RESEARCH_SOURCES: dict = {}
 
 
 def zenodo_files(record: str) -> list[dict]:
@@ -3018,10 +3031,22 @@ def stage_data(args) -> None:
     found = {}
     sources = {**CLEAN_SOURCES, **(NONCOMMERCIAL_SOURCES if noncommercial(args) else {})}
     if noncommercial(args):
-        log("!! --train-on-noncommercial: Dagstuhl ChoirSet (CC BY-NC-SA) and ESMUC (CC BY-NC) are trained on; the "
-            "model is then not for commercial use")  # fmt: skip
+        taken = [NONCOMMERCIAL_NAMES[f"raw/{n}"] for n in NONCOMMERCIAL_SOURCES if n not in args.skip]
+        log(f"!! --train-on-noncommercial: {', '.join(taken) or 'no set (all skipped)'} trained on; the model is "
+            "then not for commercial use, and is shared under CC BY-NC-SA 4.0")  # fmt: skip
     for name, info in sources.items():
         if name in args.skip:
+            continue
+        if "hub" in info:  # a set on the Hub (GTSinger): its takes, each under a name of its own
+            try:
+                if info["gb"] > args.max_gb and not (raw / name / ".fetched").exists():
+                    log(f"{name}: {info['gb']:.0f} GB ({info['note']}); skipped: over --max-gb {args.max_gb}")
+                    continue
+                stop_if_session_ends(args, f"data ({name})")
+                found[name] = fetch_gtsinger(raw / name, info["hub"], root / "hf" / name)
+                stop_if_session_ends(args, f"data ({name})")
+            except Exception as error:  # (a session's end is not an Exception: it goes up)
+                log(f"{name}: not fetched ({type(error).__name__}: {str(error)[:80]}); continue without it")
             continue
         try:
             files = zenodo_files(info["zenodo"])
@@ -3169,6 +3194,93 @@ VOCALSET_TECHNIQUES = {"belt": "belting", "breathy": "breathy", "vibrato": "vibr
                        "straight": "plain", "spoken": "plain"}  # fmt: skip
 
 
+#: the fewest singers and takes GTSinger must have here to count as whole (it has 20 singers; an older
+#: huggingface_hub returns without a word when the Hub cannot be reached)
+GTSINGER_LEAST = (18, 20000)
+
+
+def gtsinger_name(relative: Path) -> str | None:
+    """The file name a GTSinger take is kept under, from its place in the set
+    (``English/EN-Alto-1/Breathy/<song>/Breathy_Group/0003.wav``): ``EN-Alto-1_breathy_<song>_0003.wav``, the
+    plain take of the same phrase ``EN-Alto-1_plain_<song>_0003.wav`` (``Control_Group``), and the singer reading
+    its words ``EN-Alto-1_<song>_0003_spoken.wav`` (``Paired_Speech_Group``; :func:`spoken_take` finds it by its
+    end). ``<song>`` is eight letters of a hash of the technique's folder and the song's: the set names every
+    take ``0000.wav`` on, and the prepare stage keeps a clip by its file name (two files with one name would be
+    one clip). None for a file that is not a take (``processed/``, another depth)."""
+    import hashlib
+
+    parts = relative.parts
+    if len(parts) != 6 or relative.suffix.lower() != ".wav" or parts[0] == "processed":
+        return None
+    _, singer, technique, song, group, name = parts
+    kind = group.lower().removesuffix("_group").replace("_", "")
+    song = hashlib.sha1(f"{technique}/{song}".encode()).hexdigest()[:8]
+    singer = singer.replace("_", "-")
+    if kind == "pairedspeech":
+        return f"{singer}_{song}_{Path(name).stem}_spoken.wav"
+    return f"{singer}_{'plain' if kind == 'control' else kind}_{song}_{Path(name).stem}.wav"
+
+
+def gtsinger_singer(path: Path) -> str:
+    """``EN-Alto-1_breathy_1a2b3c4d_0003.wav`` -> ``gtsinger/EN-Alto-1``."""
+    return "gtsinger/" + Path(path).stem.split("_")[0]
+
+
+def gtsinger_technique(path: Path) -> str:
+    """The technique of a GTSinger take, from its name: ``breathy``, ``vibrato``, ``falsetto``, ``mixedvoice``,
+    ``glissando``, ``pharyngeal``, or ``plain`` (the control take, and the words spoken)."""
+    parts = Path(path).stem.split("_")
+    return "plain" if parts[-1] == "spoken" or len(parts) < 4 else parts[1]
+
+
+def voice_group(singer: str) -> str:
+    """``"male"`` or ``"female"`` for a singer whose name says it (VocalSet's ``m3`` and ``f2``, GTSinger's
+    tenors and basses, altos and sopranos), else ``""``: the listenings sum the voice up for each apart."""
+    found = re.match(r"vocalset/([mf])\d+$", singer, re.IGNORECASE)
+    if found:
+        return "male" if found.group(1).lower() == "m" else "female"
+    found = re.match(r"gtsinger/[A-Za-z]+-(tenor|bass|baritone|alto|soprano|mezzo)", singer, re.IGNORECASE)
+    if found:
+        return "male" if found.group(1).lower() in ("tenor", "bass", "baritone") else "female"
+    return ""
+
+
+def fetch_gtsinger(folder: Path, repo: str, cache: Path) -> int:
+    """GTSinger's takes from the Hub: the set's sound files into ``cache`` as the Hub lays them out, and each take
+    a second name in ``folder`` (:func:`gtsinger_name`; a link, not a copy). Returns the number of takes there, 0
+    when the set is not whole (fewer singers or takes than GTSINGER_LEAST: it is fetched again at the next try,
+    and what arrived is not fetched twice). Once whole it is not fetched again (``.fetched``)."""
+    marker = folder / ".fetched"
+    if marker.exists():
+        with contextlib.suppress(OSError, ValueError):
+            takes = int(marker.read_text().strip())
+            log(f"gtsinger: {takes:,} takes already on disk, not downloaded again")
+            return takes
+    from huggingface_hub import snapshot_download
+
+    began = time.time()
+    snapshot_download(repo, repo_type="dataset", local_dir=str(cache), token=token(), max_workers=16,
+                      allow_patterns=["*.wav"], ignore_patterns=["processed/*"])  # fmt: skip
+    folder.mkdir(parents=True, exist_ok=True)
+    takes, singers = 0, set()
+    for path in sorted(cache.rglob("*.wav")):
+        name = gtsinger_name(path.relative_to(cache))
+        if name is None:
+            continue
+        keep_as(path, folder / name)
+        takes += 1
+        singers.add(name.split("_")[0])
+    whole = len(singers) >= GTSINGER_LEAST[0] and takes >= GTSINGER_LEAST[1]
+    log(f"{'' if whole else '!! '}gtsinger: {takes:,} takes of {len(singers)} singers in "
+        f"{time.time() - began:.0f} s (CC BY-NC-SA 4.0)"
+        + ("" if whole else f"; the set has 20 singers and over {GTSINGER_LEAST[1]:,} takes: it is not whole, and "
+                            "is fetched again at the next try"))  # fmt: skip
+    if not whole:
+        return 0
+    marker.write_text(str(takes))
+    return takes
+
+
 def vocalset_singer(path: Path) -> str:
     """``f1_arpeggios_belt_c_a.wav`` -> ``vocalset/f1``. When the singer's folder (``FULL/female2``) names a
     benchmark singer and the file name does not agree, the folder decides: the singers held out must stay out."""
@@ -3214,6 +3326,7 @@ def stage_prepare(args) -> None:
         ("raw/vocalset", False, "unknown", True, vocalset_singer, "singing", False, vocalset_technique),
         ("raw/dagstuhl-choirset", False, "unknown", True, None, "choir", True, None),
         ("raw/esmuc", False, "unknown", True, None, "choir", True, None),
+        ("raw/gtsinger", False, "unknown", True, gtsinger_singer, "singing", False, gtsinger_technique),
         ("raw/emilia-yodas", False, "unknown", False, emilia_speaker, "speech", True, None),  # no song analysis
     ]
     for folder, is_mixture, accent, analysis, singer_of, domain, gate, technique_of in sources:
@@ -6812,8 +6925,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--train-on-noncommercial", action="store_true",
-        help="data: also fetch and train on Dagstuhl ChoirSet (CC BY-NC-SA) and ESMUC (CC BY-NC); the model is "
-        "then not for commercial use",
+        help="data: also fetch and train on GTSinger (CC BY-NC-SA), Dagstuhl ChoirSet (CC BY-NC-SA) and ESMUC "
+        "(CC BY-NC), less the ones named with --skip; the model is then not for commercial use",
     )  # fmt: skip
     parser.add_argument("--allow-cpu", action="store_true", help="train on the CPU when there is no GPU (a test)")
     parser.add_argument("--no-check", action="store_true", help="skip the checks before the run")

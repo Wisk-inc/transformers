@@ -178,11 +178,12 @@ def test_data_stage_is_complete_only_with_every_source_on_disk(tmp_path, monkeyp
     (tmp_path / "markers" / "data").write_text("x")
     found = dict.fromkeys([*molab.CLEAN_SOURCES, *molab.NONCOMMERCIAL_SOURCES], 1)
     (tmp_path / "data_found.json").write_text(json.dumps(found))
-    # the two choir sets are licensed for non-commercial use: wanted only when the run was told to train on them
+    # the two choir sets and GTSinger (2.9.7) are licensed for non-commercial use: wanted only when the run was
+    # told to train on them
     assert molab.missing_sources(tmp_path, SimpleNamespace(skip=[], emilia_hours=300.0)) == ["vocalset"]
-    assert molab.missing_sources(tmp_path, args) == ["vocalset", "dagstuhl-choirset", "esmuc"]
+    assert molab.missing_sources(tmp_path, args) == ["vocalset", "dagstuhl-choirset", "esmuc", "gtsinger"]
     assert molab.complete(tmp_path, "data", args) is False
-    for name in ("vocalset", "dagstuhl-choirset", "esmuc"):
+    for name in ("vocalset", "dagstuhl-choirset", "esmuc", "gtsinger"):
         marker = tmp_path / "raw" / name / "extracted" / name / ".extracted"
         marker.parent.mkdir(parents=True)
         marker.write_text("done")
@@ -386,8 +387,10 @@ def test_the_data_stage_run_twice_downloads_nothing_the_second_time(tmp_path, mo
         args.emilia_hours = 250.0
         molab.stage_data(args)
         assert snapshots[-1] == ["Emilia-YODAS/EN/EN-B000003.tar"]
-        # told to train on the non-commercial sets too: now they are fetched
+        # told to train on the non-commercial sets too: now they are fetched (GTSinger, a non-commercial set
+        # since 2.9.7, comes from the Hub and has its own tests in test_review_297: it is skipped here)
         args.train_on_noncommercial = True
+        args.skip = [*args.skip, "gtsinger"]
         molab.stage_data(args)
         assert len(served) == 3
     finally:

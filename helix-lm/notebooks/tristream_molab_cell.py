@@ -47,6 +47,22 @@
 # training, the model and a published converter (SoulX-Singer-SVC) convert the same held-out pairs and are heard the
 # same way, for men's and women's voices apart; eval/blind on the Hub holds both results for a blind listen. With
 # SOULX_EVAL = True they are also compared on the 50 singers of SoulX-Singer-Eval.
+#
+# Since 2.9.7 a score that was reached stays. The weights handed on before this run (best.pt) are kept as voice.pt
+# and heard first: the voice (over all, and into a man's and a woman's voice apart), the words, the consonants,
+# the clarity, the notes lost, the tone and the pitch, on the same 20 conversions and the same noise every time.
+# Every LISTEN_HOURS of training the averaged weights are heard the same way, and they take voice.pt's place only
+# when none of those scores falls and at least one rises. The end of the run hands voice.pt on as best.pt. So the
+# model this run hands on scores at least what the last one did on every one of them, or it is the last one.
+# eval/listen.json on the Hub has every listening: what was heard, whether it was kept, and what fell when it
+# was not. The voice is heard by WavLM's speaker verification; the check before the run loads it, and stops the
+# run if it cannot (until 2.9.7 the model's own encoder stood in without a word).
+#
+# RELEASE names the model this run trains (TriStream-2.1-765M is "2.1"). A release other than the one the weights
+# were trained as is the next model of the family: the run then goes on from best.pt once more (RESTART_FROM_BEST),
+# and the teacher makes TEACHER_PAIRS more pairs for it. With NONCOMMERCIAL = True the run also learns from
+# GTSinger (20 singers of 9 languages, 80 hours of songs, each technique beside a plain take and the words
+# spoken; CC BY-NC-SA 4.0): the model is then not for commercial use and is shared under CC BY-NC-SA 4.0.
 # ruff: noqa: E402  (the settings come first, so they are the first thing seen in the notebook)
 
 HF_TOKEN = "PASTE_YOUR_ORG_TOKEN_HERE"      # a Hugging Face write token for the CorxLabs organisation
@@ -58,8 +74,9 @@ MACHINE_HOURS = 26                          # the hours the machine is rented fo
 SIZE = "ts-765m"                            # "ts-300m" for a smaller, faster model
 ROOT = "auto"                               # "auto": the folder that already holds this run, else the disk with
                                             # the most room (/workspace/tristream first)
-NONCOMMERCIAL = False                       # True also trains on two choir sets licensed for non-commercial use
-                                            # only (CC BY-NC); the model is then not for commercial use
+NONCOMMERCIAL = True                        # True also trains on GTSinger (CC BY-NC-SA 4.0): the model is then
+                                            # not for commercial use, and is shared under CC BY-NC-SA 4.0
+CHOIRS = False                              # with NONCOMMERCIAL: True also trains on two choir sets (CC BY-NC)
 BACKEND = "pretrained"                      # "pretrained": published vocoder and content model, all hours to the
                                             # singing model. "own": this package's codec, trained here first (about
                                             # half of the hours). A run that has started keeps the one it began with
@@ -228,7 +245,10 @@ print(f"helix-lm {installed()[0]}; packages ready", flush=True)
 
 
 # 3. the working folder: the one that already holds this run, so nothing is downloaded or prepared twice; else
-#    the disk with the most room (the run fills about 140 GB)
+#    the disk with the most room (the run fills about 140 GB, and about 200 GB with GTSinger)
+FILLS = 200 if NONCOMMERCIAL else 140
+
+
 def progress(folder: Path) -> int:
     marks = folder / "markers"
     return (len(list(marks.iterdir())) if marks.is_dir() else 0) * 1000 + (folder / "raw").is_dir()
@@ -289,6 +309,7 @@ def plan(gpu_hours: float, backend: str, teacher: bool = False) -> list:
 
 COMMAND = ([sys.executable, "-m", PROGRAM, "--root", root, "--stage", "all", "--hf-repo", HF_REPO, "--size", SIZE]
            + plan(GPU_HOURS, BACKEND, TEACHER) + (["--train-on-noncommercial"] if NONCOMMERCIAL else [])
+           + (["--skip", "dagstuhl-choirset", "esmuc"] if NONCOMMERCIAL and not CHOIRS else [])
            + (["--soulx-eval"] if SOULX_EVAL else [])
            + (["--from-best"] if RESTART_FROM_BEST else [])
            + ["--patience-hours", str(PATIENCE_HOURS), "--patience-margin", "0"]
