@@ -2155,3 +2155,184 @@ sounds like the woman who sang. It keeps more of the words too. This best.pt los
 Two pairs say little about a model, but a gap this wide is not noise: the next run's voice lessons (22.3) are
 where it has to close, and the head-to-head at the end of that run says whether it did.
 
+
+## 23. A real song, and scores that only go up (2.9.7)
+
+Three things came from the owner after 2.9.6: a whole song of his own swapped into another voice and listened to
+(the handover's section 4b), the plan for the next paid run, and one complaint about every score so far: "one
+keeps going up while another goes down; it is like rolling dice." This section is what was built for each, with
+what was measured and what was not done.
+
+### 23.1 The song went up an octave
+
+The song's lead is a man singing between 123 and 279 Hz. It came back twelve semitones up, in falsetto, with
+beeps in it. The voice shown was ten seconds of a man singing held notes at 178 to 287 Hz. Two causes, both
+needed, both measured on that song's pitch tracks:
+
+* The reference's pitch covers 8.3 semitones, under the 9.5 that reads as sung. So it was read as speech, and a
+  voice is taken to sing well above where it speaks.
+* Read as sung, the range that ten seconds show (142 to 426 Hz) ended above 37% of the line, and an octave up
+  left a little less of the line outside (a cost of 1.22 against 1.66). So the octave was taken.
+
+The fixes are in `helix_lm.music.key`. A reference with 95% of its voiced frames in unbroken runs of half a second
+and more is sung, whatever its spread (`long_runs`; speech breaks its voicing at consonants and pauses). And the
+melody moves by whole octaves only when that clearly helps: what is left outside the range is at most half of
+what is outside now, and no more than half of it is above the range (`plan_key`). A number of semitones given as
+the key still moves it as asked. The convert cell has `VOICE_KIND` to say what the reference is.
+
+On real references (VocalSet sung and spoken takes, Emilia and two more spoken clips, cut to 4 s and 10 s) and
+four melodies, the plan made untold against the plan made when the kind is told:
+
+| | before | now |
+|---|---|---|
+| sung references, the same plan | 252 of 312 | 303 of 312 |
+| spoken references, the same plan | 149 of 168 | 146 of 168 |
+| sung references read as sung | 43 of 78 | 74 of 78 |
+| spoken references read as spoken | 29 of 42 | 27 of 42 |
+
+Then 50 seconds of the song itself, the same weights and the same reference, with 2.9.6 and with the fix:
+
+| | 2.9.6 | with the fix | the take |
+|---|---|---|---|
+| melody moved | +12 semitones in 9 of 10 windows | 0 | |
+| narrow steady tones not in the take (beeps) | 0.98 s | 0.10 s | |
+| loudness contour against the take's (correlation) | 0.81 | 0.948 | |
+| dynamic range | 24.4 dB | 23.2 dB | 19.6 dB |
+| the loudest tenth above the rest | 11.0 dB | 9.7 dB | 8.5 dB |
+| voice against the voice asked for (WavLM) | 0.528 | 0.548 | |
+| voice against the singer of the take | 0.752 | 0.883 | |
+
+Six chunks, none failed its gates and none was the sketch. The beeps and most of the flattened dynamics were the
+octave. The voice was not: with the melody where the singer sang it, the result is heard nearer the singer of the
+take than before (0.883) and hardly nearer the voice asked for (0.548). A man's voice into a man's voice is where
+the model changes least, and no setting at conversion fixes that. It is the next training run's work.
+
+A long conversion now also says where each chunk that was handed back or sketched lies in the song, and which
+gates its last take failed (`Converter.chunks`; in the report as `(0:36.0 to 0:45.2: pitch, robotic)`).
+
+### 23.2 The judge says when it is missing
+
+Voice match is heard by WavLM's speaker verification (`microsoft/wavlm-base-plus-sv`). Until 2.9.7 it resampled
+with torchaudio, which a machine can lack with everything else in place, and any failure to load came back as
+"no judge": the listening went on with the model's own speaker encoder, on another scale, without a word. On the
+B300 that is what happened.
+
+Now the judge needs `transformers` and its weights and nothing else. When it cannot be loaded,
+`Judge.speaker_verification` raises `JudgeUnavailable` with the reason, and whoever asked says so: a listening in
+training is skipped with a line in the log (after three in a row there are no more), the end pick hands on the
+weights that hold the highs or leaves best.pt as it is, a conversion's report says "the voice not heard" and why.
+Nothing takes its place unasked. `HELIX_LISTEN_JUDGE=encoder` asks for the model's own
+encoder by name, for tests and machines without a network; such a judge is named with a hash of its weights, and
+what one judge heard is never held against what another heard.
+
+The tries of a conversion are picked by the words, the pitch and the consonants, with the voice heard by this
+judge. The model's own speaker encoder no longer picks (see 23.5 for what that is worth).
+
+### 23.3 Scores that stay
+
+The benchmark's conversions were already made on fixed noise, so the dice were not there. They were in how the
+weights handed on were chosen: best.pt was the checkpoint with the best flow score, which says nothing of the
+voice, and one listening at the end could trade one measure for another (its rule allowed up to 1 dB of clarity
+and 0.02 of the notes to be given up for 0.02 of voice).
+
+The lock replaces that. Every `--listen-hours` (2 by default) the averaged weights convert the held-out pairs,
+each on the same noise as at every other listening, so two listenings differ by the weights alone. Nine measures
+are locked, and the voice of each group (men's, women's) besides:
+
+| measure | counts as moved by |
+|---|---|
+| voice, and voice less the singer heard (margin) | 0.01 |
+| voice of one group | 0.02 |
+| words kept | 0.01 |
+| consonants kept (onsets, capped at 1) | 0.03 |
+| clarity | 0.5 dB |
+| notes lost | 0.005 |
+| tone against the take's (liveliness) | 0.05 |
+| pitch off | 3 cents |
+| frames far off pitch | 0.005 |
+
+Weights are kept (as `voice.pt`, with the highs in its sidecar) only when no locked measure falls under its high
+and at least one rises. The highs are the best of everything kept. A high that a listening could not measure
+counts as fallen. At the end of training `voice.pt` is handed on as best.pt. The settings saved with the weights
+(the sampler, whether the singer heard is hidden, and now the strength: 1.0, 1.5 or 2.0) are taken only when
+their own rule says better and no high falls. `eval/listen.json` holds every listening, what it scored, and which
+highs kept it out.
+
+So what is handed on from one stage to the next cannot score lower in anything locked. The highs are heard
+again, on the weights that hold them, when they were heard another way (another judge, other pairs, another
+version of this code): the log says so, and what those weights score then are the highs. The price of the lock
+is that weights with a much better voice and slightly fewer words are not kept; the listening log shows them,
+and a person can decide.
+
+The suite keeps highs too: `bench/records.json` holds each main metric's best, and a run says which are at their
+highs and which are under them.
+
+Checked on a CPU with tiny weights and listenings set by hand (the numbers are a script's, not a model's): the
+weights handed on last time (voice 0.74, clarity 17.9 dB), this stage's best by the flow score (voice 0.80,
+clarity 16.9 dB) and the last averaged weights (voice 0.82, words 0.03 lower). 2.9.6 hands on the second: the
+voice goes up and the clarity goes down a decibel. 2.9.7 hands on the first, and every high is held. The
+training loop's own listening, the pick, a pick that cannot listen and the pushes are covered in
+`tests/test_review_297.py`.
+
+### 23.4 The next model of the family
+
+The run after this one trains TriStream-2.1 from TriStream-2's weights. Three things stood in its way.
+
+* `--from-best` went back to best.pt once, ever: the Hub's checkpoint already carries a `restarted_from`. A
+  release other than the one the checkpoint was trained as (`--release 2.1`) now goes back once more, for it.
+* The teacher made no pairs once a model had trained. For a new release it plans again (`--teacher-pairs`).
+* **GTSinger** (`AaronZ345/GTSinger` on the Hub, CC BY-NC-SA 4.0): 20 singers (11 women, 9 men), 9 languages,
+  each take with its technique, and spoken takes of the same words. It is one of the non-commercial sets, used
+  only when a run is told to train on them, and weights trained on it are CC BY-NC-SA too (the model card says
+  so). Every folder of the set numbers its takes from `0000.wav`, so each take is given a name of its own from
+  its place (`EN-Alto-1_breathy_<hash>_0003.wav`). The set counts as fetched only when at least 18 singers and
+  20,000 takes are there.
+
+What the teacher's pairs on the Hub turned out to be: 16,098 made in 0.56 h, 9,806 kept. 71% of the kept pairs
+go into 15 sung voices and 29% into 1,212 spoken voices, a few each. A pair into a voice shown by speech teaches
+in one direction only: the rendition is heard and the real take is asked for (a spoken voice gives the judge
+nothing to check the rendition's voice against, 23.5). So the voices the model is asked to produce are the
+singers with real recordings, and in the forward lessons the teacher's renditions of those same 15 sung voices.
+Pairs into speakers vary what is heard, not what is asked for. More voices to become therefore come from more
+singers with recordings (GTSinger's 20), not from more pairs into speakers.
+
+### 23.5 What the judge's number is worth, and three tries
+
+The owner's bar for a release is a voice match of 0.90. On real VocalSet takes, two clips of one singer score
+0.81 at the median by this judge (a tenth of them under 0.72, a tenth over 0.89, the highest 0.94), and clips of
+two different singers 0.74 (a tenth over 0.86). A singer against the same person speaking scores 0.69, and
+against another person speaking 0.61: spoken references cannot be told apart by it. So 0.90 on held-out pairs is
+above what two real takes of the voice reach, and a result that scored it would be nearer the one clip shown
+than the singer's own other takes are. The head-to-head now prints, beside each voice score, what two real takes
+of the voice asked for score on the same pairs (`real_takes`), so that the number is read against it.
+
+Three tries, picked the 2.9.7 way, were measured on four held-out conversions, the voice heard against another
+take of the singer asked for:
+
+| | voice |
+|---|---|
+| the first take | 0.736 |
+| a take on average | 0.743 |
+| the take 2.9.7 picks | 0.726 |
+| the take the model's own encoder would pick | 0.744 |
+| the best take there was | 0.765 |
+
+Four conversions cannot tell 0.726 from 0.744. They do show that neither way of picking finds the best take, and
+that three tries bring no gain in voice over one. The tries still guard the words, the pitch and the consonants.
+`TRIES = 1` is three times faster on a CPU.
+
+### 23.6 What was not done
+
+* A chunk that fails its gates is not yet tried again with more tries and a lower strength before it is handed
+  back. Its time and the gates it failed are in the report now.
+* Breath and grit are still taken from the reference whatever its length. Nothing measured says when they should
+  not be.
+* Nothing makes the result follow the take's loudness beyond what the model does. With the octave fixed the
+  contour correlates 0.948 with the take's.
+* The output is still mono at 24 kHz.
+* `register.tract_scale` reads the vocal tract of the woman in the listening pairs as longer than the man's
+  (1.239 against 0.784). It is used when the singer heard is hidden and in the register plan. Not fixed: it needs
+  its own measurement on more voices first.
+* Training stops by hours. A stop when the listenings stop rising is not built; the listening log is there for a
+  person to read.
+* There is no loss in training that asks for the judge's voice directly.

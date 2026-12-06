@@ -2,7 +2,8 @@
 
 Written after the second B300 run (helix-lm 2.9.6) for whoever overhauls TriStream next. It collects the problems
 met from the first paid run to now, what fixed each one, what is still open, and a plan for the next budget
-(about $290 of B300 time). The long story is in `TRISTREAM.md` sections 15 to 22; this file is the short map.
+(about $290 of B300 time). The long story is in `TRISTREAM.md` sections 15 to 23; this file is the short map.
+Section 4d says what 2.9.7 built from this plan, what it measured, and what it left open.
 
 ## 1. Where the model stands
 
@@ -33,6 +34,13 @@ held-out sung flow score 0.127); latest.pt is step 45,400.
 **The release bar set by the owner: voice match 0.90 or more (WavLM) before release.** The gap is mostly
 conversions into a male voice. Words, consonants and notes are already ahead of SoulX; nothing done to the
 voice may give those up (the `kept_the_song` guards in `music/listen.py` enforce that at the end of training).
+
+What 0.90 means on this judge (measured for 2.9.7 on real VocalSet takes): two clips of one singer score 0.81 at
+the median (a tenth of them under 0.72, a tenth over 0.89, the highest 0.94), and clips of two different singers
+0.74. So 0.90 on held-out pairs is above what a singer's own other takes reach; SoulX's 0.93 on two pairs is
+nearer the one clip shown than the singer is to themself. The head-to-head prints what two real takes of each
+voice asked for score on the same pairs (`real_takes`), so every voice score can be read against it. The bar is
+the owner's to keep or restate.
 
 Other published converters, by WavLM on the same 2 pairs: SoulX 0.93, Seed-VC 0.93 (GPL-3), NeuCoSVC 0.93,
 kNN-SVC 0.89, Vevo1.5 0.89 (CC BY-NC-ND), kNN-VC 0.75 (41% notes lost), HQ-SVC 0.67. kNN and concatenative
@@ -174,9 +182,10 @@ Grouped by kind. Each line: the problem, then the fix (and the version).
 
 - Four or five pairs cannot rank a model. The end of training now hears all held-out pairs (20 to 30), male and
   female apart, and compares with SoulX on the same pairs (2.9.6).
-- **Open: the WavLM judge did not load on the B300** and the head-to-head fell back to the model's own encoder,
-  so its voice numbers are on another scale. Probably torchaudio missing in the venv. Make the judge load
-  without torchaudio and fail the run's eval loudly instead of falling back silently.
+- The WavLM judge did not load on the B300, and the head-to-head fell back to the model's own encoder, so its
+  voice numbers are on another scale. The judge resampled with torchaudio, which the venv lacked. Fixed in 2.9.7:
+  it needs `transformers` and its weights alone, the check before a run loads it and stops the run if it cannot,
+  and where it is missing nothing takes its place (`JudgeUnavailable`, TRISTREAM.md 23.2).
 - **Open:** the built-in suite reports 3 glitches a minute on resynthesis. Small, but look at it.
 - The flicker gate is about three times too lenient at 93.75 frames a second; it reports and does not gate yet.
 
@@ -282,9 +291,12 @@ but it prepares the data again first (about 3 h), so keep a few hours spare for 
 same setup longer will add a few points of voice match, not fifteen. Build and test these first, at no cost,
 as 2.9.7, then rent the machine.
 
-1. **Many more target voices through the teacher.** SoulX converts takes into thousands of voices: Emilia's
-   ~3,900 speakers plus every singer the data holds, instead of 9,806 pairs over a few voices. Biggest lever on
-   voice match, especially male. About 5 h of the machine.
+1. **More teacher pairs** (`TEACHER_PAIRS`; the teacher makes about 29,000 an hour, so this is under 2 h of the
+   machine, not 5). Corrected in 2.9.7 after reading the pairs on the Hub: this does not give the model
+   thousands of voices to become. 71% of the 9,806 kept pairs go into 15 sung voices and 29% into 1,212 spoken
+   voices, a few each, and a pair into a voice shown by speech teaches one way only: the rendition is heard and
+   the real take is asked for. Pairs into speakers vary what the model hears. The voices it is asked to produce
+   are the singers with recordings, so those come from item 2.
 2. **GTSinger as a training source** (80.6 h, 20 singers, 9 languages, CC BY-NC-SA, `AaronZ345/GTSinger`, about
    35 to 42 GB of wav). Design notes: add `gtsinger` to the non-commercial sources; `source_on_disk` with a
    `.fetched` marker; `snapshot_download` of `*.wav` in `stage_data`; a prepare entry
@@ -304,8 +316,8 @@ Suggested split of about 49 machine hours (spot at $5.84):
 | step | hours |
 |---|---|
 | check, downloads, prepare (new machine) | 4 |
-| teacher pairs into thousands of voices | 5 |
-| training (from best.pt, with the new data) | 32 |
+| teacher pairs (28,000 planned, about 29,000 an hour) | 1 to 2 |
+| training (from best.pt, with the new data; the listenings every 2 h are paid for out of these hours) | 33 |
 | end pick, head-to-head, blind pack, pushes | 3 |
 | spare for a spot preemption (a new machine prepares again) or slow downloads | 5 |
 
@@ -360,17 +372,40 @@ Measured afterwards (both songs separated again with HT-Demucs, 5 s windows, Wav
 | pitch | +12.0 semitones in every window; the converted lead sings at a median 356 Hz (277 to 553) |
 | level wobble at 4 to 12 Hz (tremolo) | **1.41 times the original's** (median per window): the "wobbly" sound |
 | narrow steady tones (beeps) at 2.5 to 8 kHz not in the original | 2.5 s in all; most at 0:35 to 0:45, 1:35, 1:55, some at 0:05 to 0:15 |
-| lead level | 6.8 dB below the original's lead, 8 to 15 dB below in the intro |
+| level | the whole mix came back 5.3 dB quieter than the original; the lead against the band is within about 0.6 dB of the original's balance (corrected: an earlier reading of "the lead 6.8 dB low" compared the two leads without the mixes' own levels) |
 | loudness contour | follows the original (correlation 0.85; loudest tenth +9.0 dB against +7.7 dB) |
 | harmonics-to-noise | 7.0 dB against the original's 4.8 dB: by this measure not noisier; the rasp heard is more likely the octave move and the tremolo than breath noise |
 
 So the voice barely changed (the original singer leaks through nearly everywhere, not only in the failed chunk),
-the octave move put a male lead in a high tenor/falsetto range, the tremolo is added by the model, and the lead
-went back into the mix too quietly. The swap reports placing the lead "where the original lead sat": check that
-level match, since measured it sits about 7 dB low.
+the octave move put a male lead in a high tenor/falsetto range, and the tremolo is added by the model. The lead
+sits where the original lead sat against the band; it is the whole result that is quieter.
 
 The test to repeat after each change: the same song into the same voice, with `--key none` and `TRIES = 3`, heard
 by the owner, plus the numbers (voice match, warble, loudness-contour correlation, beeps found).
+
+## 4d. What 2.9.7 built from this plan (TRISTREAM.md section 23)
+
+| asked for | in 2.9.7 | measured |
+|---|---|---|
+| no octave move from a short reference sung high (4b, 2) | `key.long_runs`, `key.plan_key`; `VOICE_KIND` in the convert cell | the song: +12 semitones before, 0 now; beeps 0.98 s to 0.10 s in 50 s; loudness contour 0.81 to 0.948 |
+| the WavLM judge everywhere, no silent fallback (4, 3) | loads without torchaudio; `JudgeUnavailable`; checked before the run | unit tests; not yet run on a B300 |
+| best of N by WavLM, not the model's encoder (4, 4) | the encoder no longer picks tries | 4 conversions: first take 0.736, average take 0.743, the 2.9.7 pick 0.726, the encoder's pick 0.744, best take 0.765. No gain from three tries either way |
+| the end pick tries strength 1.5 and 2.0 (4, 5) | saved with the weights (`use_settings`) when better and no high falls | tests; not yet on real weights |
+| male and female at every score (4, 6) | every listening, the pick, the head-to-head; a locked high for each | |
+| GTSinger (4, 2) | fetched from the Hub, names of its own for each take, non-commercial gating, CC BY-NC-SA on the card | a real sample of the set through fetch and prepare; the whole 36 GB not yet |
+| each high score stays (the owner, 5 December) | the lock: `voice.pt`, `--listen-hours`, `eval/listen.json`; the suite's `bench/records.json` | a scripted stage end: 2.9.6 hands on weights with the voice up and the clarity down 1 dB, 2.9.7 hands on the weights that hold every high |
+| the next model of the family | `--release 2.1`: back to best.pt once more, the teacher plans again | tests |
+| where a chunk fell back (4b, 4) | the report gives its time and the gates it failed | the retry with more tries and a lower strength is not built |
+
+Still open after 2.9.7, each with its reason in TRISTREAM.md 23.6: the retry of a failed chunk, the rule for breath
+and grit from a short reference, dynamics that follow the take, stereo output, a stop rule that reads the
+listenings, a loss that asks for the judge's voice, and `register.tract_scale`, which reads the woman of the
+listening pairs as a longer vocal tract than the man (1.239 against 0.784) and is used by voice hiding and by the
+register plan.
+
+The song after the octave fix (50 s, the same weights and reference): voice against the voice asked for 0.548,
+against the singer of the take 0.883. With the melody where the singer sang it, the result is heard as the
+singer. No setting at conversion changes that; it is what the 2.1 run is for.
 
 ## 4c. Later features (not in the voice-match run): better effects, detection
 

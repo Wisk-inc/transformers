@@ -28,8 +28,11 @@ VIBRATO = 1.0       # 0 to 2: 0 no vibrato, 1 as sung, 2 twice as deep
 TUNE = 0.0          # 0 to 1: pitch correction. 0 as sung, 0.3 a light touch, 1 hard snaps (the Auto-Tune sound)
 TUNE_SPEED_MS = 20  # how fast a corrected note reaches its pitch: 0 robotic, 20 tight, 80 soft
 STEADY = True       # True: the pitch tracker's jitter is taken off held notes first
-TRIES = 3           # 1 to 8: each stretch is sung this many times and the one nearest the new voice is kept
-                    # (on a CPU, 1 is three times faster than 3)
+TRIES = 3           # 1 to 8: each stretch is sung this many times, and the one kept is the one that holds the
+                    # words, the pitch and the consonants best and is heard nearest the new voice (by WavLM's
+                    # speaker verification; the report says so when it could not be loaded). Measured on four
+                    # conversions, three tries came out no nearer the voice than one: they guard the words and
+                    # the pitch. On a CPU, 1 is three times faster than 3
 
 # the song around the voice
 KEY = "octave"      # "octave": moved by whole octaves to suit the voice, in the song's key; "free": any interval, the
@@ -40,7 +43,7 @@ BACKING = "keep"    # harmonies and doubles of a stereo song: "keep" as they are
 VOCAL_DB = None     # how many dB the voice sits above the band; None: where the original lead sat
 SIZE = "ts-765m"
 MODEL = "auto"      # "auto": the training run's own folder when this is the machine that trained it, else the repo
-HELIX = "2.9.6"
+HELIX = "2.9.7"
 
 import os
 import shutil
@@ -94,6 +97,8 @@ if installed() != HELIX:
 for module in ("torch", "soundfile", "huggingface_hub"):
     if not have(module):
         run(PIP + [module])
+if not have("transformers"):  # the ear that hears the voice of each try (WavLM); the report says when it is missing
+    run(PIP + ["transformers"])
 if not have("demucs"):  # the song separator (MIT): without it a full song would be sung as if it were a dry vocal
     run(PIP + ["demucs"])
 if not have("demucs"):

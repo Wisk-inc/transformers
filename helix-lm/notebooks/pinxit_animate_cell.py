@@ -20,7 +20,7 @@ LINES = "brush pen"                       # brush pen (bold anime lines), pen (f
 TIMING = 2                                # most movement drawn on 1s, 2s or 3s (fast action is always on ones)
 OUT_FPS = 24                              # frames a second of the video written out
 OUT = "auto"                              # auto: /workspace/pinxit_animations, else your home folder
-HELIX = "2.9.6"
+HELIX = "2.9.7"
 
 import os
 import subprocess

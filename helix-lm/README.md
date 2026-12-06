@@ -265,6 +265,17 @@ and fallbacks (`docs/TRISTREAM.md` section 12):
   singing-only evaluation; round three (section 14): a sustain-aware alignment prior for melismas, a codebook
   register audit with high-register oversampling, rooms and EQ on every training input against dry targets,
   a per-frame formant curve with a pop detector, and a two-block look-ahead switched on before drops;
+* **2.9.7**: a real song, and scores that only go up ([docs/TRISTREAM.md](docs/TRISTREAM.md) section 23). A voice
+  shown by ten seconds of held notes no longer sends a song up an octave (on the song it was found with: +12
+  semitones before, 0 now, and the beeps that came with it 0.98 s to 0.10 s in 50 s). The voice judge loads without
+  torchaudio, and where it cannot be loaded nothing takes its place unasked. During training the averaged weights
+  are heard every two hours on the same held-out conversions and the same noise, and they are kept (`voice.pt`)
+  only when no score falls under its high and at least one rises: the voice (men's and women's apart), the words,
+  the consonants, the clarity, the notes lost, the tone and the pitch. The end of training hands those weights on,
+  with the strength they convert best at. `--release` names the next model of the family (TriStream-2.1), which
+  goes on from best.pt once more with new teacher pairs, and GTSinger (20 singers, CC BY-NC-SA 4.0) joins the
+  non-commercial training sets. Measured and not hidden: three tries picked by the judge gave no gain in voice
+  over one on four conversions, and two real takes of one singer score 0.81 by the judge at the median;
 * **2.9.6**: two traps closed ([docs/TRISTREAM.md](docs/TRISTREAM.md) section 22.8). No pick may buy a better
   voice with blurred words or consonants, and hiding the singer heard is kept only when it costs neither, judged on
   every held-out pair. The pick and the evaluation hear every held-out singer sung into every other (20
