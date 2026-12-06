@@ -2293,6 +2293,14 @@ def rehearse(args) -> None:
             write_wave(spoken / f"EN_B00000_S0000{speaker}_W00000{take}.wav",
                        voice(3.5, 105.0 + 22 * speaker, 100 + 2 * speaker + take), rate)  # fmt: skip
     (spoken / ".extracted").write_text("rehearsal")
+    if noncommercial(args) and source_taken(args, "ace-opencpop"):
+        # three voices of an ACE set that sing two takes alike: the lesson on takes sung alike is run too
+        for singer in range(3):
+            for take in range(2):
+                name = ace_take_name("aceo", f"s{singer + 1:02d}", "2001", [3 * take + 3, 3 * take + 5])
+                path = scratch / "raw" / "ace-opencpop" / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                write_wave(path, voice(3.0 + take, 130.0 * 1.3**singer, 300 + 10 * singer + take), rate)
     quick = copy.copy(args)
     quick.root, quick.hf_repo, quick.force = str(scratch), "", False
     quick.pretrained_file = str(Path(args.root) / "codec" / "codec.pt")  # the run's own weights: nothing to fetch
@@ -5613,20 +5621,61 @@ def stage_train(args) -> None:
                 return made, take, voice, row["voice"]["singer"], technique, True
         return None
 
+    # the ACE sets (2.9.8): one phrase in many voices, with the same timing. Two takes of it, by two singers the
+    # model trains on, are a conversion lesson with nothing made up in it: one take is heard, the other asked for
+    sung_alike: dict[str, list[int]] = {}
+    for i in train_idx:
+        phrases = same_phrases(Path(records[i]["path"]))
+        if phrases:
+            sung_alike.setdefault(phrases, []).append(i)
+    alike = [group for group in sung_alike.values() if len({tags[i].singer for i in group}) >= 2]
+    sung_alike.clear()
+    if float(getattr(args, "parallel_share", 0.0)) <= 0:
+        alike = []
+
+    def parallel_lesson(gen):
+        """One lesson from two takes of the same phrases by two singers: ``(asked for, heard, shown, singer,
+        technique, False)``, the two cut at the same place. None when a file does not read, the two are not of one
+        length (they would not line up), or the singer asked for has no other take to be shown by."""
+        group = alike[int(torch.randint(0, len(alike), (), generator=gen))]
+        heard_in = group[int(torch.randint(0, len(group), (), generator=gen))]
+        others = [i for i in group if tags[i].singer != tags[heard_in].singer]
+        asked_in = others[int(torch.randint(0, len(others), (), generator=gen))]
+        pick = another_clip(by_singer.get(tags[asked_in].singer) or [], asked_in, gen)
+        if pick is None or pick == asked_in:
+            return None
+        heard, asked = readable(vocal_of(records[heard_in])), readable(vocal_of(records[asked_in]))
+        shown = readable(vocal_of(records[pick]))
+        if heard is None or asked is None or shown is None or abs(heard.numel() - asked.numel()) > hop:
+            return None
+        length = min(heard.numel(), asked.numel())
+        start = int(torch.randint(0, max(1, length - need + 1), (), generator=gen))
+        heard, asked = (fit_length(wave[start : min(length, start + need)], need) for wave in (heard, asked))
+        return asked, heard, shown, tags[asked_in].singer, tags[asked_in].technique, False
+
     def make_pairs(gen, n: int):
         """``n`` lessons from the teacher's pairs, in the shape of :func:`make_batch` with what is heard added.
         Forward (the pair allows it, and --distill-forward of the time): the real take is heard, the other voice
         is shown, the rendition is asked for. Otherwise the rendition is heard, another clip of the take's own
         singer is shown, and the real take is asked for."""
+        return heard_lessons(gen, n, pair_lesson, "9 pairs in a row could not be read or used: are teacher/ and "
+                                                  "prepared/ still on the disk?")  # fmt: skip
+
+    def make_parallel(gen, n: int):
+        """``n`` lessons from takes of the same phrases in two voices (:func:`parallel_lesson`), in the shape of
+        :func:`make_pairs`."""
+        return heard_lessons(gen, n, parallel_lesson, "9 takes sung alike in a row could not be read or used: is "
+                                                      "the prepared folder still on the disk?")  # fmt: skip
+
+    def heard_lessons(gen, n: int, draw, gone: str):
         waves, heards, references, singers, techniques, forwards = [], [], [], [], [], []
         while len(waves) < n:
-            for _ in range(9):  # another pair in the place of one whose files do not read, or cannot teach
-                made_ = pair_lesson(gen)
+            for _ in range(9):  # another one in the place of one whose files do not read, or that cannot teach
+                made_ = draw(gen)
                 if made_ is not None:
                     break
             else:
-                raise OSError("9 pairs in a row could not be read or used: are teacher/ and prepared/ still on the "
-                              "disk?")  # fmt: skip
+                raise OSError(gone)
             target, heard, shown, who, technique, forward = made_
             waves.append(target)
             heards.append(heard)
@@ -6286,6 +6335,23 @@ def stage_train(args) -> None:
             "what is asked for is a recording")  # fmt: skip
     elif args.distill_share > 0 and teacher_on(args):
         log("train: no pairs from the teacher on this machine; every lesson is from recordings")
+    parallel_feed, parallel_share = None, 0.0
+    if alike:
+        # not more than the conversion batches the teacher's pairs leave
+        parallel_share = min(float(args.parallel_share), 1.0 - (distill_share if pair_feed is not None else 0.0))
+        try:
+            parallel_feed = Prefetcher(make_parallel, lambda: sizer.size, chunk=8,
+                                       workers=max(1, prefetch.workers // 4), seed=step + 11, device=device,
+                                       mode=args.loader_mode)  # fmt: skip
+        except BaseException:  # the other feeders' workers are stopped too: a retry starts its own
+            prefetch.close()
+            if pair_feed is not None:
+                pair_feed.close()
+            raise
+        log(f"train: {len(alike):,} takes are sung alike by two or more of the "
+            f"{len({tags[i].singer for group in alike for i in group})} voices of the ACE sets; "
+            f"{parallel_share:.1%} of the conversion batches hear one voice sing a take and are asked for another "
+            "voice's take of it, shown by another take of that voice (--parallel-share)")  # fmt: skip
     if args.fx_share > 0 or args.tuned_share > 0:
         log(f"train: in the conversion batches, {args.fx_share:.0%} of the clips are heard as a produced vocal (pitch "
             "correction, saturation, telephone EQ, compression, chorus or double, echoes and throws, a hall or a "
@@ -6295,7 +6361,7 @@ def stage_train(args) -> None:
         last_share = -1.0
         watch = Watch("train", device)
         counts = dict.fromkeys(("convert", "prompt", "transposed", "cycled", "heard", "pairs", "forward", "backed",
-                                "produced", "tuned"), 0)  # fmt: skip
+                                "produced", "tuned", "parallel"), 0)  # fmt: skip
         cycle_failures, reads, first_step, oom_in_a_row = 0, 0.0, step, 0
         # an early end decided before a stop or a session's end is kept, with these very hours asked for
         finished_at = float(ended) if ended is not None and hours_match(float(ended), budget.hours, True) else None
@@ -6360,34 +6426,46 @@ def stage_train(args) -> None:
                  if isinstance(m, torch.nn.modules.batchnorm._BatchNorm) and m.track_running_stats]  # fmt: skip
         # the rehearsal runs one of each kind of lesson whatever its seconds are: a lesson that was never run there
         # would first run hours into the paid run
-        while finished_at is None and (keep_going(budget, root) or one_more(args, step - first_step, root, least=4)):
+        # (four of them, and six when there are takes sung alike: the fifth step is that lesson)
+        lessons_shown = 6 if parallel_feed is not None else 4
+        while finished_at is None and (keep_going(budget, root)
+                                       or one_more(args, step - first_step, root, least=lessons_shown)):  # fmt: skip
             progress = budget.elapsed / max(budget.hours, 1e-6)
             share = speech_share_at(progress, args.speech_share_start, args.speech_share_end)
             if abs(share - last_share) >= 0.05:  # re-derive the sampler as the curriculum moves (in place: shared)
                 # the teacher's pairs are all sung: the recordings carry more speech so that the batches hold the
                 # share asked for (until 2.9.2 they held about three quarters of it)
                 drawn = share
-                if pair_feed is not None:
-                    drawn = min(1.0, share / max(1e-6, 1.0 - args.convert_share * distill_share))
+                all_sung = (distill_share if pair_feed is not None else 0.0) + parallel_share
+                if all_sung > 0:  # (the takes sung alike are all sung too)
+                    drawn = min(1.0, share / max(1e-6, 1.0 - args.convert_share * all_sung))
                 weights.copy_(mixture_weights(train_tags, drawn, boost=boost, capped=renditions, cap=ace_cap))
                 last_share = share
                 log(f"curriculum: speech share now {share:.0%}"
-                    + (f" ({drawn:.0%} of the recordings drawn: the teacher's pairs are all sung)"
-                       if drawn != share else ""))  # fmt: skip
+                    + (f" ({drawn:.0%} of the recordings drawn: the lessons that are heard in one voice and asked "
+                       "for in another are all sung)" if drawn != share else ""))  # fmt: skip
             lr_now = cosine_rate(step - warm_from, progress, warm_steps, args.lr_floor)  # (``rate``: the frames')
             set_rates((optimizer,), full, lr_scale * lr_now)
             # in the rehearsal the first steps are one of each lesson, so that none is left to a draw: a conversion
             # with a prompt, transposed, heard in another voice; an edit; a pair from the teacher; an edit
-            each = getattr(args, "every_lesson", False) and step - first_step < 4
+            each = getattr(args, "every_lesson", False) and step - first_step < lessons_shown
             convert = (step - first_step) % 2 == 0 if each else float(torch.rand(())) < args.convert_share
-            paired = convert and pair_feed is not None and (
-                step - first_step == 2 if each else float(torch.rand(())) < distill_share
-            )
+            paired = parallel = False
+            if each:
+                paired = convert and pair_feed is not None and step - first_step == 2
+                parallel = convert and parallel_feed is not None and step - first_step == 4
+            elif convert and (pair_feed is not None or parallel_feed is not None):
+                # one draw decides: the teacher's pairs take their share, the takes sung alike the share after it
+                drawn_at = float(torch.rand(()))
+                edge = distill_share if pair_feed is not None else 0.0
+                paired = drawn_at < edge
+                parallel = parallel_feed is not None and edge <= drawn_at < edge + parallel_share
             heard_as, forwards = None, []
-            if paired:
+            if paired or parallel:
                 (wave, accents, singers, rows, loss_weights, techniques, references, heard_as,
-                 forwards) = pair_feed.get()  # fmt: skip
+                 forwards) = (parallel_feed if parallel else pair_feed).get()  # fmt: skip
                 heard_as = heard_as.to(device, non_blocking=True)
+                paired = True  # from here on both are one kind: heard in one voice, asked for in another
             else:
                 wave, accents, singers, rows, loss_weights, techniques, references = prefetch.get()
             wave = wave.to(device, non_blocking=True)
@@ -6593,7 +6671,10 @@ def stage_train(args) -> None:
             counts["prompt"] += int(prompted)
             counts["transposed"] += int(abs(transpose - 1.0) > 0.01)
             counts["cycled"] += cycled
-            if paired and not counts["pairs"]:
+            if parallel and not counts["parallel"]:
+                log(f"train: the first lesson on takes sung alike: {rows} clips heard in one voice of the ACE sets "
+                    "and asked for in another")  # fmt: skip
+            elif paired and not parallel and not counts["pairs"]:
                 log(f"train: the first lesson on pairs from the teacher: {rows} clips, {int(sum(forwards))} of them "
                     "asked for the teacher's rendition and the others for the real take")  # fmt: skip
             if backed and not counts["backed"]:
@@ -6603,7 +6684,8 @@ def stage_train(args) -> None:
                     "correction, colour, chorus, echoes or a hall, and asked for dry")  # fmt: skip
             if tuned and not counts["tuned"]:
                 log(f"train: the first lesson in a pitch-corrected voice: {tuned} of {rows} clips sung with snaps")
-            counts["pairs"] += int(paired)
+            counts["pairs"] += int(paired and not parallel)
+            counts["parallel"] += int(parallel)
             counts["forward"] += int(sum(forwards))
             counts["backed"] += int(backed)
             counts["produced"] += produced
@@ -6630,6 +6712,7 @@ def stage_train(args) -> None:
                     f"conversion steps, {counts['prompt']} with a prompt, {counts['transposed']} transposed, "
                     f"{counts['cycled']} clips heard in another voice, {counts['pairs']} steps on the teacher's "
                     f"pairs ({counts['forward']} clips of them asked for the teacher's rendition), "
+                    f"{counts['parallel']} steps on takes sung alike in two voices, "
                     f"{counts['backed']} steps with a second voice under the lead, {counts['produced']} clips heard "
                     f"as a produced vocal, {counts['tuned']} sung pitch-corrected)")  # fmt: skip
                 # after the save, before the push: what it keeps goes to the Hub with this push. Not once a stop
@@ -6646,7 +6729,9 @@ def stage_train(args) -> None:
                         f"{budget.remaining:.1f} h before its hours do, and best.pt is the model. "
                         "--patience-hours 0 trains to the end")  # fmt: skip
                     break
-    finally:  # the pairs' feeder first: each gives torch back the threads it found, the first one last
+    finally:  # the pairs' feeders first: each gives torch back the threads it found, the first one last
+        if parallel_feed is not None:
+            parallel_feed.close()
         if pair_feed is not None:
             pair_feed.close()
         prefetch.close()
@@ -8023,6 +8108,11 @@ def main(argv: list[str] | None = None) -> int:
         "--distill-forward", type=float, default=0.5,
         help="train: share of a pair batch asked for the teacher's rendition; the rest are asked for the real take",
     )
+    parser.add_argument(
+        "--parallel-share", type=float, default=0.1,
+        help="train: share of the conversion batches that hear one voice of the ACE sets sing a take and are asked "
+        "for another voice's take of the same phrases (0: none; there are none without those sets)",
+    )  # fmt: skip
     parser.add_argument("--train-hours", type=float, default=200.0)
     parser.add_argument("--clip-seconds", type=float, default=12.0)
     parser.add_argument("--batch", type=int, default=0, help="clips per step; 0 = auto (largest that fits)")

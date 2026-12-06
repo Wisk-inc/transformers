@@ -622,6 +622,107 @@ def test_the_ace_sets_are_taken_only_when_asked_for_and_never_held_out(tmp_path)
     assert abs(float(alone.sum()) - 1.0) < 1e-5                         # nothing else to draw: left as it is
 
 
+# ---------------------------------------- a take in one voice is heard, the same take in another asked for --
+def _ace_take(voice: int, take: int, seconds: float = 3.0, longer: int = 0) -> torch.Tensor:
+    """A made-up take: voice ``voice`` holds one pitch, and take ``take`` is silent in its ``take``-th third."""
+    n = int(seconds * SR) + longer
+    wave = 0.4 * torch.sin(2 * math.pi * (150.0 * 1.5**voice) * torch.arange(n) / SR)
+    third = int(seconds * SR) // 3
+    wave[take * third : (take + 1) * third] = 0.0
+    return wave
+
+
+def _pitch(wave: torch.Tensor) -> float:
+    """Hz of a held tone with silences in it, from the zero crossings of its sounding part."""
+    sounding = wave[wave.abs() > 1e-4]
+    loud = (wave.abs() > 1e-4).float().mean()
+    crossings = ((wave[:-1] <= 0) & (wave[1:] > 0)).sum()
+    return float(crossings / (wave.numel() * loud / SR)) if sounding.numel() else 0.0
+
+
+def _silent(wave: torch.Tensor) -> torch.Tensor:
+    """Which hundredths of a second of a take are silent."""
+    step = SR // 100
+    return wave[: wave.numel() // step * step].reshape(-1, step).abs().amax(-1) < 1e-4
+
+
+def test_takes_sung_alike_teach_conversion_from_one_voice_to_another(tmp_path, monkeypatch):
+    import helix_lm.scripts.tristream_molab as molab
+    from helix_lm.audio.data import write_wave
+
+    root, train, said, _ = _a_run_handed_on(tmp_path, monkeypatch)
+    folder = root / "prepared" / "raw_ace-opencpop"
+    folder.mkdir(parents=True)
+    clips = []
+
+    def take(voice, number, **how):
+        stem = Path(molab.ace_take_name("aceo", f"s{voice + 1:02d}", "2001", [3 * number + 3, 3 * number + 5])).stem
+        write_wave(folder / f"{stem}.vocal.wav", _ace_take(voice, number, **how), SR)
+        clips.append({"path": f"raw/ace-opencpop/{stem}.wav", "accepted": True,
+                      "tags": {"singer": f"ace-opencpop/s{voice + 1:02d}", "technique": "plain", "f0_high": 500.0,
+                               "f0_low": 150.0, "accent": "unknown", "domain": "singing"}})  # fmt: skip
+
+    for voice in range(3):          # three voices sing takes 0 and 1 alike
+        for number in range(2):
+            take(voice, number)
+    take(3, 0)                      # a fourth voice has one take: it can be heard, and never asked for
+    take(0, 2)                      # a take only one voice sings: no lesson in it
+    take(1, 2, longer=SR // 2)      # ... and its other voice's is half a second longer: the two do not line up
+    (folder / "manifest.json").write_text(json.dumps({"clips": clips}))
+    seen, real = [], molab.Prefetcher
+
+    class Watching(real):
+        def __init__(self, make, *given, **named):
+            inner = make
+
+            def watched(gen, n):
+                out = inner(gen, n)
+                if inner.__name__ == "make_parallel":
+                    seen.append(out)
+                return out
+
+            super().__init__(watched, *given, **named)
+
+    monkeypatch.setattr(molab, "Prefetcher", Watching)
+    licensed = ("--listen-hours", "0", "--train-on-noncommercial")
+    assert train(0.004, *licensed, "--parallel-share", "1.0") == 0, "\n".join(said[-20:])
+    text = "\n".join(said)
+    # (three takes have two voices or more; one of them is of two lengths, which shows only when it is read)
+    assert "3 takes are sung alike by two or more of the 4 voices of the ACE sets" in text
+    assert "100.0% of the conversion batches hear one voice sing a take" in text
+    assert "train: the first lesson on takes sung alike: 2 clips heard in one voice" in text
+    assert "9 clips are a synthesizer's renditions (the ACE sets, 4 voices)" in text
+    assert seen, "no lesson on takes sung alike was drawn"
+    pitches = [150.0 * 1.5**voice for voice in range(4)]
+    asked_voices, heard_voices = set(), set()
+    for asked, _, _, rows, _, _, references, heard, forwards in seen:
+        assert rows == asked.shape[0] == heard.shape[0] == references.shape[0] and not any(forwards)
+        for wanted, given, shown in zip(asked, heard, references, strict=True):
+            a, h, r = _pitch(wanted), _pitch(given), _pitch(shown)
+            voice = min(range(4), key=lambda v: abs(pitches[v] - a))
+            other = min(range(4), key=lambda v: abs(pitches[v] - h))
+            assert abs(pitches[voice] - a) < 8 and abs(pitches[other] - h) < 8, (a, h)
+            assert voice != other                                  # two voices,
+            assert torch.equal(_silent(wanted), _silent(given))    # the same take, cut at the same place,
+            assert abs(pitches[voice] - r) < 8                     # shown by the voice that is asked for,
+            assert not torch.equal(shown, wanted[: shown.numel()])  # and never by the very take asked for
+            asked_voices.add(voice)
+            heard_voices.add(other)
+    assert asked_voices <= {0, 1, 2}        # the voice with one take is never asked for (nothing to show it by)
+    counted = [line for line in said if "steps on takes sung alike in two voices" in line]
+    assert counted and " 0 steps on takes sung alike" not in counted[-1]
+    # with no share asked for there is no such lesson, and the stage trains as it did
+    said.clear()
+    seen.clear()
+    assert train(0.006, *licensed, "--parallel-share", "0") == 0, "\n".join(said[-20:])
+    assert not seen and "takes are sung alike" not in "\n".join(said)
+    # and without the licensed sets asked for, the takes are not trained on at all
+    said.clear()
+    assert train(0.008, "--listen-hours", "0") == 0, "\n".join(said[-20:])
+    assert any("raw_ace-opencpop: licensed for non-commercial use only; left out" in line for line in said)
+    assert "a synthesizer's renditions" not in "\n".join(said)
+
+
 def test_the_data_stage_fetches_the_ace_sets_with_the_hours_asked_for(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
@@ -677,3 +778,31 @@ def test_the_data_stage_fetches_the_ace_sets_with_the_hours_asked_for(tmp_path, 
     assert [name for name, *_ in asked] == ["ace-kising"]
     assert any("ace-opencpop: 44 GB" in line and "over --max-gb 20" in line for line in said)
 
+
+def test_the_rehearsal_runs_a_lesson_on_takes_sung_alike_when_the_run_takes_the_ace_sets(tmp_path, monkeypatch):
+    import helix_lm.scripts.tristream_molab as molab
+
+    for name, value in (("HELIX_SESSION_HOURS", "0"), ("HELIX_REHEARSAL_SECONDS", "1"), ("HELIX_FORCE_BF16", "1"),
+                        ("HELIX_SKIP_DISK_CHECK", "1"), ("HELIX_ALLOW_CPU", "1"),
+                        ("HELIX_LISTEN_JUDGE", "encoder")):  # fmt: skip
+        monkeypatch.setenv(name, value)
+    said = []
+    monkeypatch.setattr(molab, "log", lambda *parts: said.append(" ".join(map(str, parts))))
+    monkeypatch.setattr(molab, "hub_set_files", _listed)
+    common = ["--root", str(tmp_path), "--hf-repo", "", "--emilia-hours", "0", "--skip", "vocalset", "slakh2100",
+              "dagstuhl-choirset", "esmuc", "gtsinger", "--size", "ts-tiny", "--batch", "4", "--loader-mode",
+              "thread", "--loader-workers", "2", "--clip-seconds", "4", "--teacher", "none", "--backend", "own",
+              "--stage", "check", "--train-on-noncommercial"]  # fmt: skip
+    assert molab.main(common) == 0, "\n".join(said)[-3000:]
+    text = "\n".join(said)
+    assert "every training stage ran, saved and resumed" in text
+    assert "preparing raw/ace-opencpop: 6 files" in text and "50 clips accepted" in text   # 44 and the six takes
+    assert "2 takes are sung alike by two or more of the 3 voices of the ACE sets" in text
+    assert "train: the first lesson on takes sung alike: 4 clips heard in one voice" in text
+    assert not (tmp_path / "rehearsal").exists()
+    # with no hours of the sets asked for, the rehearsal has no such takes and no such lesson, as before
+    said.clear()
+    (tmp_path / "markers" / "check").unlink()
+    assert molab.main([*common, "--ace-hours", "0"]) == 0, "\n".join(said)[-3000:]
+    text = "\n".join(said)
+    assert "44 clips accepted" in text and "takes sung alike" not in text
