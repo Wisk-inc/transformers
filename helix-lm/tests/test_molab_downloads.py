@@ -181,9 +181,11 @@ def test_data_stage_is_complete_only_with_every_source_on_disk(tmp_path, monkeyp
     # the two choir sets and GTSinger (2.9.7) are licensed for non-commercial use: wanted only when the run was
     # told to train on them
     assert molab.missing_sources(tmp_path, SimpleNamespace(skip=[], emilia_hours=300.0)) == ["vocalset"]
-    assert molab.missing_sources(tmp_path, args) == ["vocalset", "dagstuhl-choirset", "esmuc", "gtsinger"]
+    # (and M4Singer and OpenSinger since 2.9.9)
+    licensed = ["dagstuhl-choirset", "esmuc", "gtsinger", "m4singer", "opensinger"]
+    assert molab.missing_sources(tmp_path, args) == ["vocalset", *licensed]
     assert molab.complete(tmp_path, "data", args) is False
-    for name in ("vocalset", "dagstuhl-choirset", "esmuc", "gtsinger"):
+    for name in ("vocalset", *licensed):
         marker = tmp_path / "raw" / name / "extracted" / name / ".extracted"
         marker.parent.mkdir(parents=True)
         marker.write_text("done")
@@ -390,7 +392,8 @@ def test_the_data_stage_run_twice_downloads_nothing_the_second_time(tmp_path, mo
         # told to train on the non-commercial sets too: now they are fetched (GTSinger, a non-commercial set
         # since 2.9.7, comes from the Hub and has its own tests in test_review_297: it is skipped here)
         args.train_on_noncommercial = True
-        args.skip = [*args.skip, "gtsinger"]
+        # (and M4Singer and OpenSinger, 2.9.9, which come from Google Drive: test_review_299)
+        args.skip = [*args.skip, "gtsinger", "m4singer", "opensinger"]
         molab.stage_data(args)
         assert len(served) == 3
     finally:

@@ -300,6 +300,9 @@ def _check(tmp_path, monkeypatch, files, *more, skip=()):
         {"name": "a.zip", "size": 10, "url": "http://x/a.zip", "checksum": "", "licence": "cc-by-nc-4.0"}])
     monkeypatch.setattr(molab, "first_bytes", lambda url: (4096, 1.0))
     monkeypatch.setattr(molab, "hub_set_files", files)
+    # (2.9.9's two sets are asked of Google Drive, which answers here: test_review_299 has what happens when not)
+    sizes = {info["drive"]: info["bytes"] for info in molab.NONCOMMERCIAL_SOURCES.values() if "drive" in info}
+    monkeypatch.setattr(molab, "drive_answers", lambda file_id: sizes[file_id])
     code = molab.main(["--root", str(tmp_path), "--hf-repo", "", "--emilia-hours", "0", "--skip", "vocalset",
                        "slakh2100", *skip, "--size", "ts-tiny", "--teacher", "none", "--backend", "own",
                        "--stage", "check", "--no-rehearsal", "--train-on-noncommercial", "--retries", "0",
@@ -755,7 +758,8 @@ def test_the_data_stage_fetches_the_ace_sets_with_the_hours_asked_for(tmp_path, 
     monkeypatch.setattr(molab, "fetch_ace", fetch)
     monkeypatch.setattr(molab, "fetch_gtsinger", lambda *given: pytest.fail("GTSinger is skipped here"))
     args = SimpleNamespace(root=str(tmp_path), max_gb=50.0, emilia_hours=0.0, include_research=False, hf_repo="",
-                           skip=["vocalset", "slakh2100", "dagstuhl-choirset", "esmuc", "gtsinger"],
+                           skip=["vocalset", "slakh2100", "dagstuhl-choirset", "esmuc", "gtsinger", "m4singer",
+                                 "opensinger"],
                            data_attempts=1, train_on_noncommercial=True, ace_hours=30.0)  # fmt: skip
     (tmp_path / "uploads").mkdir()
     write_wave(tmp_path / "uploads" / "mine.wav", _voice(200.0, seconds=0.5), SR)   # singing is on the disk
@@ -797,9 +801,9 @@ def test_the_rehearsal_runs_a_lesson_on_takes_sung_alike_when_the_run_takes_the_
     monkeypatch.setattr(molab, "log", lambda *parts: said.append(" ".join(map(str, parts))))
     monkeypatch.setattr(molab, "hub_set_files", _listed)
     common = ["--root", str(tmp_path), "--hf-repo", "", "--emilia-hours", "0", "--skip", "vocalset", "slakh2100",
-              "dagstuhl-choirset", "esmuc", "gtsinger", "--size", "ts-tiny", "--batch", "4", "--loader-mode",
-              "thread", "--loader-workers", "2", "--clip-seconds", "4", "--teacher", "none", "--backend", "own",
-              "--stage", "check", "--train-on-noncommercial"]  # fmt: skip
+              "dagstuhl-choirset", "esmuc", "gtsinger", "m4singer", "opensinger", "--size", "ts-tiny", "--batch",
+              "4", "--loader-mode", "thread", "--loader-workers", "2", "--clip-seconds", "4", "--teacher", "none",
+              "--backend", "own", "--stage", "check", "--train-on-noncommercial"]  # fmt: skip
     assert molab.main(common) == 0, "\n".join(said)[-3000:]
     text = "\n".join(said)
     assert "every training stage ran, saved and resumed" in text

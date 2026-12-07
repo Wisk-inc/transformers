@@ -241,13 +241,15 @@ def test_licences_are_read_from_the_publisher_and_non_commercial_sets_are_left_o
     assert "no derivatives" in molab.licence_problem([{"licence": "cc-by-nd-4.0"}], True)
     # since 2.9.7 GTSinger (CC BY-NC-SA 4.0) is one of the non-commercial sets a run can be told to train on,
     # and since 2.9.8 the two ACE sets (CC BY-NC 4.0), which are taken only with hours of them asked for
-    assert set(molab.NONCOMMERCIAL_SOURCES) == {"dagstuhl-choirset", "esmuc", "gtsinger", "ace-opencpop",
-                                                "ace-kising"}  # fmt: skip
+    # and since 2.9.9 M4Singer and OpenSinger (CC BY-NC-SA), each one archive of its authors'
+    assert set(molab.NONCOMMERCIAL_SOURCES) == {"dagstuhl-choirset", "esmuc", "gtsinger", "m4singer", "opensinger",
+                                                "ace-opencpop", "ace-kising"}  # fmt: skip
     assert not set(molab.NONCOMMERCIAL_SOURCES) & set(molab.CLEAN_SOURCES)
     args = SimpleNamespace(skip=[], emilia_hours=0.0)
     assert molab.wanted_sources(Path("."), args) == ["vocalset"]
     args.train_on_noncommercial = True
-    assert molab.wanted_sources(Path("."), args) == ["vocalset", "dagstuhl-choirset", "esmuc", "gtsinger"]
+    assert molab.wanted_sources(Path("."), args) == ["vocalset", "dagstuhl-choirset", "esmuc", "gtsinger",
+                                                     "m4singer", "opensinger"]  # fmt: skip
     from helix_lm.music.data import MUSIC_SOURCES
 
     listed = {s.name: s for s in MUSIC_SOURCES}

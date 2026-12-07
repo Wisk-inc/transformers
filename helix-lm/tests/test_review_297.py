@@ -942,7 +942,7 @@ def test_gtsinger_is_trained_on_only_when_the_run_takes_non_commercial_sets(tmp_
     closed = SimpleNamespace(train_on_noncommercial=False, skip=[], emilia_hours=0)
     taken = SimpleNamespace(train_on_noncommercial=True, skip=["dagstuhl-choirset", "esmuc"], emilia_hours=0)
     assert "gtsinger" not in molab.wanted_sources(tmp_path, closed)
-    assert molab.wanted_sources(tmp_path, taken) == ["vocalset", "gtsinger"]
+    assert molab.wanted_sources(tmp_path, taken) == ["vocalset", "gtsinger", "m4singer", "opensinger"]  # (2.9.9)
     # prepared by a run that took it, and met by one that does not: left out, as the other such sets are
     folder = tmp_path / "prepared" / "raw_gtsinger"
     folder.mkdir(parents=True)
@@ -958,14 +958,15 @@ def test_gtsinger_is_trained_on_only_when_the_run_takes_non_commercial_sets(tmp_
     assert molab.prepared_records(tmp_path, closed) == []
     assert [r["tags"]["singer"] for r in molab.prepared_records(tmp_path, taken)] == ["gtsinger/EN-Alto-1"]
     # the disk the run asks for counts the set, its prepared takes, and the pairs asked for
-    plan = SimpleNamespace(emilia_hours=0.0, teacher_hours=1.0, teacher_pairs=0, size="ts-765m", skip=[],
+    more = ["m4singer", "opensinger"]  # (2.9.9's sets have their own sum in test_review_299)
+    plan = SimpleNamespace(emilia_hours=0.0, teacher_hours=1.0, teacher_pairs=0, size="ts-765m", skip=more,
                            train_on_noncommercial=False)  # fmt: skip
     plain = molab.disk_needed_gb(plan)
     plan.train_on_noncommercial = True
     assert molab.disk_needed_gb(plan) == pytest.approx(plain + 36.0 + 0.18 * 97)
     plan.teacher_pairs = 2 * 16098
     assert molab.disk_needed_gb(plan) == pytest.approx(plain + 36.0 + 0.18 * 97 + 12.9)
-    plan.skip = ["gtsinger"]
+    plan.skip = ["gtsinger", *more]
     assert molab.disk_needed_gb(plan) == pytest.approx(plain + 12.9)
 
 

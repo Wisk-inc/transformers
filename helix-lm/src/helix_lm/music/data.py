@@ -92,9 +92,13 @@ MUSIC_SOURCES: tuple[MusicSource, ...] = (
         "33 voices of a singing synthesizer and the singer they follow, the same phrases",
         "research",
     ),
-    MusicSource("opensinger", "request form", "singing", 50, "CC BY-NC-SA", False, "66 singers", "research"),
     MusicSource(
-        "m4singer", "request form", "singing", 29.8, "non-commercial", False, "20 singers, scores", "research"
+        "opensinger", "the authors' Google Drive", "singing", 50, "CC BY-NC-SA", False, "men and women, Mandarin pop",
+        "research",
+    ),
+    MusicSource(
+        "m4singer", "the authors' Google Drive", "singing", 29.8, "CC BY-NC-SA 4.0", False, "20 singers, scores",
+        "research",
     ),
     MusicSource("opencpop", "request form", "singing", 5.2, "CC BY-NC-ND", False, "1 singer, scores", "research"),
     MusicSource("popcs", "request form", "singing", 5.9, "CC BY-NC-SA", False, "", "research"),

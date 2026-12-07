@@ -80,11 +80,12 @@ AUDIO_SUFFIXES = (".wav", ".flac", ".mp3", ".ogg", ".m4a")
 
 STAGES = ("setup", "check", "data", "prepare", "codec", "refiner", "air", "teacher", "train", "eval", "push", "swap")
 PREPARE_FOLDERS = ("uploads", "raw/vocalset", "raw/dagstuhl-choirset", "raw/esmuc", "raw/gtsinger",
-                   "raw/ace-opencpop", "raw/ace-kising", "raw/emilia-yodas")  # fmt: skip
+                   "raw/m4singer", "raw/opensinger", "raw/ace-opencpop", "raw/ace-kising",
+                   "raw/emilia-yodas")  # fmt: skip
 #: prepared folders whose source is licensed for non-commercial use only (see NONCOMMERCIAL_SOURCES): never
 #: prepared or trained on unless --train-on-noncommercial is given
-NONCOMMERCIAL_FOLDERS = ("raw/dagstuhl-choirset", "raw/esmuc", "raw/gtsinger", "raw/ace-opencpop",
-                         "raw/ace-kising")  # fmt: skip
+NONCOMMERCIAL_FOLDERS = ("raw/dagstuhl-choirset", "raw/esmuc", "raw/gtsinger", "raw/m4singer", "raw/opensinger",
+                         "raw/ace-opencpop", "raw/ace-kising")  # fmt: skip
 
 # When things happen in training, counted in clips so that a bigger batch changes nothing (tests lower them).
 CODEC_DISC_AFTER = 5000 * 96            # codec: the discriminator joins after this many clips
@@ -337,8 +338,10 @@ def singer_split(tags) -> dict:
     # fifteen others (f4, m7, m8): a fifth of the singing that can be taught, never taught
     # The ACE sets' voices (2.9.8) are a synthesizer's: none is held out. What the model is held to, in the score
     # and in the listenings, stays people, and the same people as before those sets came
+    # M4Singer's and OpenSinger's singers (2.9.9) are all taught too: the hash would hold a twentieth of them out,
+    # and the validation score of a model trained on would then be of other singers than it was before
     return {s: "validation" if benchmark_singer(s)
-            else ("train" if str(s).startswith(("vocalset/", "ace-")) else side)
+            else ("train" if str(s).startswith(("vocalset/", "ace-", "m4singer/", "opensinger/")) else side)
             for s, side in split.items()}  # fmt: skip
 
 
@@ -2099,9 +2102,17 @@ def disk_needed_gb(args, root: Path | None = None) -> float:
     ace = sum(ace_share(getattr(args, "ace_hours", 0.0) or 0.0) * info["hours"]
               for name, info in NONCOMMERCIAL_SOURCES.items()
               if info.get("parquet") and noncommercial(args) and source_taken(args, name))  # fmt: skip
+    # M4Singer and OpenSinger (2.9.9): each one archive, on the disk beside what it unpacks to until it is deleted;
+    # the unpacked takes stay (raw/<set> holds second names for them), and their hours are prepared
+    archives = [info for name, info in NONCOMMERCIAL_SOURCES.items()
+                if "drive" in info and noncommercial(args) and source_taken(args, name)
+                and not (root is not None and (root / "raw" / name / ".fetched").exists())]  # fmt: skip
+    people = sum(info["hours"] for name, info in NONCOMMERCIAL_SOURCES.items()
+                 if "drive" in info and noncommercial(args) and source_taken(args, name))  # fmt: skip
     raw = max(0.0, 2.2 * shards + 6.0 + 0.17 * ace + (2.0 if ace else 0.0) - here("raw/**/*")) + (
-        max(0.0, 36.0 - here("hf/gtsinger/**/*.wav")) if songs else 0.0)  # fmt: skip
-    prepared = max(0.0, 0.18 * (shards * EMILIA_SHARD_HOURS + 12 + (97 if songs else 0) + ace)
+        max(0.0, 36.0 - here("hf/gtsinger/**/*.wav")) if songs else 0.0) + sum(
+        info["gb"] + info["unpacked_gb"] for info in archives)  # fmt: skip
+    prepared = max(0.0, 0.18 * (shards * EMILIA_SHARD_HOURS + 12 + (97 if songs else 0) + ace + people)
                    - here("prepared/**/*.wav"))  # fmt: skip
     size = getattr(args, "size", "ts-765m")
     checkpoints = max(0.0, 40.0 - here("codec/*.pt", "refiner/*.pt", "air/*.pt", f"runs/{size}/*.pt"))
@@ -2306,6 +2317,13 @@ def rehearse(args) -> None:
                 path = (scratch / "raw" / "ace-opencpop" / name).with_suffix(".wav")  # (write_wave writes WAV)
                 path.parent.mkdir(parents=True, exist_ok=True)
                 write_wave(path, voice(3.0 + take, 130.0 * 1.3**singer, 300 + 10 * singer + take), rate)
+    for name, takes in (("m4singer", ("Tenor-1_0a1b2c3d_0000", "Tenor-1_0a1b2c3d_0001")),
+                        ("opensinger", ("Woman-3_0a1b2c3d_0", "Woman-3_0a1b2c3d_1"))):  # fmt: skip
+        if noncommercial(args) and source_taken(args, name):  # two takes of a singer, named as the fetch names them
+            for take, stem in enumerate(takes):
+                path = scratch / "raw" / name / f"{stem}.wav"
+                path.parent.mkdir(parents=True, exist_ok=True)
+                write_wave(path, voice(3.0 + take, 150.0 if name == "m4singer" else 260.0, 400 + take), rate)
     quick = copy.copy(args)
     quick.root, quick.hf_repo, quick.force = str(scratch), "", False
     quick.pretrained_file = str(Path(args.root) / "codec" / "codec.pt")  # the run's own weights: nothing to fetch
@@ -2639,6 +2657,32 @@ def stage_check(args) -> None:
     for name, info in sources.items():
         if not source_taken(args, name) or name == "slakh2100" or source_on_disk(root / "raw" / name):
             continue
+        if "drive" in info:  # one archive on its authors' Google Drive, or the run's own copy of it on the Hub
+            repo = getattr(args, "sets_repo", "") or ""
+            try:
+                if repo and patiently(lambda info=info, repo=repo: sets_repo_has(repo, info["file"]),
+                                      f"check: {name}"):  # fmt: skip
+                    log(f"check: {name} answers ({info['file']}, {info['gb']:.0f} GB, the copy in {repo})")
+                    continue
+            except Exception as error:
+                log(f"check: {repo} did not say whether it holds {info['file']} ({type(error).__name__}: "
+                    f"{str(error)[:80]}); asking Google Drive")  # fmt: skip
+            try:
+                size = patiently(lambda info=info: drive_answers(info["drive"]), f"check: {name}", tries=2,
+                                 wait=20.0)  # fmt: skip
+                if size != info["bytes"]:
+                    raise OSError(f"the file there is {size:,} bytes, not the {info['bytes']:,} of the archive "
+                                  "this program knows")  # fmt: skip
+                where = f"a copy goes to {repo} once it is here" if repo else "no --sets-repo to keep a copy in"
+                log(f"check: {name} answers ({info['file']}, {info['gb']:.0f} GB on its authors' Google Drive; "
+                    f"{where})")  # fmt: skip
+            except Exception as error:
+                problems.append(failed(
+                    f"{name} (its authors' Google Drive, https://{info['page']})", error,
+                    "Google Drive stops handing a file out for up to a day once many have fetched it. Run the "
+                    f"cell again later, or put {info['file']} into the dataset repo named with --sets-repo as "
+                    f"sets/{info['file']}, or pass --skip {name} to train without it", 100))  # fmt: skip
+            continue
         if "hub" in info:  # a set kept on the Hub (GTSinger, the ACE sets): it is listed there, with sound in it
             # (until 2.9.8 this asked Zenodo for a record the set does not have, and the KeyError that came of it
             # stopped every run that was told to train on the licensed sets, at its check)
@@ -2748,6 +2792,21 @@ NONCOMMERCIAL_SOURCES = {
     # shared under CC BY-NC-SA 4.0
     "gtsinger": {"hub": "AaronZ345/GTSinger", "gb": 36.0,
                  "note": "20 singers of 9 languages, 80 h of songs with techniques, CC BY-NC-SA 4.0"},
+    # 2.9.9: two sets of people singing Mandarin songs, each one archive on its authors' Google Drive, linked from
+    # their own pages (github.com/M4Singer/M4Singer and github.com/Multi-Singer/Multi-Singer.github.io, read on
+    # 2026-12-07: no form to fill in; "anyone who downloads this dataset will be deemed to agree to the dataset
+    # sharing license"). Google Drive stops handing a file out for up to a day once many have fetched it, and did
+    # on the day these were added: a copy kept in --sets-repo is asked first (fetch_archive_set).
+    # Sizes and counts are the archives' own, listed on 2026-12-07
+    "m4singer": {"drive": "1xC37E59EWRRFFLdG3aJkVqwtLDgtFNqW", "file": "m4singer.zip", "bytes": 8786016380,
+                 "gb": 8.8, "unpacked_gb": 11.2, "hours": 29.8, "singers": 20, "takes": 20896,
+                 "page": "github.com/M4Singer/M4Singer",
+                 "note": "20 singers of four voice types on 700 Mandarin songs, 30 h, CC BY-NC-SA 4.0"},
+    "opensinger": {"drive": "1EofoZxvalgMjZqzUEuEdleHIZ6SHtNuK", "file": "OpenSinger.tar.gz",
+                   "bytes": 14046666684, "gb": 14.0, "unpacked_gb": 17.0, "hours": 50.0,
+                   "singers": 40, "takes": 30000,  # floors: Drive cut off the pass that was counting them
+                   "page": "github.com/Multi-Singer/Multi-Singer.github.io",
+                   "note": "men and women singing Mandarin pop songs, 50 h, CC BY-NC-SA"},
     # 2.9.8: the scores of Opencpop and of KiSing sung again by a singing synthesizer (ACE Studio) in 30 and in 34
     # voices: every voice sings the same phrases with the same timing. On the Hub as parquet shards, open (read on
     # 2026-12-06: the train splits hold 100,510 phrases of 30 singers in 89 shards, 125 h, and 24,362 phrases of
@@ -2763,6 +2822,8 @@ NONCOMMERCIAL_SOURCES = {
 #: what each set licensed for non-commercial use is called on the model's page
 NONCOMMERCIAL_NAMES = {"raw/dagstuhl-choirset": "Dagstuhl ChoirSet (CC BY-NC-SA 4.0)",
                        "raw/esmuc": "ESMUC (CC BY-NC 4.0)", "raw/gtsinger": "GTSinger (CC BY-NC-SA 4.0)",
+                       "raw/m4singer": "M4Singer (CC BY-NC-SA 4.0)",
+                       "raw/opensinger": "OpenSinger (CC BY-NC-SA)",
                        "raw/ace-opencpop": "ACE-Opencpop (CC BY-NC 4.0)",
                        "raw/ace-kising": "ACE-KiSing (CC BY-NC 4.0)"}  # fmt: skip
 #: the two ACE sets together, in hours, and the phrases of a song that are joined into one take: a phrase is 4 s
@@ -2901,7 +2962,19 @@ def verify_file(path: Path, size: int = 0, checksum: str = "") -> str | None:
         algo, _, want = checksum.partition(":")
         if algo.lower() == "md5" and file_md5(path) != want.lower():
             return "md5 mismatch"
+        if algo.lower() == "sha256" and file_sha256(path) != want.lower():
+            return "sha256 mismatch"
     return None
+
+
+def file_sha256(path: Path) -> str:
+    import hashlib
+
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1 << 22), b""):
+            digest.update(block)
+    return digest.hexdigest()
 
 
 def _fetch(url: str, tmp: Path, size: int, log=log) -> int:
@@ -3150,13 +3223,17 @@ def stage_data(args) -> None:
     for name, info in sources.items():
         if not source_taken(args, name):
             continue
-        if "hub" in info:  # a set on the Hub (GTSinger, the ACE sets): its takes, each under a name of its own
+        if "hub" in info or "drive" in info:  # a set on the Hub (GTSinger, the ACE sets) or one archive on its
+            # authors' Google Drive (M4Singer, OpenSinger): its takes, each under a name of its own
             try:
                 if info["gb"] > args.max_gb and not (raw / name / ".fetched").exists():
                     log(f"{name}: {info['gb']:.0f} GB ({info['note']}); skipped: over --max-gb {args.max_gb}")
                     continue
                 stop_if_session_ends(args, f"data ({name})")
-                if info.get("parquet"):
+                if "drive" in info:
+                    found[name] = fetch_archive_set(raw / name, name, root / "hf" / name,
+                                                    getattr(args, "sets_repo", "") or "")  # fmt: skip
+                elif info.get("parquet"):
                     found[name] = fetch_ace(raw / name, name, root / "hf" / name, args.ace_hours)
                 else:
                     found[name] = fetch_gtsinger(raw / name, info["hub"], root / "hf" / name)
@@ -3351,13 +3428,20 @@ def gtsinger_technique(path: Path) -> str:
 
 def voice_group(singer: str) -> str:
     """``"male"`` or ``"female"`` for a singer whose name says it (VocalSet's ``m3`` and ``f2``, GTSinger's
-    tenors and basses, altos and sopranos), else ``""``: the listenings sum the voice up for each apart."""
+    tenors and basses, altos and sopranos, M4Singer's the same, OpenSinger's men and women), else ``""``: the
+    listenings sum the voice up for each apart."""
     found = re.match(r"vocalset/([mf])\d+$", singer, re.IGNORECASE)
     if found:
         return "male" if found.group(1).lower() == "m" else "female"
     found = re.match(r"gtsinger/[A-Za-z]+-(tenor|bass|baritone|alto|soprano|mezzo)", singer, re.IGNORECASE)
     if found:
         return "male" if found.group(1).lower() in ("tenor", "bass", "baritone") else "female"
+    found = re.match(r"m4singer/(tenor|bass|alto|soprano)-\d+$", singer, re.IGNORECASE)
+    if found:
+        return "male" if found.group(1).lower() in ("tenor", "bass") else "female"
+    found = re.match(r"opensinger/(man|woman)-\d+$", singer, re.IGNORECASE)
+    if found:
+        return "male" if found.group(1).lower() == "man" else "female"
     return ""
 
 
@@ -3391,6 +3475,198 @@ def fetch_gtsinger(folder: Path, repo: str, cache: Path) -> int:
         f"{time.time() - began:.0f} s (CC BY-NC-SA 4.0)"
         + ("" if whole else f"; the set has 20 singers and over {GTSINGER_LEAST[1]:,} takes: it is not whole, and "
                             "is fetched again at the next try"))  # fmt: skip
+    if not whole:
+        return 0
+    marker.write_text(str(takes))
+    return takes
+
+
+def drive_url(file_id: str) -> str:
+    """Where Google Drive hands out a shared file that is too large for it to scan (``confirm=t`` answers its
+    question, as the button on its page does)."""
+    return f"https://drive.usercontent.google.com/download?id={file_id}&export=download&confirm=t"
+
+
+def drive_answers(file_id: str) -> int:
+    """The size in bytes of a file Google Drive is handing out now, asked for by its first byte. Drive answers a
+    page in place of the file once many have fetched it ("Quota exceeded", for up to a day): that page's title is
+    in the OSError raised, so that the log says what Drive said."""
+    import urllib.request
+
+    request = urllib.request.Request(drive_url(file_id), headers={"User-Agent": "helix-lm tristream_molab",
+                                                                  "Range": "bytes=0-0"})  # fmt: skip
+    with urllib.request.urlopen(request, timeout=60) as response:
+        kind = (response.headers.get("Content-Type") or "").lower()
+        if "text/html" in kind:
+            page = response.read(1 << 16).decode("utf-8", "replace")
+            title = re.search(r"<title>([^<]*)</title>", page)
+            said = title.group(1).strip() if title else "a page"
+            raise OSError(f"Google Drive answers '{said}' in place of the file")
+        total = (response.headers.get("Content-Range") or "").rpartition("/")[2]
+        if getattr(response, "status", 200) != 206 or not total.isdigit():
+            raise OSError("Google Drive does not answer a ranged request for the file")
+        return int(total)
+
+
+def sets_repo_has(repo: str, file: str) -> bool:
+    """Whether the run's own copy of a set's archive is in ``repo`` (a dataset repo on the Hub, --sets-repo), as
+    ``sets/<file>``."""
+    from huggingface_hub import list_repo_files
+
+    return f"sets/{file}" in list_repo_files(repo, repo_type="dataset", token=token())
+
+
+def keep_in_sets_repo(repo: str, archive: Path, name: str) -> bool:
+    """Put a set's archive, fetched whole from its authors, into ``repo`` as ``sets/<file>`` with a note of where
+    it is from and its licence beside it, so that the next machine does not depend on Google Drive. The repo is
+    made private when it is not there. False, with the reason in the log, when it could not be done: the run goes
+    on, the set is on this disk."""
+    info = NONCOMMERCIAL_SOURCES[name]
+    try:
+        from huggingface_hub import HfApi
+
+        api = HfApi(token=token())
+        api.create_repo(repo, repo_type="dataset", private=True, exist_ok=True)
+        note = (f"{archive.name}: the archive of {NONCOMMERCIAL_NAMES['raw/' + name]} as its authors hand it out "
+                f"(https://{info['page']}), {info['bytes']:,} bytes, kept here unchanged for the training runs of "
+                "this account. Its licence allows non-commercial use only and asks for its paper to be cited; "
+                "see the authors' page.\n")  # fmt: skip
+        api.upload_file(path_or_fileobj=note.encode(), path_in_repo=f"sets/{archive.name}.txt", repo_id=repo,
+                        repo_type="dataset", commit_message=f"{name}: where it is from")  # fmt: skip
+        began = time.time()
+        api.upload_file(path_or_fileobj=str(archive), path_in_repo=f"sets/{archive.name}", repo_id=repo,
+                        repo_type="dataset", commit_message=f"{name}: the authors' archive")  # fmt: skip
+        log(f"{name}: a copy of {archive.name} is kept in {repo} ({time.time() - began:.0f} s); the next machine "
+            "fetches it from there")  # fmt: skip
+        return True
+    except Exception as error:
+        log(f"!! {name}: {archive.name} was not kept in {repo} ({type(error).__name__}: {str(error)[:120]}); the "
+            "next machine asks Google Drive for it again")  # fmt: skip
+        return False
+
+
+def m4singer_name(relative: Path) -> str | None:
+    """The file name an M4Singer take is kept under, from its place in the set
+    (``m4singer/Alto-1#<song>/0003.wav``): ``Alto-1_<song>_0003.wav``, with ``<song>`` eight letters of a hash of
+    the song's name (the set names every take ``0000.wav`` on, and the prepare stage keeps a clip by its file
+    name). None for a file that is not a take."""
+    import hashlib
+
+    relative = Path(relative)
+    if relative.suffix.lower() != ".wav" or len(relative.parts) < 2:
+        return None
+    singer, found, song = relative.parts[-2].partition("#")
+    if not found or not song or not re.fullmatch(r"(Soprano|Alto|Tenor|Bass)-\d+", singer):
+        return None
+    return f"{singer}_{hashlib.sha1(song.encode()).hexdigest()[:8]}_{relative.stem}.wav"
+
+
+def m4singer_singer(path: Path) -> str:
+    """``Alto-1_1a2b3c4d_0003.wav`` -> ``m4singer/Alto-1``."""
+    return "m4singer/" + Path(path).stem.split("_")[0]
+
+
+def opensinger_name(relative: Path) -> str | None:
+    """The file name an OpenSinger take is kept under, from its place in the set
+    (``OpenSinger/ManRaw/24_<song>/24_<song>_7.wav``: the singer's number among the men or the women, the song,
+    the phrase): ``Man-24_<song>_7.wav``, with ``<song>`` eight letters of a hash of the song's name. None for a
+    file that is not a take."""
+    import hashlib
+
+    relative = Path(relative)
+    if relative.suffix.lower() != ".wav" or len(relative.parts) < 3:
+        return None
+    group = {"manraw": "Man", "womanraw": "Woman"}.get(relative.parts[-3].lower())
+    number, found, song = relative.parts[-2].partition("_")
+    phrase = relative.stem.rpartition("_")[2]
+    if group is None or not found or not song or not number.isdigit() or not phrase.isdigit():
+        return None
+    return f"{group}-{int(number)}_{hashlib.sha1(song.encode()).hexdigest()[:8]}_{int(phrase)}.wav"
+
+
+def opensinger_singer(path: Path) -> str:
+    """``Man-24_1a2b3c4d_7.wav`` -> ``opensinger/Man-24``."""
+    return "opensinger/" + Path(path).stem.split("_")[0]
+
+
+#: how a take of each set kept as one archive is named (None: not a take)
+ARCHIVE_SET_NAMES = {"m4singer": m4singer_name, "opensinger": opensinger_name}
+
+
+def fetch_archive_set(folder: Path, name: str, cache: Path, sets_repo: str = "") -> int:
+    """A set its authors hand out as one archive on Google Drive (M4Singer, OpenSinger): the archive into
+    ``cache``, checked (its size, its sha256 where one is known, and every file in it as it is unpacked), unpacked
+    there and deleted, and each take a second name in ``folder`` (a link, not a copy).
+
+    The archive is asked of ``sets_repo`` first when the run has one (--sets-repo, a dataset repo of the run's
+    own account): Google Drive stops handing a file out for up to a day once many have fetched it. When it came
+    from Drive it is put into ``sets_repo`` before it is unpacked. Returns the number of takes there, 0 when the
+    set is not whole (it is gone on with at the next try, and what arrived is not fetched twice). Once whole it
+    is not fetched again (``.fetched``)."""
+    info = NONCOMMERCIAL_SOURCES[name]
+    marker = folder / ".fetched"
+    if marker.exists():
+        with contextlib.suppress(OSError, ValueError):
+            takes = int(marker.read_text().strip())
+            log(f"{name}: {takes:,} takes already on disk, not downloaded again")
+            return takes
+    began = time.time()
+    cache.mkdir(parents=True, exist_ok=True)
+    archive = cache / info["file"]
+    checksum = f"sha256:{info['sha256']}" if info.get("sha256") else ""
+    if not archive_extracted(cache, info["file"]):
+        route = "the disk"
+        if not (archive.exists() and verify_file(archive, info["bytes"], checksum) is None):
+            route = ""
+            if sets_repo:
+                try:
+                    if sets_repo_has(sets_repo, info["file"]):
+                        from huggingface_hub import hf_hub_download
+
+                        got = Path(hf_hub_download(sets_repo, f"sets/{info['file']}", repo_type="dataset",
+                                                   local_dir=str(cache / "copy"), token=token()))  # fmt: skip
+                        problem = verify_file(got, info["bytes"], checksum)
+                        if problem is not None:
+                            got.unlink(missing_ok=True)
+                            raise OSError(f"the copy there is not the authors' archive ({problem})")
+                        os.replace(got, archive)
+                        shutil.rmtree(cache / "copy", ignore_errors=True)
+                        route = sets_repo
+                    else:
+                        log(f"{name}: {info['file']} is not in {sets_repo} yet; asking Google Drive")
+                except Exception as error:
+                    log(f"!! {name}: not fetched from {sets_repo} ({type(error).__name__}: {str(error)[:120]}); "
+                        "asking Google Drive")  # fmt: skip
+            if not route:
+                size = drive_answers(info["drive"])  # (Drive's own words when it refuses, not a broken file)
+                if size != info["bytes"]:
+                    raise OSError(f"the file on Google Drive is {size:,} bytes and the archive this program knows "
+                                  f"is {info['bytes']:,}: it has changed, and is not taken unread")  # fmt: skip
+                download(drive_url(info["drive"]), archive, size=info["bytes"], checksum=checksum)
+                route = "Google Drive"
+        log(f"{name}: {info['file']} ({info['bytes'] / 1e9:.1f} GB) whole, from {route}")
+        if sets_repo and route == "Google Drive":
+            keep_in_sets_repo(sets_repo, archive, name)
+        extract_archives(cache, delete=True)
+        if not archive_extracted(cache, info["file"]):
+            log(f"!! {name}: {info['file']} was not unpacked; it is gone on with at the next try")
+            return 0
+    folder.mkdir(parents=True, exist_ok=True)
+    name_of = ARCHIVE_SET_NAMES[name]
+    takes, singers = 0, set()
+    for path in sorted((cache / "extracted").rglob("*.wav")):
+        kept = name_of(path.relative_to(cache / "extracted"))
+        if kept is None:
+            continue
+        keep_as(path, folder / kept)
+        takes += 1
+        singers.add(kept.split("_")[0])
+    # whole: every singer the archive has, and all but a hundredth of its takes
+    whole = len(singers) >= info["singers"] and takes >= 0.99 * info["takes"]
+    log(f"{'' if whole else '!! '}{name}: {takes:,} takes of {len(singers)} singers in {time.time() - began:.0f} s "
+        f"({NONCOMMERCIAL_NAMES['raw/' + name]})"
+        + ("" if whole else f"; the set has {info['singers']} singers and {info['takes']:,} takes: it is not whole, "
+                            "and is gone on with at the next try"))  # fmt: skip
     if not whole:
         return 0
     marker.write_text(str(takes))
@@ -3638,6 +3914,9 @@ def stage_prepare(args) -> None:
         ("raw/dagstuhl-choirset", False, "unknown", True, None, "choir", True, None),
         ("raw/esmuc", False, "unknown", True, None, "choir", True, None),
         ("raw/gtsinger", False, "unknown", True, gtsinger_singer, "singing", False, gtsinger_technique),
+        # M4Singer and OpenSinger (2.9.9): phrases of songs sung in a studio
+        ("raw/m4singer", False, "unknown", True, m4singer_singer, "singing", False, None),
+        ("raw/opensinger", False, "unknown", True, opensinger_singer, "singing", False, None),
         # the ACE sets: renditions of a known score by a synthesizer, dry by making; no song analysis
         ("raw/ace-opencpop", False, "unknown", False, ace_singer, "singing", False, None),
         ("raw/ace-kising", False, "unknown", False, ace_singer, "singing", False, None),
@@ -7984,6 +8263,13 @@ def main(argv: list[str] | None = None) -> int:
         "voice; 0: none, and fewer than 10 are taken as 10",
     )  # fmt: skip
     parser.add_argument(
+        "--sets-repo", default="",
+        help="data: a dataset repo of the run's own account on the Hub (made private when it is not there) that "
+        "keeps the archives of M4Singer and OpenSinger as sets/<file>. It is asked before Google Drive, which "
+        "stops handing a file out for up to a day once many have fetched it; an archive that came from Drive "
+        "is put there. '': Google Drive only",
+    )  # fmt: skip
+    parser.add_argument(
         "--ace-share", type=float, default=0.25,
         help="train: the most of the sung clips drawn that may be the ACE sets' (renditions by a synthesizer: "
         "they add voices, and are kept from outnumbering the recordings of people)",
@@ -8013,7 +8299,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument(
         "--train-on-noncommercial", action="store_true",
-        help="data: also fetch and train on GTSinger (CC BY-NC-SA), Dagstuhl ChoirSet (CC BY-NC-SA), ESMUC "
+        help="data: also fetch and train on GTSinger, M4Singer, OpenSinger and Dagstuhl ChoirSet (CC BY-NC-SA), ESMUC "
         "(CC BY-NC) and --ace-hours of ACE-Opencpop and ACE-KiSing (CC BY-NC), less the ones named with --skip; "
         "the model is then not for commercial use",
     )  # fmt: skip

@@ -75,8 +75,8 @@ AUDIO_SOURCES: tuple[AudioSource, ...] = (
     AudioSource(
         "gtsinger", "AaronZ345/GTSinger", "singing", 80.6, "custom (research)", False, "9 languages, technique tags"
     ),
-    AudioSource("m4singer", "(request form)", "singing", 29.8, "non-commercial", False),
-    AudioSource("opensinger", "(request form)", "singing", 50, "CC BY-NC", False),
+    AudioSource("m4singer", "(the authors' Google Drive)", "singing", 29.8, "CC BY-NC-SA 4.0", False),
+    AudioSource("opensinger", "(the authors' Google Drive)", "singing", 50, "CC BY-NC-SA", False),
     AudioSource("opencpop", "(request form)", "singing", 5.2, "CC BY-NC-ND", False),
     AudioSource("ace-opencpop", "(request form)", "singing", 128.9, "CC BY-NC 4.0", False, "synthetic"),
     AudioSource("jamendo", "(mtg-jamendo)", "music", 3_800, "CC mix", True),
