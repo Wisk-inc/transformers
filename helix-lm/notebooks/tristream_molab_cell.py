@@ -115,7 +115,8 @@ ACE_HOURS = 149                             # with NONCOMMERCIAL: hours of ACE-O
                                             # of them: 54 GB, and over an hour of prepare. 30 h (13 GB) was what a
                                             # 250 GB disk had room for. 0: none of them
 MORE_SINGERS = True                         # with NONCOMMERCIAL: also M4Singer and OpenSinger (CC BY-NC-SA; 23 GB
-                                            # to fetch, 51 GB on the disk while they unpack, 28 GB after)
+                                            # to fetch, 51 GB on the disk while they unpack, 28 GB after;
+                                            # 96 more singers)
 SETS_REPO = "CorxLabs/Tristream-sets"       # a private dataset repo that keeps the two archives, asked before
                                             # Google Drive ("": Google Drive only; made when it is not there)
 CHOIRS = False                              # with NONCOMMERCIAL: True also trains on two choir sets (CC BY-NC)

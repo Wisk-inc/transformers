@@ -457,8 +457,9 @@ once the 2.1 run's results are in.
   Make that copy before a paid run depends on it: run the data stage once on any machine with 60 GB free.
 - The check stops the run before any hour is spent when neither place has an archive, and says what to do.
 - None of their singers is held out; the scores stay of the singers they were of.
-- Not done: a whole archive through the program from Drive (no room here, and Drive was refusing); the run's
-  hours, pairs and release name.
+- Checked against the whole archives: M4Singer fetched whole from Drive by the program's downloader and every
+  member checked (20 singers, 20,896 takes); OpenSinger listed whole (76 singers, 43,075 takes); both sha256
+  pinned. Not done: an archive unpacked whole on a real disk; the run's hours, pairs and release name.
 
 ## 4c. Later features (not in the voice-match run): better effects, detection
 

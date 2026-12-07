@@ -2644,8 +2644,8 @@ Read from the archives themselves on 2026-12-07 (the zip's directory by ranged r
 | | M4Singer | OpenSinger |
 |---|---|---|
 | the file | `m4singer.zip`, 8,786,016,380 bytes | `OpenSinger.tar.gz`, 14,046,666,684 bytes |
-| takes | 20,896 WAV files, 11.1 GB, 44.1 kHz mono | not counted whole: Drive cut the pass off. The first 500 MB hold 1,561 WAV files, which scales to about 44,000 |
-| singers | 20: Soprano 1 to 3, Alto 1 to 7, Tenor 1 to 7, Bass 1 to 3 | men numbered up to 27 and women up to at least 40 were seen; not counted whole |
+| takes | 20,896 WAV files, 11.1 GB, 44.1 kHz mono | 43,075 WAV files, 16.5 GB |
+| singers | 20: Soprano 1 to 3, Alto 1 to 7, Tenor 1 to 7, Bass 1 to 3 | 76: 28 men and 48 women, 155 to 1,244 takes each |
 | layout | `m4singer/<Voice-N>#<song>/<nnnn>.wav`, with `.mid` and `.TextGrid` beside each | `OpenSinger/<Man or Woman>Raw/<n>_<song>/<n>_<song>_<k>.wav`, with `.lab` and `.txt` |
 | a take | a phrase of a song, 6 s on average | a phrase of a song |
 
@@ -2694,22 +2694,21 @@ middle of a pass. A paid run cannot depend on that. So:
 | | |
 |---|---|
 | to fetch | 22.8 GB |
-| on the disk while unpacking | 51 GB (each archive beside what it unpacks to; OpenSinger's 17 GB unpacked is an estimate) |
-| on the disk after | 28 GB of takes and 14 GB prepared |
+| on the disk while unpacking | 50.5 GB (each archive beside what it unpacks to) |
+| on the disk after | 27.7 GB of takes and 14 GB prepared |
 | prepare | 80 h of singing more, at the run's rate about 80 minutes on a B300 (not measured there) |
 | the whole run with these and `ACE_HOURS = 30` | 280 GB by the program's sum (215 GB without them) |
-| the whole run with these and `ACE_HOURS = 149` | 322 GB by the program's sum (257 GB without them) |
+| the whole run with these and `ACE_HOURS = 149` | 321 GB by the program's sum (257 GB without them) |
 
 ### 25.6 What was not done, and what is not proven
 
-* No whole archive was fetched by the program from Google Drive. This machine has 16 GB of disk free, and Drive
-  was refusing. What was run for real: the address, ranged requests at 90 MB/s, the sizes, the zip's whole
-  directory, the first 500 MB of the tar and a pass that reached the women's folders before Drive cut it off, and
-  real takes of both through the fetch and the prepare stage.
-* No sha256 is pinned yet for either archive, for the same reason: `fetch_archive_set` checks one when the
-  set's record has it. Until then the size to the byte and the archives' own checksums are what is checked.
-* OpenSinger's numbers of singers and takes in the program (40 and 30,000) are floors, not the archive's own
-  counts. They catch a set that is named wrong or half there; they are to be replaced by the real counts.
+* Done later on 2026-12-07, when Drive answered again: the program's own downloader fetched all of
+  `m4singer.zip` from Drive (8,786,016,380 bytes in sixteen pieces, over many refusals and two restarts, going
+  on from the pieces each time); every member passed the zip's own check, 20,896 takes. `OpenSinger.tar.gz` was
+  read whole in one ranged pass: 130,381 files, and all 43,075 WAV files are named by `opensinger_name`, no two
+  alike. Both sha256 are in the sets' records and are checked by `fetch_archive_set`.
+* Not done: no archive was unpacked whole by the program on a real disk (this machine has too little room), and
+  the pieces of M4Singer were checked where they lay, not joined by the downloader's last step.
 * The copy in `--sets-repo` has not been made: making a repo on the owner's account is the owner's to say.
 * Whether these 80 hours raise the voice match is not measured. Both sets are Mandarin pop; the singers are new,
   the style is narrow.

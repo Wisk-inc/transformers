@@ -2797,16 +2797,18 @@ NONCOMMERCIAL_SOURCES = {
     # 2026-12-07: no form to fill in; "anyone who downloads this dataset will be deemed to agree to the dataset
     # sharing license"). Google Drive stops handing a file out for up to a day once many have fetched it, and did
     # on the day these were added: a copy kept in --sets-repo is asked first (fetch_archive_set).
-    # Sizes and counts are the archives' own, listed on 2026-12-07
+    # Sizes, counts and sha256 are the archives' own, read whole from Drive on 2026-12-07
     "m4singer": {"drive": "1xC37E59EWRRFFLdG3aJkVqwtLDgtFNqW", "file": "m4singer.zip", "bytes": 8786016380,
+                 "sha256": "9c9920767315f9e7cf3c00bdc56cf9ce6edb5715bdccfb5cce2f9192020c460a",
                  "gb": 8.8, "unpacked_gb": 11.2, "hours": 29.8, "singers": 20, "takes": 20896,
                  "page": "github.com/M4Singer/M4Singer",
                  "note": "20 singers of four voice types on 700 Mandarin songs, 30 h, CC BY-NC-SA 4.0"},
     "opensinger": {"drive": "1EofoZxvalgMjZqzUEuEdleHIZ6SHtNuK", "file": "OpenSinger.tar.gz",
-                   "bytes": 14046666684, "gb": 14.0, "unpacked_gb": 17.0, "hours": 50.0,
-                   "singers": 40, "takes": 30000,  # floors: Drive cut off the pass that was counting them
+                   "bytes": 14046666684, "gb": 14.0, "unpacked_gb": 16.5, "hours": 50.0,
+                   "sha256": "a94d9d87f756423cbfd3a5d92a5ee14e0d984a1c8b5385be1bc4c005adad4679",
+                   "singers": 76, "takes": 43075,
                    "page": "github.com/Multi-Singer/Multi-Singer.github.io",
-                   "note": "men and women singing Mandarin pop songs, 50 h, CC BY-NC-SA"},
+                   "note": "28 men and 48 women singing Mandarin pop songs, 50 h, CC BY-NC-SA"},
     # 2.9.8: the scores of Opencpop and of KiSing sung again by a singing synthesizer (ACE Studio) in 30 and in 34
     # voices: every voice sings the same phrases with the same timing. On the Hub as parquet shards, open (read on
     # 2026-12-06: the train splits hold 100,510 phrases of 30 singers in 89 shards, 125 h, and 24,362 phrases of
