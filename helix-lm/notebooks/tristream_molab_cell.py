@@ -1,7 +1,7 @@
 # TriStream-V2-SVS: one cell, plain Python. Runs in Jupyter, in molab, or as "python tristream_molab_cell.py" on
 # a rented GPU (written for one B300 with 24 CPU cores). Paste your Hugging Face token below and run it.
 #
-# What it does, in order: stops any earlier run, installs helix-lm 2.9.8, pulls the latest checkpoints from the
+# What it does, in order: stops any earlier run, installs helix-lm 2.9.9, pulls the latest checkpoints from the
 # private repo, then checks the machine before anything long starts: the disk has room, the GPU does the work (a
 # bf16 step, the trunk's attention, the transforms, the production lessons, the glitch repair), the pretrained
 # parts are fetched and run, the token reads the speech data and writes to the repo (a large file too), the
@@ -77,6 +77,14 @@
 #   another voice's take of it. ACE_HOURS = 0 trains without them.
 # * Every listening also gives the voice against the very clip that showed it, which is how published results
 #   measure it (SoulX-Singer's 0.92 is that number). The lock still holds the harder one, against another take.
+#
+# Since 2.9.9 the run fetches two more sets of people singing by itself (MORE_SINGERS, with NONCOMMERCIAL = True):
+# M4Singer (20 singers, 30 hours) and OpenSinger (men and women on pop songs, 50 hours), both Mandarin and both
+# CC BY-NC-SA. Each is one archive on its authors' Google Drive, which stops handing a file out for up to a day
+# once many have fetched it. So the run asks SETS_REPO first, a private dataset repo of this account: the first
+# run that gets an archive from Google Drive puts a copy there, and every later machine fetches that copy. When
+# neither has an archive the check before the run stops and says so; MORE_SINGERS = False trains without them.
+# None of their singers is held out: the scores stay of the singers they were of.
 # * SOULX_EVAL is True: after training the model and SoulX-Singer-SVC also convert pairs of SoulX-Singer-Eval's 50
 #   singers. The head-to-head says, measure by measure, whether the model is at 1.01 times the published
 #   converter or better, and names the measures that are not.
@@ -102,9 +110,14 @@ ROOT = "auto"                               # "auto": the folder that already ho
 NONCOMMERCIAL = True                        # True also trains on GTSinger (CC BY-NC-SA 4.0) and on ACE_HOURS of
                                             # the two ACE sets (CC BY-NC 4.0): the model is then not for
                                             # commercial use, and is shared under CC BY-NC-SA 4.0
-ACE_HOURS = 30                              # with NONCOMMERCIAL: hours of ACE-Opencpop and ACE-KiSing (64 voices of
-                                            # a singing synthesizer, the same phrases in every voice; about 13 GB
-                                            # and a quarter of an hour of prepare). 0: none of them
+ACE_HOURS = 149                             # with NONCOMMERCIAL: hours of ACE-Opencpop and ACE-KiSing (64 voices of
+                                            # a singing synthesizer, the same phrases in every voice). 149 is all
+                                            # of them: 54 GB, and over an hour of prepare. 30 h (13 GB) was what a
+                                            # 250 GB disk had room for. 0: none of them
+MORE_SINGERS = True                         # with NONCOMMERCIAL: also M4Singer and OpenSinger (CC BY-NC-SA; 23 GB
+                                            # to fetch, 51 GB on the disk while they unpack, 28 GB after)
+SETS_REPO = "CorxLabs/Tristream-sets"       # a private dataset repo that keeps the two archives, asked before
+                                            # Google Drive ("": Google Drive only; made when it is not there)
 CHOIRS = False                              # with NONCOMMERCIAL: True also trains on two choir sets (CC BY-NC)
 BACKEND = "pretrained"                      # "pretrained": published vocoder and content model, all hours to the
                                             # singing model. "own": this package's codec, trained here first (about
@@ -124,7 +137,7 @@ VOICE_LESSONS = True                        # True: the lessons 2.9.4 adds (see 
 SOULX_EVAL = True                           # True: the comparison also runs on SoulX-Singer-Eval's 50 singers
                                             # (CC BY-NC 4.0: only for non-commercial use; 60 MB, never trained on,
                                             # its sound stays on this machine)
-HELIX = "2.9.8"
+HELIX = "2.9.9"
 
 import contextlib
 import os
@@ -281,7 +294,8 @@ print(f"helix-lm {installed()[0]}; packages ready", flush=True)
 # 3. the working folder: the one that already holds this run, so nothing is downloaded or prepared twice; else
 #    the disk with the most room (the run fills about 140 GB, about 200 GB with GTSinger, and about 215 GB
 #    with the ACE sets as well)
-FILLS = (200 + (15 if ACE_HOURS > 0 else 0)) if NONCOMMERCIAL else 140
+FILLS = (200 + (round(0.36 * ACE_HOURS) + 2 if ACE_HOURS > 0 else 0) + (65 if MORE_SINGERS else 0)
+         if NONCOMMERCIAL else 140)  # fmt: skip
 
 
 def progress(folder: Path) -> int:
@@ -349,7 +363,10 @@ def plan(gpu_hours: float, backend: str, teacher: bool = False) -> list:
 COMMAND = ([sys.executable, "-m", PROGRAM, "--root", root, "--stage", "all", "--hf-repo", HF_REPO, "--size", SIZE]
            + plan(GPU_HOURS, BACKEND, TEACHER) + (["--train-on-noncommercial"] if NONCOMMERCIAL else [])
            + (["--ace-hours", str(ACE_HOURS)] if NONCOMMERCIAL else [])
-           + (["--skip", "dagstuhl-choirset", "esmuc"] if NONCOMMERCIAL and not CHOIRS else [])
+           + (["--skip", *([] if CHOIRS else ["dagstuhl-choirset", "esmuc"]),
+               *([] if MORE_SINGERS else ["m4singer", "opensinger"])]
+              if NONCOMMERCIAL and not (CHOIRS and MORE_SINGERS) else [])
+           + (["--sets-repo", SETS_REPO] if NONCOMMERCIAL and MORE_SINGERS and SETS_REPO else [])
            + (["--soulx-eval"] if SOULX_EVAL else [])
            + (["--from-best"] if RESTART_FROM_BEST else [])
            + (["--release", RELEASE] if RELEASE else [])

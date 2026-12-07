@@ -13,7 +13,7 @@ HF_REPO = "CorxLabs/Pinxit-1"               # private: checkpoints, markers, the
 GPU_HOURS = 20                              # the GPU hours you have in total for this model
 SIZE = "px-base"                            # 45M parameters; "px-small" (11M) is faster, "px-large" is bigger
 ROOT = "auto"                               # "auto": the folder that already holds this run, else /workspace/pinxit
-HELIX = "2.9.8"
+HELIX = "2.9.9"
 
 import contextlib
 import os
