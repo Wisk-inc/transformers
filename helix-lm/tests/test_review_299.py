@@ -280,10 +280,8 @@ def test_a_file_is_checked_by_its_sha256_when_one_is_known(tmp_path):
     assert molab.verify_file(path, 5000, "") is None
 
 
-def test_what_google_drive_says_when_it_refuses_is_what_the_error_says(monkeypatch):
+def test_what_google_drive_says_when_it_refuses_is_what_the_error_says(monkeypatch, no_google_drive):
     import urllib.request
-
-    import helix_lm.scripts.tristream_molab as molab
 
     class Answer:
         def __init__(self, status, headers, body=b""):
@@ -298,6 +296,7 @@ def test_what_google_drive_says_when_it_refuses_is_what_the_error_says(monkeypat
         def __exit__(self, *given):
             return False
 
+    drive_answers = no_google_drive  # the program's own, which the tests' guard stands in front of
     asked = []
 
     def urlopen(request, timeout=0):
@@ -306,15 +305,15 @@ def test_what_google_drive_says_when_it_refuses_is_what_the_error_says(monkeypat
 
     monkeypatch.setattr(urllib.request, "urlopen", urlopen)
     answers = [Answer(206, {"Content-Type": "application/octet-stream", "Content-Range": "bytes 0-0/8786016380"})]
-    assert molab.drive_answers("abc") == 8786016380
+    assert drive_answers("abc") == 8786016380
     assert asked == [("https://drive.usercontent.google.com/download?id=abc&export=download&confirm=t", "bytes=0-0")]
     page = b"<html><head><title>Google Drive - Quota exceeded</title></head><body>Too many users</body></html>"
     answers = [Answer(200, {"Content-Type": "text/html; charset=utf-8"}, page)]
     with pytest.raises(OSError, match="Google Drive answers 'Google Drive - Quota exceeded' in place of the file"):
-        molab.drive_answers("abc")
+        drive_answers("abc")
     answers = [Answer(200, {"Content-Type": "application/octet-stream"})]  # the range was not honoured
     with pytest.raises(OSError, match="does not answer a ranged request"):
-        molab.drive_answers("abc")
+        drive_answers("abc")
 
 
 # ------------------------------------------------------------------------------------ check and data --

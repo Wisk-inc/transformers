@@ -83,12 +83,16 @@ def prepared(corpus):
 @pytest.fixture(autouse=True)
 def no_google_drive(request, monkeypatch):
     """No test asks Google Drive for a set's archive: a test that forgot to skip M4Singer and OpenSinger (2.9.9)
-    began to download 9 GB from it. A test that stands in for Drive sets ``drive_answers`` itself."""
+    began to download 9 GB from it. A test that stands in for Drive sets ``drive_answers`` itself; the test of
+    ``drive_answers`` asks for this fixture and gets the function as the program has it."""
     if "molab" not in request.node.nodeid and "review_29" not in request.node.nodeid:
-        return
+        return None
     import helix_lm.scripts.tristream_molab as molab
+
+    real = molab.drive_answers
 
     def refused(file_id):
         raise OSError("a test asked Google Drive for a set's archive; skip the set or stand in for drive_answers")
 
     monkeypatch.setattr(molab, "drive_answers", refused)
+    return real
