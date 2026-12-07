@@ -227,8 +227,8 @@ Python 3.13; several models load to CUDA only; NeuCoSVC needs REAPER built. Smal
   SoulX-Singer-Eval, ChoirSet, ESMUC) must be released CC BY-NC-SA 4.0; the model card switches automatically.
   SoulX-Singer-Eval is evaluation only: never trained on, its audio never pushed.
 - No copyrighted songs and no real artists' voices in training data. CrawlSinger-OS is labelled MIT but
-  repackages non-commercial sets and commercial-song vocals: do not use it, except perhaps its OpenSinger or
-  M4Singer parts after checking their own terms.
+  repackages non-commercial sets and commercial-song vocals: do not use it. OpenSinger and M4Singer are taken
+  from their authors' own links (2.9.9), never from a repackaging.
 - In modular models, never edit a generated file (see the repo's `CLAUDE.md`).
 - Run the CPU rehearsal (`--stage all` with the tiny settings) and the full test suite before any paid run.
 
@@ -316,7 +316,8 @@ as 2.9.7, then rent the machine.
    `.fetched` marker; `snapshot_download` of `*.wav` in `stage_data`; a prepare entry
    (`raw/gtsinger`, singing, singer and technique from the path); voice groups alto and soprano to female,
    tenor, baritone and bass to male; a fingerprint of the scored clips so a changed set re-scores best.pt.
-   OpenSinger and M4Singer too if their sign-up access comes through.
+   OpenSinger and M4Singer too if their sign-up access comes through. (2.9.9: there is no sign-up; their
+   authors' pages link the archives, and the run fetches them. See 4f.)
 3. **The WavLM judge everywhere it matters**: fix its load on the B300 (no torchaudio dependency), use it in the
    end pick, the hiding decision and the head-to-head, and stop the silent fallback.
 4. **Best of N takes chosen by WavLM**, not by the model's own encoder.
@@ -443,6 +444,21 @@ the head-to-head prints at the end.
 What to try first with a GPU and no paid run riding on it, in this order: a pretrained voice vector beside the
 model's own (Seed-VC's recipe; a new part that starts at zero, 3b), two short runs side by side; then a voice
 loss by a model other than the judge, the same way. Neither is in 2.9.8, and 24.5 says why.
+
+## 4f. What 2.9.9 added for the run after 2.1 (TRISTREAM.md section 25)
+
+Asked by the owner on 7 December 2026: the code that fetches the extra sets by itself, for a run on a 500 GB disk
+once the 2.1 run's results are in.
+
+- M4Singer (20 singers, 30 h) and OpenSinger (50 h) are training sets with `NONCOMMERCIAL = True` and
+  `MORE_SINGERS = True`. Each is one archive on its authors' Google Drive, linked from their own pages; no form.
+- **Google Drive refuses for up to a day once many have fetched a file, and did while this was built.** The run
+  asks `SETS_REPO` (a private dataset repo of the account) first and puts an archive it got from Drive there.
+  Make that copy before a paid run depends on it: run the data stage once on any machine with 60 GB free.
+- The check stops the run before any hour is spent when neither place has an archive, and says what to do.
+- None of their singers is held out; the scores stay of the singers they were of.
+- Not done: a whole archive through the program from Drive (no room here, and Drive was refusing); the run's
+  hours, pairs and release name.
 
 ## 4c. Later features (not in the voice-match run): better effects, detection
 

@@ -2455,7 +2455,7 @@ Looked at and not taken:
 
 | set | why not |
 |---|---|
-| M4Singer, OpenSinger | their authors give access on application. Copies on other accounts were not used |
+| M4Singer, OpenSinger | not taken in 2.9.8, which read them as given on application. That was wrong: their authors' pages link the archives (section 25, 2.9.9) |
 | JVS-MuSiC (100 singers) | its terms do not allow passing it on, and it is kept on a drive that needs a person |
 | `laion/singing-voice-1k` (146,640 clips made by a song model) | nothing measured says its voices are clean enough to be asked for |
 | LibriTTS-R (2,456 speakers, CC BY 4.0) | speech, and Emilia already gives 820 speakers for each 68 h |
@@ -2616,8 +2616,101 @@ any other reading. It measures the goal. It does not reach it.
   pretrained voice vector beside the model's own.
 * The content model is HuBERT's units, as before.
 * The speech is 300 h, as before. The disk is what limits it.
-* M4Singer and OpenSinger would add 86 real singers between them. Their authors give access on application;
-  that is a thing a person has to ask for.
+* M4Singer and OpenSinger were left out as sets given on application. They are not: section 25 (2.9.9).
 * The three items left open by 2.9.7 are still open: a chunk that fails is not retried harder before it is
   handed back, breath and grit are taken from the reference whatever its length, and nothing makes the result
   follow the take's loudness beyond what the model does.
+
+## 25. Two more sets of people singing, fetched by the run (2.9.9)
+
+Asked for by the owner on 7 December 2026, for the run after 2.1 on a 500 GB disk: code that fetches the extra
+sets by itself. This section is that code. The run it is for has not been planned yet; its hours and its release
+name wait for the results of the 2.1 run.
+
+### 25.1 What was wrong in section 24
+
+24.3 and 24.8 said the authors of M4Singer and OpenSinger give access on application. Their own pages, read on
+2026-12-07, say otherwise. `github.com/M4Singer/M4Singer` links a Google Drive file "for free use" under
+CC BY-NC-SA 4.0 ("if you are using M4Singer, it means that you have accepted the terms of license").
+`github.com/Multi-Singer/Multi-Singer.github.io` gives "a Google Drive share link for all the applicants" for
+OpenSinger under CC BY-NC-SA ("anyone who downloads this dataset will be deemed to agree to the dataset sharing
+license"). Both ask for their paper to be cited. The run takes the archives from those two links and from
+nowhere else. Copies on other accounts are still not used.
+
+### 25.2 What the archives hold
+
+Read from the archives themselves on 2026-12-07 (the zip's directory by ranged requests; the tar by streaming):
+
+| | M4Singer | OpenSinger |
+|---|---|---|
+| the file | `m4singer.zip`, 8,786,016,380 bytes | `OpenSinger.tar.gz`, 14,046,666,684 bytes |
+| takes | 20,896 WAV files, 11.1 GB, 44.1 kHz mono | not counted whole: Drive cut the pass off. The first 500 MB hold 1,561 WAV files, which scales to about 44,000 |
+| singers | 20: Soprano 1 to 3, Alto 1 to 7, Tenor 1 to 7, Bass 1 to 3 | men numbered up to 27 and women up to at least 40 were seen; not counted whole |
+| layout | `m4singer/<Voice-N>#<song>/<nnnn>.wav`, with `.mid` and `.TextGrid` beside each | `OpenSinger/<Man or Woman>Raw/<n>_<song>/<n>_<song>_<k>.wav`, with `.lab` and `.txt` |
+| a take | a phrase of a song, 6 s on average | a phrase of a song |
+
+Real takes of four singers of each were pulled out and put through the fetch and the prepare stage: 19 of 19 and
+13 of 13 accepted.
+
+### 25.3 Google Drive refuses, and what the run does about it
+
+On the day this was built Drive stopped handing both files out: "Quota exceeded. Too many users have viewed or
+downloaded this file recently ... it may take up to 24 hours." First it refused requests for the whole file while
+still answering ranged ones, then it refused ranged ones too, then it answered again, then it refused in the
+middle of a pass. A paid run cannot depend on that. So:
+
+* **`--sets-repo`** (the cell's `SETS_REPO`): a dataset repo of the run's own account, private, that keeps the two
+  archives as `sets/<file>`. It is asked first. The first run that gets an archive from Drive puts it there
+  before unpacking it, with a note of where it is from and its licence. Every later machine fetches that copy at
+  the Hub's speed and never asks Drive.
+* **From Drive** the program's own downloader is used: sixteen ranged connections, resumed where they stopped,
+  and only passes that gain nothing count against it. Before it starts, one byte is asked for, so that a refusal
+  is said in Drive's own words and not as a broken file.
+* **The check before the run** asks for each archive the same way and stops the run, before any hour is spent,
+  when neither the repo nor Drive has it. It says the three ways on: run again later, put the file in the repo by
+  hand, or `--skip` the set.
+* **What is taken is checked**: the size to the byte against the size read on 2026-12-07 (a file of another size
+  is not taken), a sha256 where one is known, every member's checksum as the zip is unpacked, the gzip's own at
+  the end of the tar, and then the number of singers and of takes against the archive's own. A set that is not
+  whole is not marked as fetched, and the data stage goes on with it at its next try, as with every other set.
+
+### 25.4 How the takes are used
+
+* A take keeps a name of its own (`Alto-5_<song>_0025.wav`, `Man-24_<song>_7.wav`; the song is eight letters of
+  a hash, so the names are plain ASCII). The men and the women of OpenSinger are numbered apart, so `Man-3` and
+  `Woman-3` are two singers.
+* They are singing by people, recorded in a studio: prepared as GTSinger is, with no dryness gate, and the
+  teacher may sing their takes and into their voices.
+* **None of their singers is held out.** The hash that splits singers would have held a twentieth of them out,
+  and the validation score of a model that is trained on would then be of other singers than before. The
+  listenings and the head-to-head are on VocalSet's five and SoulX-Singer-Eval's fifty, as before.
+* Each singer is counted as a man or a woman in the listenings' sums by its name.
+* M4Singer is one of the sets of the benchmark suite's `full` tier (`--data`, research licences). A model trained
+  with 2.9.9's sets has heard those singers: its `full` scores on M4Singer are not of unheard voices, and must
+  be said so where they are shown.
+
+### 25.5 What it costs
+
+| | |
+|---|---|
+| to fetch | 22.8 GB |
+| on the disk while unpacking | 51 GB (each archive beside what it unpacks to; OpenSinger's 17 GB unpacked is an estimate) |
+| on the disk after | 28 GB of takes and 14 GB prepared |
+| prepare | 80 h of singing more, at the run's rate about 80 minutes on a B300 (not measured there) |
+| the whole run with these and `ACE_HOURS = 30` | 280 GB by the program's sum (215 GB without them) |
+| the whole run with these and `ACE_HOURS = 149` | 322 GB by the program's sum (257 GB without them) |
+
+### 25.6 What was not done, and what is not proven
+
+* No whole archive was fetched by the program from Google Drive. This machine has 16 GB of disk free, and Drive
+  was refusing. What was run for real: the address, ranged requests at 90 MB/s, the sizes, the zip's whole
+  directory, the first 500 MB of the tar and a pass that reached the women's folders before Drive cut it off, and
+  real takes of both through the fetch and the prepare stage.
+* No sha256 is pinned yet for either archive, for the same reason: `fetch_archive_set` checks one when the
+  set's record has it. Until then the size to the byte and the archives' own checksums are what is checked.
+* OpenSinger's numbers of singers and takes in the program (40 and 30,000) are floors, not the archive's own
+  counts. They catch a set that is named wrong or half there; they are to be replaced by the real counts.
+* The copy in `--sets-repo` has not been made: making a repo on the owner's account is the owner's to say.
+* Whether these 80 hours raise the voice match is not measured. Both sets are Mandarin pop; the singers are new,
+  the style is narrow.
+* The hours, the teacher's pairs and the release name of the run these are for are not set.
