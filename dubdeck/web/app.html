@@ -1,0 +1,294 @@
+<title>DubDeck</title>
+<meta name="claude:search" content="DubDeck is a music player with a rack of audio effects: bass boost, beat boost, echo, reverb, 3D and 8D audio, loudness, speed, drive, filter and a five-band equalizer. Add audio files or play the built-in demo riddim, build a queue and playlists, and every track plays through the effects you set. It looks like a small mixing desk with a spectrum meter on top and a transport bar at the bottom. Also called a bass booster, audio FX player, slowed and reverb maker.">
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700&family=Barlow:wght@400;500;600&display=swap">
+<style>
+  /* Layout: a mixing desk. Meter bridge on top, one strip per effect, the transport docked at the bottom. */
+  :root {
+    --bg: #e6ebea; --panel: #f4f7f6; --raised: #ffffff; --line: #cbd5d4; --ink: #0f191b; --muted: #58696c;
+    --accent: #f2a100; --accent-ink: #8a5a00; --on-accent: #1b1300; --track: #d3dbda; --live: #0e8f72; --hot: #d23c22;
+    --stage: #0f191d; --stage-2: #182830; --stage-ink: #eaf2f2; --stage-muted: #93a7ab; --stage-line: #2a3d45;
+    --shade: rgba(15, 25, 27, .16);
+    --display: "Barlow Condensed", "Roboto Condensed", "Arial Narrow", sans-serif;
+    --text: "Barlow", system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    --deck-h: 118px;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg: #0a1013; --panel: #111a1f; --raised: #18242a; --line: #25353c; --ink: #e8f0f0; --muted: #8da0a5;
+      --accent: #ffb22e; --accent-ink: #ffc45e; --on-accent: #1b1300; --track: #25343b; --live: #37d3ab; --hot: #ff6a4d;
+      --stage: #05090b; --stage-2: #0d161a; --stage-ink: #eaf2f2; --stage-muted: #8fa3a8; --stage-line: #1f2e35;
+      --shade: rgba(0, 0, 0, .5); color-scheme: dark;
+    }
+  }
+  :root[data-theme="dark"] {
+    --bg: #0a1013; --panel: #111a1f; --raised: #18242a; --line: #25353c; --ink: #e8f0f0; --muted: #8da0a5;
+    --accent: #ffb22e; --accent-ink: #ffc45e; --on-accent: #1b1300; --track: #25343b; --live: #37d3ab; --hot: #ff6a4d;
+    --stage: #05090b; --stage-2: #0d161a; --stage-ink: #eaf2f2; --stage-muted: #8fa3a8; --stage-line: #1f2e35;
+    --shade: rgba(0, 0, 0, .5); color-scheme: dark;
+  }
+
+  *, *::before, *::after { box-sizing: border-box; }
+  body { background: var(--bg); color: var(--ink); font: 15px/1.45 var(--text); -webkit-tap-highlight-color: transparent; }
+  button, input { font: inherit; color: inherit; }
+  button { cursor: pointer; background: none; border: 0; padding: 0; }
+  :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 6px; }
+  .num { font-variant-numeric: tabular-nums; }
+
+  .app {
+    max-width: 1240px; margin: 0 auto; padding-block: 14px calc(var(--deck-h) + 28px);
+    padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px));
+    display: grid; gap: 14px; grid-template-columns: minmax(0, 1fr);
+  }
+  .left, .right { display: grid; gap: 14px; align-content: start; min-width: 0; }
+
+  /* brand row */
+  .top { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  .brand { font: 700 26px/1 var(--display); letter-spacing: .06em; text-transform: uppercase; margin: 0; }
+  .brand span { color: var(--accent-ink); }
+  .status { display: inline-flex; align-items: center; gap: 8px; padding: 7px 12px; border: 1px solid var(--line); border-radius: 999px;
+    background: var(--panel); font-size: 13px; font-weight: 500; white-space: nowrap; }
+  .status i { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+  .status.ok i { background: var(--live); } .status.warn i { background: var(--accent); }
+
+  /* meter bridge */
+  .stage { position: relative; background: var(--stage); color: var(--stage-ink); border-radius: 16px; overflow: hidden; height: 196px;
+    border: 1px solid var(--stage-line); }
+  .stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
+  .stage .now { position: absolute; left: 14px; right: 14px; top: 12px; display: flex; gap: 12px; align-items: flex-start; }
+  .stage .art { width: 52px; height: 52px; border-radius: 10px; flex: none; background: var(--stage-2); border: 1px solid var(--stage-line);
+    display: grid; place-items: center; color: var(--stage-muted); overflow: hidden; }
+  .stage .art img { width: 100%; height: 100%; object-fit: cover; display: block; }
+  .stage .art span { display: grid; place-items: center; }
+  .stage .meta { min-width: 0; flex: 1; }
+  .stage h2 { margin: 0; font: 700 24px/1.08 var(--display); letter-spacing: .01em; text-wrap: balance;
+    display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+  .stage .by { color: var(--stage-muted); font-size: 13px; margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .lamps { position: absolute; right: 12px; bottom: 10px; display: flex; gap: 6px; }
+  .lamp { font: 600 11px/1 var(--text); letter-spacing: .08em; text-transform: uppercase; padding: 5px 8px; border-radius: 6px;
+    border: 1px solid var(--stage-line); color: var(--stage-muted); background: var(--stage-2); }
+  .lamp.on { color: var(--on-accent); background: var(--accent); border-color: var(--accent); }
+  .lamp.hot.on { color: var(--stage-ink); background: var(--hot); border-color: var(--hot); }
+
+  /* add row */
+  .add { display: grid; gap: 8px; }
+  .add form { display: flex; gap: 8px; }
+  .field { flex: 1; min-width: 0; height: 46px; border-radius: 12px; border: 1px solid var(--line); background: var(--raised); padding: 0 14px; font-size: 16px; }
+  .field::placeholder { color: var(--muted); }
+  .btn { height: 46px; padding: 0 18px; border-radius: 12px; font-weight: 600; background: var(--accent); color: var(--on-accent); white-space: nowrap; }
+  .btn.quiet { background: var(--panel); color: var(--ink); border: 1px solid var(--line); }
+  .btn.small { height: 36px; padding: 0 12px; font-size: 14px; border-radius: 10px; }
+  .btn[disabled] { opacity: .55; cursor: default; }
+  .add .more { display: flex; gap: 8px; flex-wrap: wrap; }
+  .hint { color: var(--muted); font-size: 13px; margin: 0; }
+
+  /* results of a link or a search */
+  .found { border: 1px solid var(--line); border-radius: 14px; background: var(--panel); padding: 12px; display: grid; gap: 10px; }
+  .found header { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; }
+  .found h3 { margin: 0; font: 700 19px/1.15 var(--display); letter-spacing: .02em; }
+  .found .acts { display: flex; gap: 8px; flex-wrap: wrap; }
+  .found .rows { max-height: 300px; overflow-y: auto; margin: 0 -4px; }
+
+  /* tabs */
+  .tabs { display: flex; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 4px; gap: 4px; }
+  .tabs button { flex: 1; height: 38px; border-radius: 9px; font-weight: 600; color: var(--muted); }
+  .tabs button[aria-selected="true"] { background: var(--raised); color: var(--ink); box-shadow: 0 1px 3px var(--shade); }
+  .pane { display: grid; gap: 12px; min-width: 0; }
+  .pane.off { display: none; }
+
+  /* rows of tracks */
+  .rows { display: grid; gap: 2px; align-content: start; }
+  .row { display: flex; align-items: center; gap: 10px; padding: 7px 6px; border-radius: 10px; min-width: 0; content-visibility: auto; contain-intrinsic-size: auto 58px; }
+  .row.playing { background: var(--raised); box-shadow: inset 0 0 0 1px var(--line); }
+  .row .pic { width: 44px; height: 44px; border-radius: 8px; flex: none; object-fit: cover; background: var(--track); display: grid; place-items: center; color: var(--muted); }
+  .row .what { flex: 1; min-width: 0; text-align: left; display: grid; }
+  .row .what b { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .row .what small { color: var(--muted); font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .row.playing .what b { color: var(--accent-ink); }
+  .icon { width: 40px; height: 40px; border-radius: 10px; display: grid; place-items: center; flex: none; color: var(--muted); }
+  .icon:hover { background: var(--track); color: var(--ink); }
+  .icon svg, .tbtn svg, .art svg, .pic svg { width: 22px; height: 22px; fill: currentColor; }
+  .empty { color: var(--muted); padding: 18px 6px; margin: 0; }
+  .bar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; justify-content: space-between; }
+  .bar h3 { margin: 0; font: 700 17px/1 var(--display); letter-spacing: .08em; text-transform: uppercase; }
+  .list { border: 1px solid var(--line); border-radius: 14px; background: var(--panel); padding: 10px; display: grid; gap: 8px; }
+  .list > header { display: flex; align-items: center; gap: 8px; }
+  .list > header button.name { flex: 1; min-width: 0; text-align: left; display: grid; }
+  .list > header b { font: 700 19px/1.15 var(--display); letter-spacing: .02em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .list > header small { color: var(--muted); font-size: 13px; }
+
+  /* presets */
+  .presets { display: flex; gap: 8px; overflow-x: auto; scroll-snap-type: x proximity; padding-bottom: 4px; scrollbar-width: none; }
+  .presets::-webkit-scrollbar { display: none; }
+  .chip { flex: none; scroll-snap-align: start; height: 36px; padding: 0 14px; border-radius: 999px; border: 1px solid var(--line); background: var(--panel);
+    font-weight: 500; white-space: nowrap; }
+  .chip[aria-pressed="true"] { background: var(--ink); color: var(--bg); border-color: var(--ink); }
+  .chip.mine { border-style: dashed; }
+
+  /* effect strips */
+  .rack { display: grid; gap: 10px; grid-template-columns: repeat(auto-fill, minmax(min(100%, 300px), 1fr)); align-items: start; }
+  .strip { border: 1px solid var(--line); border-radius: 14px; background: var(--panel); }
+  .strip.on { background: var(--raised); }
+  .strip > header { display: flex; align-items: center; gap: 10px; padding: 10px 12px; min-height: 54px; }
+  .strip h3 { margin: 0; font: 700 18px/1 var(--display); letter-spacing: .08em; text-transform: uppercase; flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .strip .sum { color: var(--muted); font-size: 13px; white-space: nowrap; }
+  .strip.on .sum { color: var(--accent-ink); font-weight: 600; }
+  .strip .body { padding: 2px 12px 12px; display: grid; gap: 10px; }
+  .strip:not(.on) .body { display: none; }
+  .ctl { display: grid; gap: 0; }
+  .ctl .lbl { display: flex; justify-content: space-between; gap: 8px; font-size: 13.5px; color: var(--muted); }
+  .ctl .lbl output { color: var(--ink); font-weight: 600; }
+  .choices { display: flex; flex-wrap: wrap; gap: 6px; }
+  .choices button { height: 34px; padding: 0 12px; border-radius: 9px; border: 1px solid var(--line); background: var(--panel); font-weight: 500; font-size: 14px; }
+  .choices button[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: var(--on-accent); font-weight: 600; }
+  .check { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 14px; }
+  .foot { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+  .link { color: var(--accent-ink); font-weight: 600; font-size: 13.5px; padding: 6px 2px; }
+  .note { font-size: 13px; color: var(--muted); margin: 0; }
+  .tempo { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 13.5px; color: var(--muted); }
+  .tempo b { color: var(--ink); }
+  .tempo button { height: 30px; min-width: 36px; padding: 0 8px; border-radius: 8px; border: 1px solid var(--line); background: var(--panel); font-weight: 600; font-size: 13px; }
+
+  /* switch */
+  .sw { position: relative; width: 46px; height: 28px; flex: none; }
+  .sw input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; margin: 0; cursor: pointer; }
+  .sw i { position: absolute; inset: 0; border-radius: 999px; background: var(--track); transition: background .15s; pointer-events: none; }
+  .sw i::after { content: ""; position: absolute; top: 3px; left: 3px; width: 22px; height: 22px; border-radius: 50%; background: var(--raised);
+    box-shadow: 0 1px 3px var(--shade); transition: transform .15s; }
+  .sw input:checked + i { background: var(--accent); }
+  .sw input:checked + i::after { transform: translateX(18px); }
+  .sw input:focus-visible + i { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+  /* sliders */
+  input[type="range"] { -webkit-appearance: none; appearance: none; width: 100%; height: 30px; background: transparent; margin: 0; touch-action: pan-y; cursor: pointer; }
+  input[type="range"]::-webkit-slider-runnable-track { height: 6px; border-radius: 3px;
+    background: linear-gradient(to right, var(--accent) var(--p, 0%), var(--track) var(--p, 0%)); }
+  input[type="range"]::-webkit-slider-thumb { -webkit-appearance: none; width: 22px; height: 22px; margin-top: -8px; border-radius: 50%;
+    background: var(--raised); border: 2px solid var(--accent); box-shadow: 0 1px 3px var(--shade); }
+  input[type="range"]::-moz-range-track { height: 6px; border-radius: 3px; background: var(--track); }
+  input[type="range"]::-moz-range-progress { height: 6px; border-radius: 3px; background: var(--accent); }
+  input[type="range"]::-moz-range-thumb { width: 18px; height: 18px; border-radius: 50%; background: var(--raised); border: 2px solid var(--accent); }
+  input[type="range"]:focus-visible { outline: none; }
+  input[type="range"]:focus-visible::-webkit-slider-thumb { outline: 2px solid var(--ink); outline-offset: 2px; }
+
+  /* transport */
+  .deck { position: fixed; left: 0; right: 0; bottom: 0; z-index: 20; background: var(--raised); border-top: 1px solid var(--line);
+    padding: 6px max(16px, env(safe-area-inset-right, 0px)) calc(8px + env(safe-area-inset-bottom, 0px)) max(16px, env(safe-area-inset-left, 0px)); }
+  .deck .in { max-width: 1208px; margin: 0 auto; display: grid; gap: 2px; }
+  .seek { display: grid; grid-template-columns: auto 1fr auto; align-items: center; gap: 10px; font-size: 12.5px; color: var(--muted); }
+  .keys { display: flex; align-items: center; justify-content: center; gap: 6px; }
+  .tbtn { width: 48px; height: 48px; border-radius: 50%; display: grid; place-items: center; color: var(--ink); flex: none; }
+  .tbtn:hover { background: var(--panel); }
+  .tbtn.small { color: var(--muted); }
+  .tbtn.small[aria-pressed="true"] { color: var(--accent-ink); background: var(--panel); }
+  .tbtn.play { width: 56px; height: 56px; background: var(--accent); color: var(--on-accent); margin: 0 6px; }
+  .tbtn.play svg { width: 28px; height: 28px; }
+  .tbtn.play.busy svg { animation: spin 1s linear infinite; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  .vol { display: none; align-items: center; gap: 8px; width: 170px; color: var(--muted); }
+  .keys .gap { flex: 1; }
+
+  /* sheet and toast */
+  .veil { position: fixed; inset: 0; z-index: 40; background: var(--shade); display: grid; place-items: end center;
+    padding: 16px max(16px, env(safe-area-inset-right, 0px)) calc(16px + env(safe-area-inset-bottom, 0px)) max(16px, env(safe-area-inset-left, 0px)); }
+  .sheet { width: min(100%, 520px); max-height: 86%; overflow-y: auto; background: var(--raised); border: 1px solid var(--line); border-radius: 18px; padding: 18px; display: grid; gap: 12px; }
+  .sheet h3 { margin: 0; font: 700 22px/1.1 var(--display); letter-spacing: .02em; text-wrap: balance; }
+  .sheet p { margin: 0; color: var(--muted); }
+  .sheet .acts { display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; }
+  .sheet ol { margin: 0; padding-left: 20px; display: grid; gap: 10px; }
+  .cmd { display: flex; gap: 8px; align-items: stretch; margin-top: 6px; }
+  .cmd code { flex: 1; min-width: 0; overflow-x: auto; white-space: nowrap; background: var(--stage); color: var(--stage-ink); border-radius: 9px; padding: 9px 11px;
+    font: 13px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .pick { display: grid; gap: 6px; }
+  .pick button { text-align: left; padding: 11px 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--panel); font-weight: 500; }
+  .toast { position: fixed; z-index: 30; left: 50%; transform: translateX(-50%); bottom: calc(var(--deck-h) + 14px + env(safe-area-inset-bottom, 0px));
+    max-width: min(92vw, 520px); background: var(--ink); color: var(--bg); padding: 10px 14px; border-radius: 12px; font-size: 14px; display: flex; gap: 12px; align-items: center;
+    box-shadow: 0 6px 24px var(--shade); }
+  .toast button { color: var(--accent); font-weight: 700; white-space: nowrap; }
+
+  @media (min-width: 700px) {
+    .vol { display: flex; }
+    .stage { height: 230px; }
+    .veil { place-items: center; }
+  }
+  @media (min-width: 1000px) {
+    .app { grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); align-items: start; }
+    .pane.fx.off { display: grid; }
+    .tabs button[data-tab="fx"] { display: none; }
+    .left { position: sticky; top: calc(14px + env(safe-area-inset-top, 0px)); }
+    .left .rows.long { max-height: calc(100vh - 560px); min-height: 180px; overflow-y: auto; }
+  }
+  @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
+</style>
+
+<div class="app" id="app">
+  <div class="left">
+    <header class="top">
+      <h1 class="brand">Dub<span>Deck</span></h1>
+      <button class="status" id="status" type="button"><i></i><span>Starting</span></button>
+    </header>
+
+    <section class="stage" aria-label="Now playing">
+      <canvas id="viz" aria-hidden="true"></canvas>
+      <div class="now">
+        <div class="art" id="art"></div>
+        <div class="meta"><h2 id="title">Nothing playing</h2><div class="by" id="by">Add a track to start</div></div>
+      </div>
+      <div class="lamps"><span class="lamp" id="lamp-tempo" hidden></span><span class="lamp" id="lamp-load" hidden></span><span class="lamp hot" id="lamp-limit" title="The limiter is holding the level down">Limit</span></div>
+    </section>
+
+    <section class="add" aria-label="Add music">
+      <form id="add-form" autocomplete="off">
+        <input class="field" id="add-input" type="text" inputmode="url" enterkeyhint="go" placeholder="YouTube link, playlist, or search" aria-label="YouTube link, playlist, or search">
+        <button class="btn" id="add-go" type="submit">Add</button>
+      </form>
+      <div class="more">
+        <button class="btn quiet small" id="add-files" type="button">Add audio files</button>
+        <button class="btn quiet small" id="add-demo" type="button">Demo riddim</button>
+        <input id="file-input" type="file" accept="audio/*,video/mp4,video/webm" multiple hidden>
+      </div>
+      <p class="hint" id="hosted-hint" hidden>This hosted page plays audio files and the demo riddim. YouTube links need DubDeck running on your own device. <button class="link" id="hosted-how" type="button">How to set it up</button></p>
+    </section>
+
+    <section class="found" id="found" hidden></section>
+
+    <div class="tabs" role="tablist" aria-label="Sections">
+      <button type="button" role="tab" data-tab="fx" aria-selected="true">Effects</button>
+      <button type="button" role="tab" data-tab="queue" aria-selected="false">Queue <span class="num" id="queue-count"></span></button>
+      <button type="button" role="tab" data-tab="lists" aria-selected="false">Playlists</button>
+    </div>
+
+    <section class="pane queue off" id="pane-queue" aria-label="Queue"></section>
+    <section class="pane lists off" id="pane-lists" aria-label="Playlists"></section>
+  </div>
+
+  <div class="right">
+    <section class="pane fx" id="pane-fx" aria-label="Effects">
+      <div class="presets" id="presets" aria-label="Presets"></div>
+      <div class="rack" id="rack"></div>
+    </section>
+  </div>
+</div>
+
+<footer class="deck" aria-label="Player">
+  <div class="in">
+    <div class="seek num"><span id="t-now">0:00</span><input id="seek" type="range" min="0" max="1000" value="0" step="1" aria-label="Position"><span id="t-all">0:00</span></div>
+    <div class="keys">
+      <div class="vol"><svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3a4.5 4.5 0 0 0-2.5-4v8a4.5 4.5 0 0 0 2.5-4z"/></svg><input id="volume" type="range" min="0" max="100" value="80" aria-label="Volume"></div>
+      <span class="gap"></span>
+      <button class="tbtn small" id="b-shuffle" type="button" aria-pressed="false" aria-label="Shuffle" title="Shuffle"></button>
+      <button class="tbtn" id="b-prev" type="button" aria-label="Previous" title="Previous"></button>
+      <button class="tbtn play" id="b-play" type="button" aria-label="Play" title="Play"></button>
+      <button class="tbtn" id="b-next" type="button" aria-label="Next" title="Next"></button>
+      <button class="tbtn small" id="b-repeat" type="button" aria-pressed="false" aria-label="Repeat" title="Repeat"></button>
+      <span class="gap"></span>
+      <div class="vol" aria-hidden="true"></div>
+    </div>
+  </div>
+</footer>
+
+<div class="veil" id="veil" hidden><div class="sheet" id="sheet" role="dialog" aria-modal="true"></div></div>
+<div class="toast" id="toast" role="status" hidden></div>
+
+<script src="engine.js"></script>
+<script src="app.js"></script>
