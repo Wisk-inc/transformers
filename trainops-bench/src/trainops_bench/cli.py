@@ -50,6 +50,15 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--max-steps", type=int, default=40)
     run.add_argument("--executor", default="docker", choices=["docker", "local"])
     run.add_argument("--out", default="", help="write the scores and every attempt to this JSON file")
+    run.add_argument(
+        "--extra", default="{}", help='more fields for each request, as JSON (e.g. \'{"usage": {"include": true}}\')'
+    )
+    run.add_argument(
+        "--max-cost",
+        type=float,
+        default=0.0,
+        help="stop before the next attempt once the endpoint has reported this many US dollars",
+    )
     serve = commands.add_parser("serve", help="the HTTP service")
     serve.add_argument("--host", default="127.0.0.1")
     serve.add_argument("--port", type=int, default=8000)
@@ -79,19 +88,33 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit(f"the environment variable {args.api_key_env} is empty")
         tasks = load_tasks(args.tasks_dir, args.task or None)
         details = []
+        try:
+            extra = json.loads(args.extra)
+            assert isinstance(extra, dict)
+        except (ValueError, AssertionError):
+            raise SystemExit("--extra must be a JSON object") from None
+        model = ChatModel(args.base_url, args.model, api_key, extra=extra)
 
         def said(made, detail) -> None:
             details.append({**made.row(), "summary": detail["summary"], "stopped": detail["stopped"]})
             print(f"{made.task} (try {made.attempt}): {made.error or made.outcome}, {made.steps} steps, "
                   f"{made.seconds:.0f} s", flush=True)  # fmt: skip
 
-        done = run_tasks(tasks, _executor(args.executor), ChatModel(args.base_url, args.model, api_key),
-                         args.attempts, args.max_steps, on_attempt=said)  # fmt: skip
+        def spent() -> bool:
+            return bool(args.max_cost) and model.usage["cost"] >= args.max_cost
+
+        done = run_tasks(tasks, _executor(args.executor), model, args.attempts, args.max_steps, on_attempt=said,
+                         should_stop=spent)  # fmt: skip
         scores = score(done)
+        planned = len(tasks) * args.attempts
         print(json.dumps({k: v for k, v in scores.items() if k not in ("by_task",)}, indent=1))
+        print(f"usage: {json.dumps(model.usage)}" + (f"; stopped at the cost limit after {len(done)} of {planned} "
+              "attempts" if len(done) < planned and spent() else ""))  # fmt: skip
         if args.out:
             with open(args.out, "w") as handle:
-                json.dump({"model": args.model, "scores": scores, "attempts": details}, handle, indent=1)
+                json.dump({"model": args.model, "base_url": args.base_url, "attempts_planned": planned,
+                           "max_steps": args.max_steps, "executor": args.executor, "extra": extra,
+                           "usage": model.usage, "scores": scores, "attempts": details}, handle, indent=1)  # fmt: skip
         return 0
     if args.command == "serve":
         from .api import serve as serve_api

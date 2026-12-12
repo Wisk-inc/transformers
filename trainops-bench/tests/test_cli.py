@@ -77,3 +77,41 @@ def test_keys_are_blanked_wherever_they_stand():
         assert secret not in blanked
     assert blanked.count("[key]") == 6
     assert redact("step 12 of 40: loss 0.25, token count 512") == "step 12 of 40: loss 0.25, token count 512"
+
+
+def test_a_run_stops_at_the_cost_limit_and_writes_what_it_used(capsys, tmp_path, endpoint, monkeypatch):
+    from conftest import call, says
+
+    def costly(messages):
+        return {
+            "whole": {
+                "choices": [{"message": says(call("finish", fixed=False, summary="no"))}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 2, "cost": 0.6},
+            }
+        }
+
+    out = tmp_path / "scores.json"
+    code = cli.main(
+        [
+            "run",
+            "--base-url",
+            endpoint(costly).url,
+            "--model",
+            "dear",
+            "--executor",
+            "local",
+            "--max-cost",
+            "1.0",
+            "--extra",
+            '{"usage": {"include": true}}',
+            "--out",
+            str(out),
+        ]
+    )
+    assert code == 0
+    kept = json.loads(out.read_text())
+    assert len(kept["attempts"]) == 2 and kept["attempts_planned"] == 10  # 0.6, then 1.2: the limit is passed
+    assert kept["usage"]["cost"] == pytest.approx(1.2) and kept["extra"] == {"usage": {"include": True}}
+    assert "stopped at the cost limit after 2 of 10 attempts" in capsys.readouterr().out
+    with pytest.raises(SystemExit, match="JSON object"):
+        cli.main(["run", "--base-url", "http://127.0.0.1:9/v1", "--model", "m", "--extra", "[1]"])

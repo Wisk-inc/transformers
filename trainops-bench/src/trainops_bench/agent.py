@@ -69,6 +69,17 @@ class ChatModel:
     timeout: float = 300.0
     temperature: float | None = None
     extra: dict = field(default_factory=dict)  # more fields for the request's body
+    #: what the endpoint said it used, summed over the answers: tokens, and the cost where it reports one
+    usage: dict = field(
+        default_factory=lambda: {
+            "calls": 0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "cached_tokens": 0,
+            "reasoning_tokens": 0,
+            "cost": 0.0,
+        }
+    )
 
     def complete(self, messages: list, tools: list) -> dict:
         import httpx
@@ -87,15 +98,39 @@ class ChatModel:
             else:
                 if response.status_code == 200:
                     try:
-                        return response.json()["choices"][0]["message"]
+                        answer = response.json()
+                        message = answer["choices"][0]["message"]
                     except (ValueError, KeyError, IndexError, TypeError) as error:
                         raise ModelError(f"the endpoint's answer is not a chat completion ({type(error).__name__})"
                                          ) from error  # fmt: skip
+                    self._count(answer)
+                    return message
                 last = f"HTTP {response.status_code}: {response.text[:300]}"
                 if response.status_code not in (408, 409, 425, 429, 500, 502, 503, 504, 529):
                     break  # the key, the model's name, the request: trying again changes nothing
             time.sleep(min(30.0, 2.0 * 2**attempt))
         raise ModelError(redact(last, also=(self.api_key,)))
+
+    def _count(self, answer) -> None:
+        """Adds what one answer used to ``usage``. An endpoint that reports nothing adds nothing."""
+        used = answer.get("usage") if isinstance(answer, dict) else None
+        self.usage["calls"] += 1
+        if not isinstance(used, dict):
+            return
+
+        def number(value) -> float:
+            return value if isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0 else 0
+
+        self.usage["prompt_tokens"] += int(number(used.get("prompt_tokens")))
+        self.usage["completion_tokens"] += int(number(used.get("completion_tokens")))
+        for key, inner in (
+            ("cached_tokens", "prompt_tokens_details"),
+            ("reasoning_tokens", "completion_tokens_details"),
+        ):
+            details = used.get(inner)
+            if isinstance(details, dict):
+                self.usage[key] += int(number(details.get(key)))
+        self.usage["cost"] += float(number(used.get("cost")))  # OpenRouter's, in US dollars, when asked for
 
 
 @dataclass

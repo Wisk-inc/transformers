@@ -168,3 +168,32 @@ def test_an_answer_that_is_not_a_chat_completion_is_an_endpoint_failure(endpoint
     with pytest.raises(ModelError, match="not a chat completion"):
         ChatModel(served.url, "m").complete([], [])
     assert served.requests == 1
+
+
+def test_the_chat_model_adds_up_what_the_endpoint_says_it_used(endpoint):
+    used = {
+        "prompt_tokens": 1200,
+        "completion_tokens": 80,
+        "cost": 0.0025,
+        "prompt_tokens_details": {"cached_tokens": 1000},
+        "completion_tokens_details": {"reasoning_tokens": 30},
+    }
+    answers = iter(
+        [
+            {"whole": {"choices": [{"message": says(content="a")}], "usage": used}},
+            {"whole": {"choices": [{"message": says(content="b")}]}},  # an endpoint that reports nothing
+            {"whole": {"choices": [{"message": says(content="c")}], "usage": {"prompt_tokens": "x", "cost": -1}}},
+        ]
+    )
+    served = endpoint(lambda messages: next(answers))
+    model = ChatModel(served.url, "m")
+    for _ in range(3):
+        model.complete([{"role": "user", "content": "hi"}], [])
+    assert model.usage == {
+        "calls": 3,
+        "prompt_tokens": 1200,
+        "completion_tokens": 80,
+        "cached_tokens": 1000,
+        "reasoning_tokens": 30,
+        "cost": 0.0025,
+    }
