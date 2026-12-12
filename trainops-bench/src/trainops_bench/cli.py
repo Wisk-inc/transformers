@@ -53,6 +53,7 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument(
         "--extra", default="{}", help='more fields for each request, as JSON (e.g. \'{"usage": {"include": true}}\')'
     )
+    run.add_argument("--transcripts", action="store_true", help="keep each attempt's conversation in --out")
     run.add_argument(
         "--max-cost",
         type=float,
@@ -96,7 +97,8 @@ def main(argv: list[str] | None = None) -> int:
         model = ChatModel(args.base_url, args.model, api_key, extra=extra)
 
         def said(made, detail) -> None:
-            details.append({**made.row(), "summary": detail["summary"], "stopped": detail["stopped"]})
+            kept = {"transcript": detail["transcript"]} if args.transcripts else {}
+            details.append({**made.row(), "summary": detail["summary"], "stopped": detail["stopped"], **kept})
             print(f"{made.task} (try {made.attempt}): {made.error or made.outcome}, {made.steps} steps, "
                   f"{made.seconds:.0f} s", flush=True)  # fmt: skip
 

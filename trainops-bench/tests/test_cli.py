@@ -115,3 +115,14 @@ def test_a_run_stops_at_the_cost_limit_and_writes_what_it_used(capsys, tmp_path,
     assert "stopped at the cost limit after 2 of 10 attempts" in capsys.readouterr().out
     with pytest.raises(SystemExit, match="JSON object"):
         cli.main(["run", "--base-url", "http://127.0.0.1:9/v1", "--model", "m", "--extra", "[1]"])
+
+
+def test_transcripts_are_kept_only_when_asked_for(tmp_path, endpoint):
+    from conftest import gives_up
+
+    url = endpoint(gives_up).url
+    for flag, out in (([], tmp_path / "plain.json"), (["--transcripts"], tmp_path / "full.json")):
+        cli.main(["run", "--base-url", url, "--model", "m", "--executor", "local", "--task",
+                  "nan-from-empty-sequences", "--out", str(out), *flag])  # fmt: skip
+    plain, full = (json.loads((tmp_path / name).read_text())["attempts"][0] for name in ("plain.json", "full.json"))
+    assert "transcript" not in plain and full["transcript"][0]["role"] == "user"

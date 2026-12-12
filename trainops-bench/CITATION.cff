@@ -1,0 +1,14 @@
+cff-version: 1.2.0
+message: "If you use TrainOps-Bench, please cite it as below."
+title: "TrainOps-Bench: can an AI agent find and fix the failures that break machine learning work?"
+authors:
+  - name: "CorX Labs"
+version: 0.1.1
+date-released: 2026-12-12
+license: Apache-2.0
+keywords:
+  - benchmark
+  - agents
+  - machine learning
+  - debugging
+  - evaluation

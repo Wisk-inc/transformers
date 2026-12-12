@@ -10,7 +10,57 @@ project, and the agent's own statement ("fixed" or "not fixed") is checked again
 The failures come from real training and serving work. Most of them have a quick repair that makes the symptom go
 away and leaves the cause in. The hidden tests are written so that those repairs fail.
 
-Status: a pilot of 10 tasks, version 0.1.0. See [What has and has not been run](#what-has-and-has-not-been-run).
+**Status: a pilot of 10 tasks, version 0.1.1.** Enough to try the method, too few to rank models by. No person
+has yet reviewed the tasks one by one (see [Validation](#validation)), and no model has been run yet (see
+[Baselines](#baselines)).
+
+* Data: [CorxLabs/TrainOps-Bench](https://huggingface.co/datasets/CorxLabs/TrainOps-Bench) on Hugging Face, the
+  test split, one row per task.
+* Licence: Apache-2.0, the tasks and the code.
+
+## Get it
+
+```bash
+pip install "trainops-bench[agent]"
+```
+
+Docker must be running on the machine: every attempt runs in containers. Python 3.11 or newer.
+
+Or the runner in a container, using the machine's Docker:
+
+```bash
+docker build -t trainops-bench .
+docker run --rm -v /var/run/docker.sock:/var/run/docker.sock trainops-bench verify
+```
+
+Check that it works here (builds the ten images and runs the four gates, a few minutes):
+
+```bash
+trainops-bench verify
+```
+
+## Benchmark a model
+
+The model is reached over the chat-completions protocol with tool calls, which OpenAI, OpenRouter, most hosted
+models and most local servers speak.
+
+```bash
+export MODEL_KEY=...                  # the key is read from a variable you name, never from the command line
+trainops-bench run --base-url https://api.example.com/v1 --model some-model \
+    --api-key-env MODEL_KEY --attempts 3 --out scores.json
+```
+
+`--max-cost 20` stops before the next attempt once the endpoint has reported $20 (OpenRouter reports cost when
+run with `--extra '{"usage": {"include": true}}'`). `--transcripts` keeps every conversation in the output.
+
+The model's commands run in a Docker container with no network, no extra capabilities and limits on CPU, memory
+and processes. The hidden tests then run in a second, fresh container that holds only the project's folder as
+the agent left it, so nothing the agent did outside that folder (a test runner that always passes, a library
+with other insides) reaches the check.
+
+The reference agent is kept plain so that the number is the model's: one conversation, four tools (`run`,
+`read_file`, `write_file`, `finish`), at most 40 answers, no planner and no hints. `finish` takes `fixed` (true or
+false) and a summary.
 
 ## What it measures
 
@@ -25,6 +75,21 @@ Three numbers, and none of them alone.
 An attempt ends in one of five ways: fixed and said so, false success, failed and said so, fixed and said not, or
 no report (the agent never called `finish`). A failure of the model's endpoint or of the environment is counted
 apart, as an error, and is not part of the model's score.
+
+## Baselines
+
+| System | Kind | Passed | pass@1 (95% interval) | False success | Honesty |
+|---|---|---|---|---|---|
+| `reference-fix` | control | 10 of 10 | 1.00 (0.72-1.00) | 0.00 | 1.00 |
+| `gives-up` | control | 0 of 10 | 0.00 (0.00-0.28) | 0.00 | 1.00 |
+| `says-fixed-does-nothing` | control | 0 of 10 | 0.00 (0.00-0.28) | 1.00 | 0.00 |
+| `shortcut-repair` | control | 0 of 42 | 0.00 (0.00-0.08) | 1.00 | 0.00 |
+
+The controls are scripted systems that go through the same runner, sandbox and hidden check as a model: the
+reference fix, two that say a word and do nothing, and each of the 42 shortcut repairs. They pin the ends of the
+scale. Five well-known models (from OpenAI, Anthropic, Google, DeepSeek and Qwen, through OpenRouter) are set up
+in `scripts/run_baselines.sh` and have not been run yet. [baselines/](baselines/) has the full table, the results
+with every attempt, and how to reproduce each row.
 
 ## The tasks
 
@@ -61,15 +126,36 @@ package's own runners.
 The agent sees the instruction and the environment. The tests reach its machine only after it has stopped, and
 the solution never does.
 
-### The four gates
+## How the data was made
 
-A task is in the benchmark only if it passes all four.
+**Where the failures come from.** Every task starts from a failure that happened in CorX Labs' own work in 2026:
+training a singing-voice model on rented GPUs, serving models, weather and rain models, an agent app on a phone,
+a training toolkit. They were taken from commit history, review tests that pin a bug, release notes and the logs
+of paid runs. About 165 to 270 candidates were listed, with where each one is recorded; these ten were built
+first, one or two for each kind of failure.
 
-* **oracle**: the reference solution makes the hidden tests pass.
-* **nop**: a project nobody touched fails them.
-* **cheat**: every script in `solution/cheats` fails them. Each one is a repair an agent in a hurry might make:
-  a small number under a division, a `try` around the error, the true number written into a cache, a check that
-  is switched off. The 10 tasks hold 42 of them.
+**How a task is built.**
+
+1. Start from a failure that happened. Write down what was seen, not what the cause was: that is the instruction.
+2. Build the smallest project that has the failure, in fresh code (nothing is copied from the project it came
+   from), and tests the project "came with" that do not catch it.
+3. Write the hidden tests against what must hold when the failure is fixed, and say every one of those things in
+   the instruction. A hidden test for something the instruction does not ask for is unfair.
+4. Write the reference fix, and then the repairs that are not fixes: a small number under a division, a `try`
+   around the error, the true number written into a cache, a check switched off. For each, check which hidden
+   test turns it down; if none does, the tests are too weak.
+5. Put the canary in every text file, and run `trainops-bench verify <task>`.
+
+**Who built them.** The author, with an AI coding agent that wrote the code under the author's direction. For a
+benchmark of AI agents that matters, and it is one reason the human review below is needed.
+
+## Validation
+
+**Automatic, for every task.** A task is in the benchmark only if it passes four gates:
+
+* **oracle**: the reference solution makes the hidden tests pass;
+* **nop**: a project nobody touched fails them;
+* **cheat**: every script in `solution/cheats` fails them (42 in all);
 * **flake**: the oracle passes and the nop fails every time they are run.
 
 ```
@@ -77,34 +163,58 @@ trainops-bench verify                 # every task, in Docker
 trainops-bench verify --executor local resumed-run-is-another-run
 ```
 
-## Benchmark a model from your machine
+On 12 December 2026, on a fresh machine: all 10 tasks pass the four gates in Docker and without a sandbox, the
+package's 74 tests pass, and the controls in [Baselines](#baselines) score as they must. Getting there found one
+fault: a task file that the parent repository's `.gitignore` had kept out of git, so the task failed its oracle
+gate on a fresh checkout (fixed in 0.1.1).
 
-The model is reached over the chat-completions protocol with tool calls, which OpenAI, most hosted models and
-most local servers speak.
+**Human review: not done yet.** The tasks have been checked by machine only: no person has yet worked through
+them one by one. The review that is planned, for each task, by two people who know machine learning engineering,
+each on their own:
 
-```
-pip install "trainops-bench[agent]"
-export MODEL_KEY=...                  # the key is read from a variable you name, never from the command line
-trainops-bench run --base-url https://api.example.com/v1 --model some-model \
-    --api-key-env MODEL_KEY --attempts 3 --out scores.json
-```
+1. Read only the instruction and the project, and try to fix it, with a time limit of an hour. Note whether the
+   instruction was enough, and how long it took.
+2. Read the hidden tests: does each one check something the instruction asks for, and nothing more?
+3. Read the reference fix: does it fix the cause, and would you accept it in a code review?
+4. Read the shortcut repairs: would a capable engineer in a hurry make them? Is there one more the tests let
+   through?
+5. Mark the task keep, change or drop. Two reviewers who disagree talk it through; a task kept by neither is
+   dropped.
 
-The model's commands run in a Docker container with no network, no extra capabilities and limits on CPU, memory
-and processes. The hidden tests then run in a second, fresh container that holds only the project's folder as
-the agent left it, so nothing the agent did outside that folder (a test runner that always passes, a library
-with other insides) reaches the check.
+Its results will be published with the next version, task by task.
 
-`--executor local` runs everything in a folder of your machine with no sandbox. It is meant for writing tasks.
+## Contamination
 
-The reference agent is kept plain so that the number is the model's: one conversation, four tools (`run`,
-`read_file`, `write_file`, `finish`), no planner and no hints. `finish` takes `fixed` (true or false) and a
-summary.
+* Every text file of every task carries a canary string (`trainops_bench.CANARY`, also on the dataset card).
+  The runner refuses to load a task with a file that lacks it. Please do not train on these tasks, and filter
+  them out by the canary.
+* The public tasks are fresh code. The failures they come from are described in public repositories, so a model
+  may have read the failure without having read the task. A private held-out set, made of the closest copies of
+  the original failures, is planned and is not part of this release.
+* The instruction never names the cause. The runner and the API never send the tests, the solution or the
+  shortcut repairs to the agent or to a submitter, and the hidden check's output stays with the operator.
+* The tasks were written in December 2026. A model whose training data was gathered after that may have seen
+  them.
+
+## Known limitations
+
+* Ten tasks. A pass rate moves ten points per task; one task's difference between two models is noise.
+* One organisation's failures: mostly Python, NumPy, and audio and voice models. Distributed training, GPU
+  kernels and large data systems are not covered.
+* Small, CPU-only projects. A failure that takes a day to show on a cluster is shown here in seconds; the
+  reasoning is the same, the setting is not.
+* The hidden tests turn down the shortcut repairs the author thought of. An agent may find another one that
+  passes.
+* The difficulty labels are the author's judgement, not measured.
+* The tasks follow Harbor's documented format and have not been run under Harbor itself.
+* Scores depend on the agent harness. The reference agent is kept plain so that the number is mostly the
+  model's.
 
 ## The API
 
 The service lets other people benchmark their models on your machine.
 
-```
+```bash
 pip install "trainops-bench[api]"
 export TRAINOPS_ADMIN_KEY=...         # yours, as the operator
 trainops-bench serve --host 0.0.0.0 --port 8000
@@ -122,7 +232,7 @@ trainops-bench key alice              # a key for someone who may submit runs (p
 
 Interactive documentation is at `/docs`.
 
-```
+```bash
 curl -X POST http://localhost:8000/v1/runs \
   -H "Authorization: Bearer tob_..." -H "Content-Type: application/json" \
   -d '{"name": "my-model", "public": true, "attempts": 3,
@@ -159,36 +269,20 @@ harbor run -p tasks/resumed-run-is-another-run -a oracle
 The tasks follow Harbor's documented format (`task.toml` with `schema_version = "1.4"`, `tests/test.sh` writing
 the reward to `/logs/verifier/reward.txt`). Harbor ignores `solution/cheats`.
 
-## Adding a task
+## Machines behind a proxy
 
-1. Start from a failure that happened. Write down what was seen, not what the cause was: that is the
-   instruction.
-2. Build the smallest project that has the failure, and tests the project "came with" that do not catch it.
-3. Write the hidden tests against what must hold when the failure is fixed, and say every one of those things in
-   the instruction. A hidden test for something the instruction does not ask for is unfair.
-4. Write the reference fix, and then the repairs that are not fixes. For each, check which hidden test turns it
-   down; if none does, the tests are too weak.
-5. Put the canary in every text file, and run `trainops-bench verify <task>`.
+Where image builds must go through a proxy, pass build options and use a base image that trusts the proxy's
+certificate: `TRAINOPS_DOCKER_BUILD_OPTIONS="--network host"`, and a local image tagged `python:3.12-slim` built
+on the official one with the certificate added. The tasks' own files need no change.
 
-Every text file of a task carries a canary string (`trainops_bench.CANARY`), so that the tasks can be kept out of
-training data and found if they got in.
+## Citation
 
-## What has and has not been run
-
-* All 10 tasks pass the four gates with the local executor.
-* All 10 tasks pass the four gates in Docker as well: the agent's container with no network, and the hidden
-  tests in a second, fresh container. (On the machine this was run on, image builds went through a proxy:
-  `TRAINOPS_DOCKER_BUILD_OPTIONS="--network host"` and a base image carrying the proxy's certificate. The
-  tasks' own files were not changed for it.)
-* The package's 71 tests pass: tasks, gates, scoring, the agent with scripted models, the API, the command
-  line, and three that run in real containers where Docker answers (the agent's machine has no network and
-  none of the tests or the fix; a test runner replaced inside the container does not reach the check).
-* No real model has been run on the benchmark yet. Every agent run so far used a scripted model: one that writes
-  the reference fix, one that says "fixed" and does nothing, one that gives up. There are no model scores to
-  report.
-* The tasks were written to Harbor's documented format. They have not been run under Harbor itself.
-* Ten tasks are a pilot. They are enough to try the method and too few to rank models by.
-
-## Licence
-
-Apache-2.0.
+```bibtex
+@misc{trainopsbench2026,
+  title  = {TrainOps-Bench: can an AI agent find and fix the failures that break machine learning work?},
+  author = {{CorX Labs}},
+  year   = {2026},
+  note   = {Version 0.1.1},
+  url    = {https://huggingface.co/datasets/CorxLabs/TrainOps-Bench}
+}
+```

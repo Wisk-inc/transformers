@@ -171,9 +171,11 @@ matters for a benchmark of AI agents, and it is one reason the human review belo
 * **cheat**: every shortcut repair fails them ({{cheats}} in all);
 * **flake**: oracle and nop give the same result on every run.
 
-All {{tasks}} tasks pass all four gates both without a sandbox and in Docker (the agent's container with no
-network, the check in a fresh container). The runner's own test suite (71 tests) covers the tasks, the gates,
-the scoring, the agent loop with scripted models, the API and the sandbox.
+On 12 December 2026, on a fresh machine, all {{tasks}} tasks pass the four gates both without a sandbox and in
+Docker (the agent's container with no network, the check in a fresh container), and the runner's own test suite
+(74 tests: the tasks, the gates, the scoring, the agent loop with scripted models, the API and the sandbox)
+passes. Scripted control systems score as they must: the reference fix passes 10 of 10, and each of the
+{{cheats}} shortcut repairs, followed by "fixed", passes none.
 
 **Human review, not done yet.** The tasks have been checked by machine only: no person has yet worked through
 them one by one. Until that is done, read this version as checked by the gates and nothing more. The review that

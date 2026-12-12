@@ -10,5 +10,5 @@ from .canary import CANARY
 from .scoring import Attempt, score
 from .task import Task, load_task, load_tasks
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 __all__ = ["CANARY", "Attempt", "Task", "__version__", "load_task", "load_tasks", "score"]

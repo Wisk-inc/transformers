@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "trainops-bench"
-version = "0.1.0"
+version = "0.1.1"
 description = "TrainOps-Bench: can an AI agent find and fix the failures that break machine learning work? Tasks from real failures, in the Harbor format, with an API to benchmark a model"
 readme = "README.md"
 requires-python = ">=3.11"
