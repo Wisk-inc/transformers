@@ -1,0 +1,3 @@
+# The root .gitignore drops folders named "runs" (TensorBoard logs); a task's project may hold one.
+!runs
+!runs/**
